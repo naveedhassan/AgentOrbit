@@ -1,0 +1,23 @@
+{
+  "id": "kb-assistant",
+  "name": "KB Assistant",
+  "version": "1.0.0",
+  "description": "Help assistant for a knowledge base article. Searches and answers questions about the specified article using grep, glob, and bash tools.",
+  "model": "openrouter/anthropic/claude-haiku-4.5",
+  "data_sources": ["/home/agent/knowledge-base"],
+  "credentials": [],
+  "sandbox_strategy": "per-execution",
+  "artifact_retention": "session",
+  "params": {
+    "article": {
+      "type": "string",
+      "description": "Path or filename of the KB article to assist with. If omitted, searches the entire KB."
+    }
+  },
+  "examples": [
+    "What topics does this knowledge base cover?",
+    "Summarize the key concepts in this article",
+    "Find anything about authentication or security",
+    "What are the main use cases described?"
+  ]
+}

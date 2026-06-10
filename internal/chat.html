@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat - AgentOrbit</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=Instrument+Serif:ital@1&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/chat.css">
+<link rel="stylesheet" href="/static/highlight-github-dark.min.css">
+<script src="/static/marked.min.js"></script>
+<script src="/static/highlight.min.js"></script>
+<script src="/static/dompurify.min.js"></script>
+</head>
+<body>
+<div class="chat-header">
+  <span class="brand">AgentOrbit</span>
+  <button class="header-btn" id="new-chat-btn" title="New Chat">+ New Chat</button>
+  <button class="header-btn" id="shortcuts-btn" title="Keyboard Shortcuts" style="margin-left:auto">?</button>
+</div>
+<div class="chat-layout">
+  <div class="sidebar" id="sidebar">
+    <div class="sidebar-header">
+      <h3>Conversations</h3>
+    </div>
+    <div class="sidebar-list" id="sidebar-list"></div>
+  </div>
+  <div class="chat-area">
+    <div class="message-container" id="message-container"></div>
+    <div class="session-restoring" id="session-restoring">
+      <div class="spinner"></div>
+      <span>Restoring session...</span>
+    </div>
+    <div class="input-area" id="input-area">
+      <textarea id="chat-input" rows="1" placeholder="Type a message..." disabled></textarea>
+      <button class="send-btn" id="send-btn" disabled title="Send (Cmd+Enter)">→</button>
+      <button class="stop-btn" id="stop-btn" title="Stop (Cmd+.)">■</button>
+      <span class="input-mode" id="input-mode"></span>
+    </div>
+  </div>
+  <div class="canvas-panel" id="canvas-panel" aria-hidden="true">
+    <div class="canvas-resize-handle" id="canvas-resize-handle"></div>
+    <div class="canvas-header">
+      <span class="canvas-type-badge canvas-type-md" id="canvas-badge">MD</span>
+      <span class="canvas-title" id="canvas-title">Document</span>
+      <div class="canvas-actions">
+        <button class="canvas-btn" id="canvas-copy-btn" onclick="canvasCopy()" title="Copy content">Copy</button>
+        <button class="canvas-btn" id="canvas-download-btn" onclick="canvasDownload()" title="Download file">Download</button>
+        <button class="canvas-btn canvas-newtab-btn" id="canvas-newtab-btn" onclick="canvasNewTab()" title="Open in new tab" style="display:none">New tab</button>
+        <button class="canvas-btn canvas-close-btn" onclick="canvasClose()" title="Close (Esc)">✕</button>
+      </div>
+    </div>
+    <div class="canvas-content" id="canvas-content">
+      <div class="canvas-empty-state">
+        <div class="canvas-empty-icon">◱</div>
+        <div class="canvas-empty-text">No artifact open</div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="status-bar" id="status-bar">
+  <span class="state-label" id="state-label"><span class="state-dot" id="state-dot"></span><span id="state-text">—</span></span>
+  <span class="template-info" id="template-info"></span>
+  <span class="duration" id="duration"></span>
+</div>
+
+<div class="modal-overlay" id="template-picker-modal">
+  <div class="modal">
+    <div class="modal-header">
+      <h3>New Chat</h3>
+      <button class="modal-close" id="template-picker-close">&times;</button>
+    </div>
+    <div class="modal-body" id="template-picker-body"></div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="keyboard-shortcuts-help">
+  <div class="modal" style="max-width:480px">
+    <div class="modal-header">
+      <h3>Keyboard Shortcuts</h3>
+      <button class="modal-close" id="shortcuts-close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <table class="shortcuts-table">
+        <thead><tr><th>Shortcut</th><th>Action</th></tr></thead>
+        <tbody>
+          <tr><td><kbd>⌘K</kbd></td><td class="sc-desc">Open template picker</td></tr>
+          <tr><td><kbd>⌘⏎</kbd></td><td class="sc-desc">Send message</td></tr>
+          <tr><td><kbd>⌘.</kbd></td><td class="sc-desc">Stop generation</td></tr>
+          <tr><td><kbd>⌘⇧N</kbd></td><td class="sc-desc">New chat</td></tr>
+          <tr><td><kbd>⎋</kbd></td><td class="sc-desc">Close modal / canvas / collapse</td></tr>
+          <tr><td><kbd>↑</kbd><kbd>↓</kbd></td><td class="sc-desc">Navigate history</td></tr>
+          <tr><td><kbd>?</kbd></td><td class="sc-desc">Show this help</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+var TEMPLATES_DATA = {{.Templates}};
+var RECENT_EXECUTIONS = {{.RecentExecutions}};
+var EXECUTION_ID = "{{.ExecutionID}}";
+var INITIAL_MODE = "{{.InitialMode}}";
+</script>
+<script src="/static/chat.js"></script>
+</body>
+</html>

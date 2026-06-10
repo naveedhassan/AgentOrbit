@@ -1,0 +1,2470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AgentOrbit — AI Agent Orchestration</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=JetBrains+Mono:wght@300;400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #080b10;
+    --bg-2: #0d1117;
+    --bg-3: #131921;
+    --border: rgba(255,255,255,0.07);
+    --border-bright: rgba(0,212,255,0.25);
+    --cyan: #00d4ff;
+    --cyan-dim: rgba(0,212,255,0.15);
+    --orange: #ff6b35;
+    --orange-dim: rgba(255,107,53,0.12);
+    --violet: #a78bfa;
+    --violet-dim: rgba(167,139,250,0.12);
+    --green: #22d3a0;
+    --green-dim: rgba(34,211,160,0.12);
+    --text: #e2e8f0;
+    --text-dim: rgba(226,232,240,0.5);
+    --text-faint: rgba(226,232,240,0.25);
+    --mono: 'JetBrains Mono', monospace;
+    --sans: 'Syne', sans-serif;
+    --serif: 'Instrument Serif', serif;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html { scroll-behavior: smooth; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 14px;
+    line-height: 1.7;
+    overflow-x: hidden;
+  }
+
+  /* === NOISE TEXTURE === */
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)' opacity='0.03'/%3E%3C/svg%3E");
+    pointer-events: none;
+    z-index: 0;
+    opacity: 0.4;
+  }
+
+  /* === GRID BACKGROUND === */
+  body::after {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(0,212,255,0.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0,212,255,0.03) 1px, transparent 1px);
+    background-size: 60px 60px;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  /* === NAV === */
+  nav {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    z-index: 100;
+    background: rgba(8,11,16,0.85);
+    backdrop-filter: blur(20px);
+    border-bottom: 1px solid var(--border);
+    padding: 0 40px;
+    height: 56px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .nav-logo {
+    font-family: var(--sans);
+    font-weight: 800;
+    font-size: 15px;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .nav-logo .logo-mark {
+    width: 24px; height: 24px;
+    background: var(--cyan);
+    clip-path: polygon(50% 0%, 100% 25%, 100% 75%, 50% 100%, 0% 75%, 0% 25%);
+    display: inline-block;
+    animation: pulse-logo 3s ease-in-out infinite;
+  }
+
+  @keyframes pulse-logo {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.6; }
+  }
+
+  .nav-links {
+    display: flex;
+    gap: 2px;
+    list-style: none;
+  }
+
+  .nav-links a {
+    color: var(--text-dim);
+    text-decoration: none;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 14px;
+    border-radius: 4px;
+    transition: all 0.2s;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+
+  .nav-links a:hover {
+    color: var(--cyan);
+    background: var(--cyan-dim);
+  }
+
+  .nav-tag {
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--green);
+    background: var(--green-dim);
+    border: 1px solid rgba(34,211,160,0.2);
+    padding: 3px 10px;
+    border-radius: 3px;
+  }
+
+  /* === LAYOUT === */
+  main { position: relative; z-index: 1; }
+
+  section {
+    padding: 100px 0;
+  }
+
+  .container {
+    max-width: 1160px;
+    margin: 0 auto;
+    padding: 0 40px;
+  }
+
+  /* === HERO === */
+  #hero {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    padding: 120px 0 80px;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .hero-glow {
+    position: absolute;
+    top: 20%;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 800px;
+    height: 500px;
+    background: radial-gradient(ellipse at center, rgba(0,212,255,0.06) 0%, transparent 70%);
+    pointer-events: none;
+  }
+
+  .hero-inner {
+    max-width: 1160px;
+    margin: 0 auto;
+    padding: 0 40px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 80px;
+    align-items: center;
+  }
+
+  .hero-eyebrow {
+    font-size: 11px;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: var(--cyan);
+    margin-bottom: 24px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .hero-eyebrow::before {
+    content: '';
+    display: inline-block;
+    width: 24px;
+    height: 1px;
+    background: var(--cyan);
+  }
+
+  .hero-title {
+    font-family: var(--sans);
+    font-size: clamp(48px, 6vw, 72px);
+    font-weight: 800;
+    line-height: 1;
+    letter-spacing: -0.04em;
+    color: var(--text);
+    margin-bottom: 8px;
+  }
+
+  .hero-title .accent {
+    color: var(--cyan);
+    font-family: var(--serif);
+    font-style: italic;
+    font-weight: 400;
+  }
+
+  .hero-subtitle {
+    font-family: var(--sans);
+    font-size: 18px;
+    font-weight: 400;
+    color: var(--text-dim);
+    margin: 20px 0 40px;
+    line-height: 1.5;
+    letter-spacing: -0.01em;
+  }
+
+  .hero-stats {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 1px;
+    background: var(--border);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  .hero-stat {
+    padding: 20px;
+    background: var(--bg-2);
+    text-align: center;
+  }
+
+  .hero-stat .num {
+    font-family: var(--sans);
+    font-size: 28px;
+    font-weight: 800;
+    color: var(--cyan);
+    display: block;
+    line-height: 1;
+    margin-bottom: 4px;
+  }
+
+  .hero-stat .label {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--text-faint);
+  }
+
+  /* === TERMINAL ANIMATION === */
+  .hero-terminal {
+    background: var(--bg-2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    font-size: 12px;
+    box-shadow: 0 40px 80px rgba(0,0,0,0.5), 0 0 0 1px rgba(0,212,255,0.05), inset 0 1px 0 rgba(255,255,255,0.04);
+  }
+
+  .terminal-bar {
+    background: var(--bg-3);
+    padding: 12px 16px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .terminal-dot {
+    width: 10px; height: 10px;
+    border-radius: 50%;
+  }
+  .terminal-dot:nth-child(1) { background: #ff5f56; }
+  .terminal-dot:nth-child(2) { background: #ffbd2e; }
+  .terminal-dot:nth-child(3) { background: #27c93f; }
+
+  .terminal-title {
+    margin-left: auto;
+    color: var(--text-faint);
+    font-size: 11px;
+  }
+
+  .terminal-body {
+    padding: 20px;
+    line-height: 1.8;
+  }
+
+  .t-line { display: block; white-space: nowrap; overflow: hidden; }
+
+  .t-prompt { color: var(--cyan); }
+  .t-cmd { color: var(--text); }
+  .t-info { color: var(--text-dim); }
+  .t-ok { color: var(--green); }
+  .t-warn { color: var(--orange); }
+  .t-state { color: var(--violet); }
+  .t-dim { color: var(--text-faint); }
+
+  .t-cursor {
+    display: inline-block;
+    width: 7px; height: 13px;
+    background: var(--cyan);
+    margin-left: 1px;
+    vertical-align: middle;
+    animation: blink 1.2s step-end infinite;
+  }
+
+  @keyframes blink {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0; }
+  }
+
+  /* Type animation */
+  @keyframes type-in {
+    from { width: 0; }
+    to { width: 100%; }
+  }
+
+  .type-1 { animation: type-in 0.4s steps(30,end) 0.5s both; }
+  .type-2 { animation: type-in 0.6s steps(40,end) 1.2s both; }
+  .type-3 { animation: type-in 0.4s steps(25,end) 2s both; }
+  .type-4 { animation: type-in 0.5s steps(35,end) 2.6s both; }
+  .type-5 { animation: type-in 0.3s steps(20,end) 3.2s both; }
+  .type-6 { animation: type-in 0.4s steps(28,end) 3.7s both; }
+  .type-7 { animation: type-in 0.5s steps(32,end) 4.3s both; }
+  .type-8 { animation: type-in 0.4s steps(26,end) 5s both; }
+  .type-9 { animation: type-in 0.6s steps(38,end) 5.6s both; }
+  .type-10 { animation: type-in 0.3s steps(22,end) 6.3s both; }
+
+  /* === SECTION HEADERS === */
+  .section-label {
+    font-size: 10px;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: var(--cyan);
+    margin-bottom: 12px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .section-label::before {
+    content: '';
+    display: inline-block;
+    width: 16px;
+    height: 1px;
+    background: var(--cyan);
+  }
+
+  .section-title {
+    font-family: var(--sans);
+    font-size: clamp(28px, 4vw, 42px);
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+    color: var(--text);
+    margin-bottom: 16px;
+  }
+
+  .section-desc {
+    color: var(--text-dim);
+    font-size: 14px;
+    line-height: 1.7;
+    max-width: 560px;
+  }
+
+  /* === OVERVIEW === */
+  #overview .grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 1px;
+    background: var(--border);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    margin-top: 60px;
+  }
+
+  .overview-card {
+    background: var(--bg-2);
+    padding: 32px;
+    position: relative;
+    transition: background 0.3s;
+  }
+
+  .overview-card:hover { background: var(--bg-3); }
+
+  .overview-card .icon {
+    width: 36px; height: 36px;
+    margin-bottom: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .overview-card h3 {
+    font-family: var(--sans);
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text);
+    margin-bottom: 8px;
+    letter-spacing: -0.02em;
+  }
+
+  .overview-card p {
+    font-size: 12px;
+    color: var(--text-dim);
+    line-height: 1.7;
+  }
+
+  /* === ARCHITECTURE DIAGRAM === */
+  #architecture {
+    background: var(--bg-2);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .arch-diagram {
+    margin-top: 60px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 40px;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .arch-diagram svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+
+  /* === STATE MACHINE === */
+  #pipeline {
+    border-top: 1px solid var(--border);
+  }
+
+  .pipeline-flow {
+    margin-top: 60px;
+    display: flex;
+    align-items: stretch;
+    gap: 0;
+    overflow-x: auto;
+    padding: 20px 0 40px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+
+  .pipeline-step {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .step-box {
+    background: var(--bg-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 20px;
+    min-width: 120px;
+    text-align: center;
+    position: relative;
+    transition: all 0.3s;
+    cursor: default;
+  }
+
+  .step-box:hover {
+    border-color: var(--cyan);
+    background: var(--cyan-dim);
+    transform: translateY(-2px);
+  }
+
+  .step-box:hover .step-num { color: var(--cyan); }
+
+  .step-num {
+    font-size: 10px;
+    color: var(--text-faint);
+    display: block;
+    margin-bottom: 4px;
+    letter-spacing: 0.1em;
+  }
+
+  .step-name {
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text);
+    letter-spacing: -0.01em;
+  }
+
+  .step-desc {
+    font-size: 10px;
+    color: var(--text-faint);
+    margin-top: 4px;
+    line-height: 1.4;
+  }
+
+  .step-arrow {
+    width: 32px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+  }
+
+  .step-arrow::before {
+    content: '';
+    width: 100%;
+    height: 1px;
+    background: linear-gradient(90deg, var(--border), var(--cyan));
+    position: absolute;
+  }
+
+  .step-arrow::after {
+    content: '▶';
+    font-size: 7px;
+    color: var(--cyan);
+    position: relative;
+    z-index: 1;
+    margin-left: 24px;
+  }
+
+  /* Terminal states row */
+  .terminal-states {
+    margin-top: 32px;
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .terminal-badge {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    border: 1px solid;
+  }
+
+  .terminal-badge.complete { color: var(--green); border-color: rgba(34,211,160,0.3); background: var(--green-dim); }
+  .terminal-badge.failed { color: var(--orange); border-color: rgba(255,107,53,0.3); background: var(--orange-dim); }
+  .terminal-badge.rejected { color: var(--violet); border-color: rgba(167,139,250,0.3); background: var(--violet-dim); }
+  .terminal-badge.dead { color: #64748b; border-color: rgba(100,116,139,0.3); background: rgba(100,116,139,0.08); }
+
+  .terminal-badge .dot {
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+
+  /* === TEMPLATES === */
+  #templates {
+    background: var(--bg-2);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .templates-grid {
+    margin-top: 60px;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 16px;
+  }
+
+  .template-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 24px;
+    transition: all 0.3s;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .template-card::before {
+    content: '';
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, var(--accent, var(--cyan)), transparent);
+    opacity: 0;
+    transition: opacity 0.3s;
+  }
+
+  .template-card:hover {
+    border-color: rgba(255,255,255,0.12);
+    transform: translateY(-3px);
+    box-shadow: 0 16px 40px rgba(0,0,0,0.3);
+  }
+
+  .template-card:hover::before { opacity: 1; }
+
+  .template-card .t-id {
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+    margin-bottom: 8px;
+  }
+
+  .template-card h3 {
+    font-family: var(--sans);
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text);
+    margin-bottom: 10px;
+    letter-spacing: -0.02em;
+  }
+
+  .template-card p {
+    font-size: 12px;
+    color: var(--text-dim);
+    line-height: 1.6;
+    margin-bottom: 16px;
+  }
+
+  .template-meta {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .tag {
+    font-size: 10px;
+    padding: 3px 8px;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+    color: var(--text-faint);
+    letter-spacing: 0.05em;
+  }
+
+  .tag.cyan { color: var(--cyan); border-color: rgba(0,212,255,0.2); background: var(--cyan-dim); }
+  .tag.orange { color: var(--orange); border-color: rgba(255,107,53,0.2); background: var(--orange-dim); }
+  .tag.violet { color: var(--violet); border-color: rgba(167,139,250,0.2); background: var(--violet-dim); }
+  .tag.green { color: var(--green); border-color: rgba(34,211,160,0.2); background: var(--green-dim); }
+
+  /* === FEATURES === */
+  .features-grid {
+    margin-top: 60px;
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 1px;
+    background: var(--border);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+
+  .feature-card {
+    background: var(--bg-2);
+    padding: 36px;
+    transition: background 0.3s;
+  }
+
+  .feature-card:hover { background: var(--bg-3); }
+
+  .feature-icon {
+    font-size: 24px;
+    margin-bottom: 16px;
+    display: block;
+  }
+
+  .feature-card h3 {
+    font-family: var(--sans);
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text);
+    margin-bottom: 10px;
+    letter-spacing: -0.02em;
+  }
+
+  .feature-card p {
+    font-size: 12px;
+    color: var(--text-dim);
+    line-height: 1.7;
+  }
+
+  .feature-card code {
+    display: inline;
+    font-family: var(--mono);
+    font-size: 11px;
+    background: rgba(0,212,255,0.08);
+    color: var(--cyan);
+    padding: 1px 6px;
+    border-radius: 3px;
+    border: 1px solid rgba(0,212,255,0.15);
+  }
+
+  /* === API === */
+  #api { border-top: 1px solid var(--border); }
+
+  .api-table {
+    margin-top: 48px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+
+  .api-row {
+    display: grid;
+    grid-template-columns: 90px 260px 1fr;
+    border-bottom: 1px solid var(--border);
+    transition: background 0.2s;
+  }
+
+  .api-row:last-child { border-bottom: none; }
+
+  .api-row:hover { background: rgba(255,255,255,0.02); }
+
+  .api-row.header {
+    background: var(--bg-3);
+    cursor: default;
+  }
+
+  .api-row.header:hover { background: var(--bg-3); }
+
+  .api-cell {
+    padding: 14px 20px;
+    font-size: 12px;
+    border-right: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+  }
+
+  .api-cell:last-child { border-right: none; }
+
+  .method {
+    font-weight: 600;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    padding: 2px 8px;
+    border-radius: 3px;
+    border: 1px solid;
+  }
+
+  .method.get { color: var(--green); border-color: rgba(34,211,160,0.3); background: var(--green-dim); }
+  .method.post { color: var(--cyan); border-color: rgba(0,212,255,0.3); background: var(--cyan-dim); }
+
+  .api-path {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text);
+  }
+
+  .api-desc {
+    color: var(--text-dim);
+  }
+
+  .api-row.header .api-cell {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--text-faint);
+    font-weight: 400;
+  }
+
+  /* === TECH STACK === */
+  #stack {
+    background: var(--bg-2);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .stack-grid {
+    margin-top: 60px;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 16px;
+  }
+
+  .stack-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 24px 20px;
+    text-align: center;
+    background: var(--bg);
+    transition: all 0.3s;
+  }
+
+  .stack-card:hover {
+    border-color: rgba(255,255,255,0.12);
+    background: var(--bg-3);
+    transform: translateY(-2px);
+  }
+
+  .stack-logo {
+    font-size: 28px;
+    margin-bottom: 12px;
+    display: block;
+  }
+
+  .stack-name {
+    font-family: var(--sans);
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+    margin-bottom: 4px;
+    letter-spacing: -0.01em;
+  }
+
+  .stack-role {
+    font-size: 11px;
+    color: var(--text-faint);
+    line-height: 1.4;
+  }
+
+  /* === FOOTER === */
+  footer {
+    border-top: 1px solid var(--border);
+    padding: 40px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    position: relative;
+    z-index: 1;
+  }
+
+  footer .logo {
+    font-family: var(--sans);
+    font-weight: 800;
+    font-size: 14px;
+    letter-spacing: -0.02em;
+  }
+
+  footer .copy {
+    font-size: 11px;
+    color: var(--text-faint);
+  }
+
+  footer .port {
+    font-size: 12px;
+    color: var(--cyan);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  footer .port::before {
+    content: '';
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--green);
+    animation: pulse-dot 2s ease-in-out infinite;
+  }
+
+  @keyframes pulse-dot {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.5; transform: scale(0.8); }
+  }
+
+  /* === ANIMATIONS === */
+  .fade-up {
+    opacity: 0;
+    transform: translateY(24px);
+    transition: opacity 0.6s ease, transform 0.6s ease;
+  }
+
+  .fade-up.visible {
+    opacity: 1;
+    transform: none;
+  }
+
+  .fade-up:nth-child(1) { transition-delay: 0s; }
+  .fade-up:nth-child(2) { transition-delay: 0.08s; }
+  .fade-up:nth-child(3) { transition-delay: 0.16s; }
+  .fade-up:nth-child(4) { transition-delay: 0.24s; }
+  .fade-up:nth-child(5) { transition-delay: 0.32s; }
+  .fade-up:nth-child(6) { transition-delay: 0.4s; }
+
+  /* === SCROLLBAR === */
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(0,212,255,0.3); }
+
+  /* === RESPONSIVE === */
+  @media (max-width: 900px) {
+    .hero-inner { grid-template-columns: 1fr; gap: 40px; }
+    #overview .grid { grid-template-columns: 1fr; }
+    .templates-grid { grid-template-columns: 1fr 1fr; }
+    .features-grid { grid-template-columns: 1fr; }
+    .stack-grid { grid-template-columns: repeat(2, 1fr); }
+    .api-row { grid-template-columns: 80px 1fr; }
+    .api-cell:last-child { display: none; }
+    .nav-links { display: none; }
+  }
+
+  @media (max-width: 600px) {
+    .templates-grid { grid-template-columns: 1fr; }
+    .hero-stats { grid-template-columns: 1fr; }
+    nav { padding: 0 20px; }
+    .container { padding: 0 20px; }
+    section { padding: 60px 0; }
+  }
+
+  /* === HIGHLIGHT BOX === */
+  .callout {
+    background: linear-gradient(135deg, rgba(0,212,255,0.06), rgba(167,139,250,0.04));
+    border: 1px solid rgba(0,212,255,0.15);
+    border-radius: 10px;
+    padding: 24px 28px;
+    margin-top: 32px;
+  }
+
+  .callout p {
+    font-size: 13px;
+    color: var(--text-dim);
+    line-height: 1.8;
+  }
+
+  .callout strong { color: var(--cyan); font-weight: 500; }
+
+</style>
+</head>
+<body>
+
+<!-- NAV -->
+<nav>
+  <div class="nav-logo">
+    <span class="logo-mark"></span>
+    AgentOrbit
+  </div>
+  <ul class="nav-links">
+    <li><a href="#overview">Overview</a></li>
+    <li><a href="#architecture">Architecture</a></li>
+    <li><a href="#pipeline">Pipeline</a></li>
+    <li><a href="#execution-flow">Flow</a></li>
+    <li><a href="#templates">Templates</a></li>
+    <li><a href="#features">Features</a></li>
+    <li><a href="#api">API</a></li>
+    <li><a href="#stack">Stack</a></li>
+  </ul>
+  <span class="nav-tag">v1 · Running</span>
+</nav>
+
+<main>
+
+<!-- ===== HERO ===== -->
+<section id="hero">
+  <div class="hero-glow"></div>
+  <div class="hero-inner">
+    <div>
+      <div class="hero-eyebrow">AI Agent Orchestration System</div>
+      <h1 class="hero-title">
+        Agent<span class="accent">Forge</span>
+      </h1>
+      <p class="hero-subtitle">
+        A production-grade orchestration engine for running isolated AI agents in Docker sandboxes, powered by OpenCode and Claude.
+      </p>
+      <div class="hero-stats">
+        <div class="hero-stat">
+          <span class="num">6</span>
+          <span class="label">Templates</span>
+        </div>
+        <div class="hero-stat">
+          <span class="num">13</span>
+          <span class="label">States</span>
+        </div>
+        <div class="hero-stat">
+          <span class="num">:9091</span>
+          <span class="label">Port</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="hero-terminal">
+      <div class="terminal-bar">
+        <div class="terminal-dot"></div>
+        <div class="terminal-dot"></div>
+        <div class="terminal-dot"></div>
+        <span class="terminal-title">orchestrator · :8080</span>
+      </div>
+      <div class="terminal-body">
+        <span class="t-line type-1"><span class="t-prompt">$ </span><span class="t-cmd">./orchestrator --port 8080</span></span>
+        <span class="t-line type-2"><span class="t-ok">✓</span><span class="t-info"> templates loaded (6 templates)</span></span>
+        <span class="t-line type-3"><span class="t-ok">✓</span><span class="t-info"> pool health check started</span></span>
+        <span class="t-line type-4"><span class="t-ok">✓</span><span class="t-info"> executor started</span></span>
+        <span class="t-line type-5"><span class="t-ok">✓</span><span class="t-info"> listening on :8080</span></span>
+        <span class="t-line t-dim type-6">&nbsp;</span>
+        <span class="t-line type-7"><span class="t-info">exec d2256665: container created</span></span>
+        <span class="t-line type-8"><span class="t-info">exec d2256665: opencode ready</span></span>
+        <span class="t-line type-9"><span class="t-state">exec d2256665: state → executing</span></span>
+        <span class="t-line type-10"><span class="t-ok">exec d2256665: send message OK</span><span class="t-cursor"></span></span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== OVERVIEW ===== -->
+<section id="overview">
+  <div class="container">
+    <div class="section-label">Overview</div>
+    <h2 class="section-title">What is AgentOrbit?</h2>
+    <p class="section-desc">
+      AgentOrbit orchestrates AI agents by spinning up isolated Docker sandboxes per execution, running OpenCode inside each, and streaming results back via SSE — with full state tracking, human-in-the-loop approval, and session persistence.
+    </p>
+
+    <div class="grid">
+      <div class="overview-card fade-up">
+        <div class="icon">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+            <rect x="2" y="2" width="10" height="10" rx="2" stroke="#00d4ff" stroke-width="1.5"/>
+            <rect x="16" y="2" width="10" height="10" rx="2" stroke="#00d4ff" stroke-width="1.5" opacity="0.5"/>
+            <rect x="2" y="16" width="10" height="10" rx="2" stroke="#00d4ff" stroke-width="1.5" opacity="0.5"/>
+            <rect x="16" y="16" width="10" height="10" rx="2" stroke="#00d4ff" stroke-width="1.5" opacity="0.3"/>
+          </svg>
+        </div>
+        <h3>Isolated Sandboxes</h3>
+        <p>Every execution runs in its own Docker container (<code style="color:var(--cyan);background:var(--cyan-dim);padding:1px 5px;border-radius:3px;font-size:11px">af-sandbox:latest</code>) with a fresh OpenCode instance. Full process and filesystem isolation per agent run.</p>
+      </div>
+      <div class="overview-card fade-up">
+        <div class="icon">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+            <circle cx="14" cy="14" r="10" stroke="#ff6b35" stroke-width="1.5"/>
+            <path d="M14 8v6l4 2" stroke="#ff6b35" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <h3>State Machine</h3>
+        <p>13-state execution lifecycle from <code style="color:var(--orange);background:var(--orange-dim);padding:1px 5px;border-radius:3px;font-size:11px">received</code> through <code style="color:var(--orange);background:var(--orange-dim);padding:1px 5px;border-radius:3px;font-size:11px">completed</code>. Automatic retry logic, dead-letter queuing, and timeout recovery.</p>
+      </div>
+      <div class="overview-card fade-up">
+        <div class="icon">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+            <path d="M4 14h4M14 4v4M20 14h4M14 20v4" stroke="#a78bfa" stroke-width="1.5" stroke-linecap="round"/>
+            <circle cx="14" cy="14" r="5" stroke="#a78bfa" stroke-width="1.5"/>
+          </svg>
+        </div>
+        <h3>Real-time Streaming</h3>
+        <p>SSE (Server-Sent Events) relay bridges OpenCode sandbox events to the browser. Tool calls, text deltas, state changes, and warnings stream live with zero polling.</p>
+      </div>
+      <div class="overview-card fade-up">
+        <div class="icon">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+            <path d="M8 4h12v6l-4 4 4 4v6H8v-6l4-4-4-4V4z" stroke="#22d3a0" stroke-width="1.5" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <h3>Template System</h3>
+        <p>Agents are defined by JSON templates with model selection, data sources, default prompts, parameter schemas, confidence thresholds, and sandbox strategy configuration.</p>
+      </div>
+      <div class="overview-card fade-up">
+        <div class="icon">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+            <rect x="4" y="8" width="20" height="14" rx="2" stroke="#00d4ff" stroke-width="1.5"/>
+            <path d="M10 8V6a4 4 0 018 0v2" stroke="#00d4ff" stroke-width="1.5"/>
+            <circle cx="14" cy="15" r="2" fill="#00d4ff"/>
+          </svg>
+        </div>
+        <h3>Human-in-the-Loop</h3>
+        <p>Permission gating pauses execution when the agent requests risky actions. Operators approve, edit, or reject — with 24-hour expiry and confidence-based auto-approval.</p>
+      </div>
+      <div class="overview-card fade-up">
+        <div class="icon">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+            <path d="M6 20l4-8 4 6 3-4 5 6" stroke="#ff6b35" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="2" y="2" width="24" height="24" rx="3" stroke="#ff6b35" stroke-width="1.5" opacity="0.4"/>
+          </svg>
+        </div>
+        <h3>Session Continuity</h3>
+        <p>Sessions are persisted to disk after completion. Follow-up messages restore the conversation into a new container, preserving full context across executions.</p>
+      </div>
+    </div>
+
+    <div class="callout">
+      <p>
+        AgentOrbit treats each agent invocation as a <strong>first-class execution</strong>: provisioned, tracked, audited, and delivered. The orchestrator never talks to the LLM directly — it delegates entirely to an OpenCode instance running inside the sandbox, communicating via HTTP and SSE over a private Docker network.
+      </p>
+    </div>
+  </div>
+</section>
+
+<!-- ===== ARCHITECTURE ===== -->
+<section id="architecture">
+  <div class="container">
+    <div class="section-label">Architecture</div>
+    <h2 class="section-title">System Architecture</h2>
+    <p class="section-desc">
+      The orchestrator manages the full lifecycle: it receives triggers, provisions containers, and bridges the sandbox to the browser. OpenCode inside each sandbox handles all LLM interaction.
+    </p>
+
+    <div class="arch-diagram">
+      <svg viewBox="0 0 1040 480" xmlns="http://www.w3.org/2000/svg" font-family="JetBrains Mono, monospace">
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#00d4ff" opacity="0.7"/>
+          </marker>
+          <marker id="arrow-orange" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#ff6b35" opacity="0.7"/>
+          </marker>
+          <marker id="arrow-violet" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#a78bfa" opacity="0.7"/>
+          </marker>
+          <marker id="arrow-green" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#22d3a0" opacity="0.7"/>
+          </marker>
+          <filter id="glow">
+            <feGaussianBlur stdDeviation="2" result="blur"/>
+            <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+          </filter>
+          <!-- animated dash -->
+          <style>
+            .flow-line { stroke-dasharray: 8 4; animation: flow 1.5s linear infinite; }
+            .flow-line-rev { stroke-dasharray: 8 4; animation: flow-rev 1.5s linear infinite; }
+            .flow-slow { stroke-dasharray: 6 6; animation: flow 2.5s linear infinite; }
+            @keyframes flow { to { stroke-dashoffset: -24; } }
+            @keyframes flow-rev { to { stroke-dashoffset: 24; } }
+          </style>
+        </defs>
+
+        <!-- Background regions -->
+        <!-- External triggers zone -->
+        <rect x="10" y="20" width="160" height="440" rx="8" fill="rgba(255,107,53,0.04)" stroke="rgba(255,107,53,0.12)" stroke-width="1"/>
+        <text x="90" y="44" text-anchor="middle" font-size="9" fill="#ff6b35" letter-spacing="1.5" opacity="0.7">TRIGGERS</text>
+
+        <!-- Orchestrator zone -->
+        <rect x="190" y="20" width="300" height="440" rx="8" fill="rgba(0,212,255,0.04)" stroke="rgba(0,212,255,0.12)" stroke-width="1"/>
+        <text x="340" y="44" text-anchor="middle" font-size="9" fill="#00d4ff" letter-spacing="1.5" opacity="0.7">ORCHESTRATOR</text>
+
+        <!-- Sandbox zone -->
+        <rect x="510" y="20" width="260" height="440" rx="8" fill="rgba(167,139,250,0.04)" stroke="rgba(167,139,250,0.12)" stroke-width="1"/>
+        <text x="640" y="44" text-anchor="middle" font-size="9" fill="#a78bfa" letter-spacing="1.5" opacity="0.7">DOCKER SANDBOX</text>
+
+        <!-- LLM zone -->
+        <rect x="790" y="20" width="240" height="440" rx="8" fill="rgba(34,211,160,0.04)" stroke="rgba(34,211,160,0.12)" stroke-width="1"/>
+        <text x="910" y="44" text-anchor="middle" font-size="9" fill="#22d3a0" letter-spacing="1.5" opacity="0.7">LLM PROVIDERS</text>
+
+        <!-- ======= TRIGGER BOXES ======= -->
+        <!-- Webhook -->
+        <rect x="24" y="68" width="132" height="48" rx="5" fill="#131921" stroke="rgba(255,107,53,0.3)" stroke-width="1"/>
+        <text x="90" y="88" text-anchor="middle" font-size="10" fill="#ff6b35" font-weight="600">Webhook</text>
+        <text x="90" y="103" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">HTTP POST</text>
+
+        <!-- Chat UI -->
+        <rect x="24" y="134" width="132" height="48" rx="5" fill="#131921" stroke="rgba(255,107,53,0.3)" stroke-width="1"/>
+        <text x="90" y="154" text-anchor="middle" font-size="10" fill="#ff6b35" font-weight="600">Chat UI</text>
+        <text x="90" y="169" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">Browser / SSE</text>
+
+        <!-- Scheduler -->
+        <rect x="24" y="200" width="132" height="48" rx="5" fill="#131921" stroke="rgba(255,107,53,0.3)" stroke-width="1"/>
+        <text x="90" y="220" text-anchor="middle" font-size="10" fill="#ff6b35" font-weight="600">Scheduler</text>
+        <text x="90" y="235" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">Cron / Triggers</text>
+
+        <!-- API -->
+        <rect x="24" y="266" width="132" height="48" rx="5" fill="#131921" stroke="rgba(255,107,53,0.3)" stroke-width="1"/>
+        <text x="90" y="286" text-anchor="middle" font-size="10" fill="#ff6b35" font-weight="600">REST API</text>
+        <text x="90" y="301" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">/api/executions</text>
+
+        <!-- ======= ORCHESTRATOR BOXES ======= -->
+        <!-- Server / Router -->
+        <rect x="208" y="68" width="130" height="48" rx="5" fill="#131921" stroke="rgba(0,212,255,0.25)" stroke-width="1"/>
+        <text x="273" y="88" text-anchor="middle" font-size="10" fill="#00d4ff" font-weight="600">HTTP Server</text>
+        <text x="273" y="103" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">server.go</text>
+
+        <!-- Executor -->
+        <rect x="352" y="68" width="120" height="48" rx="5" fill="#131921" stroke="rgba(0,212,255,0.25)" stroke-width="1"/>
+        <text x="412" y="88" text-anchor="middle" font-size="10" fill="#00d4ff" font-weight="600">Executor</text>
+        <text x="412" y="103" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">queue loop</text>
+
+        <!-- Orchestrator core -->
+        <rect x="208" y="155" width="264" height="64" rx="5" fill="#0d1117" stroke="rgba(0,212,255,0.35)" stroke-width="1.5"/>
+        <text x="340" y="177" text-anchor="middle" font-size="11" fill="#00d4ff" font-weight="700">Orchestrator</text>
+        <text x="340" y="194" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">state machine · retry · confidence</text>
+        <text x="340" y="207" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">permission gating · session persist</text>
+
+        <!-- Template Registry -->
+        <rect x="208" y="245" width="120" height="48" rx="5" fill="#131921" stroke="rgba(0,212,255,0.2)" stroke-width="1"/>
+        <text x="268" y="265" text-anchor="middle" font-size="10" fill="#00d4ff" font-weight="600">Templates</text>
+        <text x="268" y="280" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">JSON registry</text>
+
+        <!-- SQLite Store -->
+        <rect x="352" y="245" width="120" height="48" rx="5" fill="#131921" stroke="rgba(0,212,255,0.2)" stroke-width="1"/>
+        <text x="412" y="265" text-anchor="middle" font-size="10" fill="#00d4ff" font-weight="600">SQLite Store</text>
+        <text x="412" y="280" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">state · chat · logs</text>
+
+        <!-- Chat Relay -->
+        <rect x="208" y="320" width="264" height="48" rx="5" fill="#131921" stroke="rgba(0,212,255,0.2)" stroke-width="1"/>
+        <text x="340" y="340" text-anchor="middle" font-size="10" fill="#00d4ff" font-weight="600">Chat Relay + SSE Broker</text>
+        <text x="340" y="355" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">event transform · browser push</text>
+
+        <!-- Docker Manager -->
+        <rect x="208" y="393" width="130" height="48" rx="5" fill="#131921" stroke="rgba(0,212,255,0.2)" stroke-width="1"/>
+        <text x="273" y="413" text-anchor="middle" font-size="10" fill="#00d4ff" font-weight="600">Docker Manager</text>
+        <text x="273" y="428" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">container lifecycle</text>
+
+        <!-- Pool Manager -->
+        <rect x="352" y="393" width="120" height="48" rx="5" fill="#131921" stroke="rgba(0,212,255,0.2)" stroke-width="1"/>
+        <text x="412" y="413" text-anchor="middle" font-size="10" fill="#00d4ff" font-weight="600">Pool Manager</text>
+        <text x="412" y="428" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">pre-warmed VMs</text>
+
+        <!-- ======= SANDBOX BOXES ======= -->
+        <!-- Sandbox container wrapper -->
+        <rect x="526" y="68" width="228" height="260" rx="6" fill="rgba(167,139,250,0.04)" stroke="rgba(167,139,250,0.2)" stroke-width="1" stroke-dasharray="4 3"/>
+        <text x="640" y="86" text-anchor="middle" font-size="9" fill="rgba(167,139,250,0.5)" letter-spacing="1">af-sandbox container</text>
+
+        <!-- OpenCode -->
+        <rect x="546" y="96" width="188" height="64" rx="5" fill="#0d1117" stroke="rgba(167,139,250,0.4)" stroke-width="1.5"/>
+        <text x="640" y="118" text-anchor="middle" font-size="11" fill="#a78bfa" font-weight="700">OpenCode</text>
+        <text x="640" y="134" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">web mode · :4096</text>
+        <text x="640" y="148" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">SSE events + HTTP API</text>
+
+        <!-- Agent Tools -->
+        <rect x="546" y="178" width="88" height="48" rx="5" fill="#131921" stroke="rgba(167,139,250,0.2)" stroke-width="1"/>
+        <text x="590" y="198" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="600">Tools</text>
+        <text x="590" y="213" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">bash·web·fs</text>
+
+        <!-- Session -->
+        <rect x="646" y="178" width="88" height="48" rx="5" fill="#131921" stroke="rgba(167,139,250,0.2)" stroke-width="1"/>
+        <text x="690" y="198" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="600">Session</text>
+        <text x="690" y="213" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">messages·state</text>
+
+        <!-- Template Skills -->
+        <rect x="546" y="244" width="188" height="48" rx="5" fill="#131921" stroke="rgba(167,139,250,0.15)" stroke-width="1"/>
+        <text x="640" y="264" text-anchor="middle" font-size="9" fill="rgba(167,139,250,0.7)" font-weight="600">Template Skills (AGENTS.md)</text>
+        <text x="640" y="279" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.3)">mounted read-only</text>
+
+        <!-- Session Persist (bottom) -->
+        <rect x="526" y="355" width="228" height="48" rx="5" fill="#131921" stroke="rgba(167,139,250,0.2)" stroke-width="1"/>
+        <text x="640" y="375" text-anchor="middle" font-size="10" fill="#a78bfa" font-weight="600">Session Persist</text>
+        <text x="640" y="390" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">/data/sessions volume</text>
+
+        <!-- ======= LLM BOXES ======= -->
+        <rect x="808" y="68" width="204" height="80" rx="5" fill="#0d1117" stroke="rgba(34,211,160,0.35)" stroke-width="1.5"/>
+        <text x="910" y="95" text-anchor="middle" font-size="11" fill="#22d3a0" font-weight="700">OpenRouter</text>
+        <text x="910" y="113" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">LLM API proxy</text>
+        <text x="910" y="128" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">claude-haiku · claude-sonnet</text>
+
+        <rect x="808" y="168" width="204" height="60" rx="5" fill="#131921" stroke="rgba(34,211,160,0.2)" stroke-width="1"/>
+        <text x="910" y="191" text-anchor="middle" font-size="10" fill="#22d3a0" font-weight="600">Anthropic / Claude</text>
+        <text x="910" y="207" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">claude-haiku-4.5 · sonnet-4</text>
+
+        <rect x="808" y="248" width="204" height="48" rx="5" fill="#131921" stroke="rgba(34,211,160,0.15)" stroke-width="1"/>
+        <text x="910" y="268" text-anchor="middle" font-size="10" fill="rgba(34,211,160,0.6)" font-weight="600">Other Providers</text>
+        <text x="910" y="284" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.3)">via OpenRouter</text>
+
+        <!-- ======= CONNECTIONS ======= -->
+        <!-- Triggers → Server -->
+        <line x1="156" y1="92" x2="206" y2="92" stroke="#ff6b35" stroke-width="1.5" opacity="0.6" marker-end="url(#arrow-orange)" class="flow-line"/>
+        <line x1="156" y1="158" x2="206" y2="175" stroke="#ff6b35" stroke-width="1.5" opacity="0.6" marker-end="url(#arrow-orange)" class="flow-line"/>
+        <line x1="156" y1="224" x2="206" y2="190" stroke="#ff6b35" stroke-width="1.5" opacity="0.4" marker-end="url(#arrow-orange)" class="flow-slow"/>
+        <line x1="156" y1="290" x2="206" y2="195" stroke="#ff6b35" stroke-width="1.5" opacity="0.4" marker-end="url(#arrow-orange)" class="flow-slow"/>
+
+        <!-- Server → Executor -->
+        <line x1="338" y1="92" x2="350" y2="92" stroke="#00d4ff" stroke-width="1.5" opacity="0.6" marker-end="url(#arrow)" class="flow-line"/>
+
+        <!-- Server → Orchestrator -->
+        <line x1="273" y1="116" x2="273" y2="153" stroke="#00d4ff" stroke-width="1.5" opacity="0.5" marker-end="url(#arrow)" class="flow-line"/>
+
+        <!-- Executor → Orchestrator -->
+        <line x1="412" y1="116" x2="412" y2="153" stroke="#00d4ff" stroke-width="1.5" opacity="0.5" marker-end="url(#arrow)" class="flow-line"/>
+
+        <!-- Orchestrator → Templates -->
+        <line x1="268" y1="219" x2="268" y2="243" stroke="#00d4ff" stroke-width="1" opacity="0.4" marker-end="url(#arrow)" class="flow-slow"/>
+
+        <!-- Orchestrator → Store -->
+        <line x1="412" y1="219" x2="412" y2="243" stroke="#00d4ff" stroke-width="1" opacity="0.4" marker-end="url(#arrow)" class="flow-slow"/>
+
+        <!-- Orchestrator → Chat Relay -->
+        <line x1="340" y1="219" x2="340" y2="318" stroke="#00d4ff" stroke-width="1" opacity="0.3" marker-end="url(#arrow)" class="flow-slow"/>
+
+        <!-- Orchestrator → Docker Manager -->
+        <line x1="273" y1="294" x2="273" y2="391" stroke="#00d4ff" stroke-width="1" opacity="0.3" marker-end="url(#arrow)" class="flow-slow"/>
+
+        <!-- Docker Manager → Sandbox -->
+        <line x1="338" y1="417" x2="524" y2="390" stroke="#00d4ff" stroke-width="1.5" opacity="0.5" marker-end="url(#arrow)" class="flow-line"/>
+
+        <!-- Orchestrator → Sandbox (HTTP) -->
+        <line x1="472" y1="175" x2="524" y2="130" stroke="#a78bfa" stroke-width="1.5" opacity="0.7" marker-end="url(#arrow-violet)" class="flow-line"/>
+        <text x="490" y="145" font-size="8" fill="#a78bfa" opacity="0.7" transform="rotate(-20 490 145)">HTTP/SSE</text>
+
+        <!-- Chat Relay ← Sandbox (SSE back) -->
+        <line x1="524" y1="345" x2="474" y2="340" stroke="#a78bfa" stroke-width="1.5" opacity="0.6" marker-end="url(#arrow-violet)" class="flow-line-rev"/>
+        <text x="488" y="328" font-size="8" fill="#a78bfa" opacity="0.7">SSE events</text>
+
+        <!-- Chat Relay → Browser (SSE) -->
+        <line x1="208" y1="344" x2="156" y2="164" stroke="#00d4ff" stroke-width="1.5" opacity="0.5" marker-end="url(#arrow)" class="flow-line"/>
+
+        <!-- Sandbox → Session Persist -->
+        <line x1="640" y1="328" x2="640" y2="353" stroke="#a78bfa" stroke-width="1" opacity="0.4" marker-end="url(#arrow-violet)" class="flow-slow"/>
+
+        <!-- Session Persist → Orchestrator -->
+        <line x1="526" y1="379" x2="474" y2="200" stroke="#a78bfa" stroke-width="1" opacity="0.2" stroke-dasharray="3 5"/>
+
+        <!-- OpenCode → OpenRouter -->
+        <line x1="734" y1="130" x2="806" y2="108" stroke="#22d3a0" stroke-width="1.5" opacity="0.7" marker-end="url(#arrow-green)" class="flow-line"/>
+        <text x="756" y="115" font-size="8" fill="#22d3a0" opacity="0.7">HTTPS</text>
+
+        <!-- Labels on sandbox internal -->
+        <line x1="590" y1="178" x2="590" y2="162" stroke="#a78bfa" stroke-width="1" opacity="0.3" marker-end="url(#arrow-violet)"/>
+        <line x1="690" y1="178" x2="690" y2="162" stroke="#a78bfa" stroke-width="1" opacity="0.3" marker-end="url(#arrow-violet)"/>
+
+      </svg>
+    </div>
+
+    <div class="callout">
+      <p>
+        The orchestrator communicates with sandboxes via <strong>HTTP + SSE over a private Docker network</strong> (never exposed externally). Each sandbox runs OpenCode in web mode on port 4096. The ChatRelay translates raw OpenCode SSE events (session.diff, message.part.delta, etc.) into typed browser events streamed via the SSE broker.
+      </p>
+    </div>
+  </div>
+</section>
+
+<!-- ===== PIPELINE ===== -->
+<section id="pipeline">
+  <div class="container">
+    <div class="section-label">Execution Lifecycle</div>
+    <h2 class="section-title">13-State Execution Pipeline</h2>
+    <p class="section-desc">
+      Every agent invocation moves through a defined state machine. The executor polls the queue, the orchestrator transitions states, and all transitions are logged to SQLite.
+    </p>
+
+    <div class="pipeline-flow">
+      <div class="pipeline-step">
+        <div class="step-box">
+          <span class="step-num">01</span>
+          <div class="step-name">received</div>
+          <div class="step-desc">Event ingested</div>
+        </div>
+      </div>
+      <div class="step-arrow"></div>
+      <div class="pipeline-step">
+        <div class="step-box">
+          <span class="step-num">02</span>
+          <div class="step-name">queued</div>
+          <div class="step-desc">Awaiting worker</div>
+        </div>
+      </div>
+      <div class="step-arrow"></div>
+      <div class="pipeline-step">
+        <div class="step-box">
+          <span class="step-num">03</span>
+          <div class="step-name">provisioning</div>
+          <div class="step-desc">Container start</div>
+        </div>
+      </div>
+      <div class="step-arrow"></div>
+      <div class="pipeline-step">
+        <div class="step-box">
+          <span class="step-num">04</span>
+          <div class="step-name">executing</div>
+          <div class="step-desc">Agent running</div>
+        </div>
+      </div>
+      <div class="step-arrow"></div>
+      <div class="pipeline-step">
+        <div class="step-box" style="border-color:rgba(167,139,250,0.3)">
+          <span class="step-num">05</span>
+          <div class="step-name" style="color:var(--violet)">awaiting</div>
+          <div class="step-desc">Human review</div>
+        </div>
+      </div>
+      <div class="step-arrow"></div>
+      <div class="pipeline-step">
+        <div class="step-box">
+          <span class="step-num">06</span>
+          <div class="step-name">collecting</div>
+          <div class="step-desc">Get messages</div>
+        </div>
+      </div>
+      <div class="step-arrow"></div>
+      <div class="pipeline-step">
+        <div class="step-box">
+          <span class="step-num">07</span>
+          <div class="step-name">delivering</div>
+          <div class="step-desc">Webhook/output</div>
+        </div>
+      </div>
+      <div class="step-arrow"></div>
+      <div class="pipeline-step">
+        <div class="step-box" style="border-color:rgba(34,211,160,0.4)">
+          <span class="step-num">08</span>
+          <div class="step-name" style="color:var(--green)">completed</div>
+          <div class="step-desc">Terminal ✓</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="terminal-states">
+      <div class="terminal-badge complete"><div class="dot"></div>completed — success</div>
+      <div class="terminal-badge failed"><div class="dot"></div>failed — all retries exhausted</div>
+      <div class="terminal-badge rejected"><div class="dot"></div>rejected — human denied</div>
+      <div class="terminal-badge dead"><div class="dot"></div>dead_letter — unrecoverable</div>
+      <div class="terminal-badge" style="color:#64748b;border-color:rgba(100,116,139,0.3);background:rgba(100,116,139,0.08)"><div class="dot" style="background:#64748b"></div>timed_out → retrying</div>
+    </div>
+
+    <div class="callout" style="margin-top:32px">
+      <p>
+        <strong>Retry logic:</strong> Failed executions retry up to <code style="color:var(--cyan);background:var(--cyan-dim);padding:1px 5px;border-radius:3px;font-size:11px">max_attempts</code> times with exponential backoff. After exhausting retries, executions move to <code style="color:var(--orange);background:var(--orange-dim);padding:1px 5px;border-radius:3px;font-size:11px">dead_letter</code>. The recovery loop re-queues <code style="color:var(--violet);background:var(--violet-dim);padding:1px 5px;border-radius:3px;font-size:11px">timed_out</code> executions on orchestrator restart.
+      </p>
+    </div>
+  </div>
+</section>
+
+<!-- ===== EXECUTION FLOW ===== -->
+<section id="execution-flow" style="background:var(--bg-2);border-top:1px solid var(--border);border-bottom:1px solid var(--border);">
+  <div class="container">
+    <div class="section-label">Deep Dive</div>
+    <h2 class="section-title">Execution Flow Diagrams</h2>
+    <p class="section-desc">
+      Three diagrams: the full orchestration pipeline (swimlane), what happens inside a sandbox container (lifecycle), and how a dead sandbox is restored for follow-up messages.
+    </p>
+
+    <!-- ── DIAGRAM 1: FULL EXECUTION SWIMLANE ── -->
+    <div style="margin-top:56px">
+      <div style="font-size:11px;letter-spacing:0.15em;text-transform:uppercase;color:var(--cyan);margin-bottom:16px;display:flex;align-items:center;gap:8px">
+        <span style="display:inline-block;width:12px;height:1px;background:var(--cyan)"></span>
+        Diagram 1 — Full Orchestration Swimlane
+      </div>
+      <div class="arch-diagram" style="padding:0;overflow-x:auto;">
+        <svg id="flow1" viewBox="0 0 1080 1020" xmlns="http://www.w3.org/2000/svg" font-family="JetBrains Mono,monospace" style="min-width:780px">
+          <defs>
+            <marker id="f1-arr" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(0,212,255,0.8)"/></marker>
+            <marker id="f1-arr-o" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(255,107,53,0.8)"/></marker>
+            <marker id="f1-arr-v" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(167,139,250,0.8)"/></marker>
+            <marker id="f1-arr-g" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(34,211,160,0.8)"/></marker>
+            <marker id="f1-arr-dim" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(226,232,240,0.25)"/></marker>
+            <style>
+              .da1{stroke-dasharray:7 4;animation:da 1.4s linear infinite}
+              .da2{stroke-dasharray:7 4;animation:da 1.8s linear infinite}
+              .da3{stroke-dasharray:7 4;animation:da 2.2s linear infinite}
+              .da-rev{stroke-dasharray:6 4;animation:da-r 1.6s linear infinite}
+              @keyframes da{to{stroke-dashoffset:-22}}
+              @keyframes da-r{to{stroke-dashoffset:22}}
+            </style>
+          </defs>
+
+          <!-- ── SWIMLANE HEADERS ── -->
+          <!-- Browser -->
+          <rect x="0" y="0" width="180" height="1020" fill="rgba(255,107,53,0.03)" stroke="rgba(255,107,53,0.1)" stroke-width="1"/>
+          <rect x="0" y="0" width="180" height="36" fill="rgba(255,107,53,0.12)"/>
+          <text x="90" y="22" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="700" letter-spacing="1.5">BROWSER / USER</text>
+
+          <!-- Orchestrator -->
+          <rect x="180" y="0" width="260" height="1020" fill="rgba(0,212,255,0.025)" stroke="rgba(0,212,255,0.08)" stroke-width="1"/>
+          <rect x="180" y="0" width="260" height="36" fill="rgba(0,212,255,0.1)"/>
+          <text x="310" y="22" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700" letter-spacing="1.5">ORCHESTRATOR</text>
+
+          <!-- Docker -->
+          <rect x="440" y="0" width="200" height="1020" fill="rgba(99,179,237,0.025)" stroke="rgba(99,179,237,0.08)" stroke-width="1"/>
+          <rect x="440" y="0" width="200" height="36" fill="rgba(99,179,237,0.1)"/>
+          <text x="540" y="22" text-anchor="middle" font-size="9" fill="#63b3ed" font-weight="700" letter-spacing="1.5">DOCKER ENGINE</text>
+
+          <!-- Sandbox -->
+          <rect x="640" y="0" width="220" height="1020" fill="rgba(167,139,250,0.025)" stroke="rgba(167,139,250,0.08)" stroke-width="1"/>
+          <rect x="640" y="0" width="220" height="36" fill="rgba(167,139,250,0.1)"/>
+          <text x="750" y="22" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="700" letter-spacing="1.5">SANDBOX (sb-{id})</text>
+
+          <!-- LLM -->
+          <rect x="860" y="0" width="220" height="1020" fill="rgba(34,211,160,0.025)" stroke="rgba(34,211,160,0.08)" stroke-width="1"/>
+          <rect x="860" y="0" width="220" height="36" fill="rgba(34,211,160,0.1)"/>
+          <text x="970" y="22" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="700" letter-spacing="1.5">OPENROUTER / LLM</text>
+
+          <!-- ══════════════════════════════ ROW 1: TRIGGER ══════════════════════════════ -->
+          <text x="540" y="58" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.2)" letter-spacing="2">── TRIGGER ─────────────────────────────────────────────────────────────────────</text>
+
+          <!-- User submits execution -->
+          <rect x="10" y="66" width="160" height="44" rx="5" fill="#131921" stroke="rgba(255,107,53,0.4)" stroke-width="1.5"/>
+          <text x="90" y="85" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="700">User submits</text>
+          <text x="90" y="100" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">POST /api/executions</text>
+
+          <!-- Orchestrator: SubmitExecution -->
+          <rect x="196" y="66" width="228" height="44" rx="5" fill="#0d1117" stroke="rgba(0,212,255,0.3)" stroke-width="1.5"/>
+          <text x="310" y="85" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">SubmitExecution()</text>
+          <text x="310" y="100" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">store.Create → received → queued</text>
+
+          <!-- Arrows row 1 -->
+          <line x1="170" y1="88" x2="194" y2="88" stroke="rgba(255,107,53,0.7)" stroke-width="1.5" marker-end="url(#f1-arr-o)" class="da1"/>
+
+          <!-- ══════════════════════════════ ROW 2: PROVISION ══════════════════════════════ -->
+          <text x="540" y="130" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.2)" letter-spacing="2">── PROVISIONING ────────────────────────────────────────────────────────────────</text>
+
+          <!-- Executor picks up -->
+          <rect x="196" y="138" width="228" height="44" rx="5" fill="#0d1117" stroke="rgba(0,212,255,0.3)" stroke-width="1.5"/>
+          <text x="310" y="156" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">Executor.poll()</text>
+          <text x="310" y="171" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">queued → provisioning</text>
+
+          <!-- Docker: create container -->
+          <rect x="452" y="138" width="176" height="44" rx="5" fill="#0d1117" stroke="rgba(99,179,237,0.35)" stroke-width="1.5"/>
+          <text x="540" y="156" text-anchor="middle" font-size="9" fill="#63b3ed" font-weight="700">docker run</text>
+          <text x="540" y="171" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">af-sandbox:latest sb-{id}</text>
+
+          <!-- Sandbox: container starts -->
+          <rect x="652" y="138" width="196" height="44" rx="5" fill="#0d1117" stroke="rgba(167,139,250,0.3)" stroke-width="1.5"/>
+          <text x="750" y="156" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="700">entrypoint.sh</text>
+          <text x="750" y="171" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">write config · mount templates</text>
+
+          <!-- Arrows row 2 -->
+          <line x1="310" y1="110" x2="310" y2="136" stroke="rgba(0,212,255,0.5)" stroke-width="1.2" marker-end="url(#f1-arr)" class="da2"/>
+          <line x1="424" y1="160" x2="450" y2="160" stroke="rgba(0,212,255,0.6)" stroke-width="1.5" marker-end="url(#f1-arr)" class="da1"/>
+          <line x1="628" y1="160" x2="650" y2="160" stroke="rgba(99,179,237,0.6)" stroke-width="1.5" marker-end="url(#f1-arr-v)" class="da1"/>
+
+          <!-- Pool note -->
+          <rect x="452" y="188" width="176" height="28" rx="4" fill="rgba(167,139,250,0.06)" stroke="rgba(167,139,250,0.15)" stroke-width="1" stroke-dasharray="3 3"/>
+          <text x="540" y="205" text-anchor="middle" font-size="8" fill="rgba(167,139,250,0.6)">OR: pool.Acquire() if pool strategy</text>
+
+          <!-- ══════════════════════════════ ROW 3: OPENCODE READY ══════════════════════════════ -->
+          <text x="540" y="234" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.2)" letter-spacing="2">── EXECUTING ───────────────────────────────────────────────────────────────────</text>
+
+          <!-- Sandbox: opencode starts -->
+          <rect x="652" y="242" width="196" height="44" rx="5" fill="#0d1117" stroke="rgba(167,139,250,0.3)" stroke-width="1.5"/>
+          <text x="750" y="260" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="700">opencode web :4096</text>
+          <text x="750" y="275" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">HTTP server ready</text>
+
+          <!-- Orchestrator: WaitForReady + session -->
+          <rect x="196" y="242" width="228" height="44" rx="5" fill="#0d1117" stroke="rgba(0,212,255,0.3)" stroke-width="1.5"/>
+          <text x="310" y="260" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">WaitForReady(30s)</text>
+          <text x="310" y="275" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">poll GET /session/status</text>
+
+          <!-- Arrows row 3 -->
+          <line x1="750" y1="182" x2="750" y2="240" stroke="rgba(167,139,250,0.5)" stroke-width="1.2" marker-end="url(#f1-arr-v)" class="da2"/>
+          <line x1="424" y1="264" x2="650" y2="264" stroke="rgba(0,212,255,0.4)" stroke-width="1.2" marker-end="url(#f1-arr)" stroke-dasharray="4 3"/>
+
+          <!-- Orchestrator: CreateSession + ChatRelay -->
+          <rect x="196" y="300" width="228" height="44" rx="5" fill="#0d1117" stroke="rgba(0,212,255,0.3)" stroke-width="1.5"/>
+          <text x="310" y="318" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">CreateSession + StartRelay</text>
+          <text x="310" y="333" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">POST /session · subscribe SSE</text>
+
+          <line x1="310" y1="286" x2="310" y2="298" stroke="rgba(0,212,255,0.5)" stroke-width="1.2" marker-end="url(#f1-arr)" class="da2"/>
+
+          <!-- Sandbox: session created -->
+          <rect x="652" y="300" width="196" height="44" rx="5" fill="#0d1117" stroke="rgba(167,139,250,0.25)" stroke-width="1"/>
+          <text x="750" y="318" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="600">session created</text>
+          <text x="750" y="333" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">ses_{id} ready</text>
+
+          <line x1="424" y1="322" x2="650" y2="322" stroke="rgba(0,212,255,0.4)" stroke-width="1.2" marker-end="url(#f1-arr)" stroke-dasharray="4 3"/>
+          <line x1="650" y1="314" x2="424" y2="314" stroke="rgba(167,139,250,0.35)" stroke-width="1" marker-end="url(#f1-arr-v)" stroke-dasharray="3 4"/>
+
+          <!-- ══════════════════════════════ ROW 4: AGENT RUNS ══════════════════════════════ -->
+
+          <!-- Orchestrator: buildPrompt + SendMessage -->
+          <rect x="196" y="362" width="228" height="44" rx="5" fill="#0d1117" stroke="rgba(0,212,255,0.35)" stroke-width="1.5"/>
+          <text x="310" y="380" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">buildPrompt + SendMessage</text>
+          <text x="310" y="395" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">POST /session/{id}/message ⟶ blocks</text>
+
+          <line x1="310" y1="344" x2="310" y2="360" stroke="rgba(0,212,255,0.5)" stroke-width="1.2" marker-end="url(#f1-arr)" class="da2"/>
+          <line x1="424" y1="384" x2="650" y2="384" stroke="rgba(0,212,255,0.5)" stroke-width="1.5" marker-end="url(#f1-arr)" class="da1"/>
+
+          <!-- Sandbox: agent processes -->
+          <rect x="652" y="362" width="196" height="44" rx="5" fill="#0d1117" stroke="rgba(167,139,250,0.35)" stroke-width="1.5"/>
+          <text x="750" y="380" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="700">Agent processes prompt</text>
+          <text x="750" y="395" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">tool calls: webfetch · bash · grep</text>
+
+          <!-- LLM: API calls -->
+          <rect x="872" y="362" width="196" height="44" rx="5" fill="#0d1117" stroke="rgba(34,211,160,0.35)" stroke-width="1.5"/>
+          <text x="970" y="380" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="700">LLM completions</text>
+          <text x="970" y="395" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">claude-haiku / claude-sonnet</text>
+
+          <line x1="848" y1="384" x2="870" y2="384" stroke="rgba(34,211,160,0.6)" stroke-width="1.5" marker-end="url(#f1-arr-g)" class="da1"/>
+          <line x1="870" y1="376" x2="848" y2="376" stroke="rgba(34,211,160,0.4)" stroke-width="1" marker-end="url(#f1-arr-g)" class="da-rev"/>
+
+          <!-- ══════════════════════════════ ROW 5: SSE STREAMING ══════════════════════════════ -->
+
+          <!-- Sandbox: SSE events -->
+          <rect x="652" y="422" width="196" height="44" rx="5" fill="#0d1117" stroke="rgba(167,139,250,0.25)" stroke-width="1"/>
+          <text x="750" y="440" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="600">SSE events emitted</text>
+          <text x="750" y="455" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">session.diff · message.part.delta</text>
+
+          <line x1="750" y1="406" x2="750" y2="420" stroke="rgba(167,139,250,0.4)" stroke-width="1.2" marker-end="url(#f1-arr-v)" class="da3"/>
+
+          <!-- Orchestrator: ChatRelay transforms -->
+          <rect x="196" y="422" width="228" height="44" rx="5" fill="#0d1117" stroke="rgba(0,212,255,0.25)" stroke-width="1"/>
+          <text x="310" y="440" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="600">ChatRelay.transformEvent()</text>
+          <text x="310" y="455" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">→ tool_start · message_delta · warning</text>
+
+          <line x1="650" y1="444" x2="426" y2="444" stroke="rgba(167,139,250,0.5)" stroke-width="1.5" marker-end="url(#f1-arr-v)" class="da-rev"/>
+
+          <!-- Browser: receives events -->
+          <rect x="10" y="422" width="160" height="44" rx="5" fill="#131921" stroke="rgba(255,107,53,0.3)" stroke-width="1"/>
+          <text x="90" y="440" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="600">Browser receives</text>
+          <text x="90" y="455" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">SSE events → render UI</text>
+
+          <line x1="194" y1="444" x2="172" y2="444" stroke="rgba(0,212,255,0.5)" stroke-width="1.5" marker-end="url(#f1-arr-o)" class="da-rev"/>
+
+          <!-- ══════════════════════════════ ROW 6: COMPLETE + COLLECT ══════════════════════════════ -->
+          <text x="540" y="485" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.2)" letter-spacing="2">── COLLECTING ──────────────────────────────────────────────────────────────────</text>
+
+          <!-- Orchestrator: message complete, collect -->
+          <rect x="196" y="492" width="228" height="44" rx="5" fill="#0d1117" stroke="rgba(0,212,255,0.35)" stroke-width="1.5"/>
+          <text x="310" y="510" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">HTTP resp + WaitForIdle</text>
+          <text x="310" y="525" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">collecting → GET /session/{id}/message</text>
+
+          <line x1="310" y1="466" x2="310" y2="490" stroke="rgba(0,212,255,0.5)" stroke-width="1.2" marker-end="url(#f1-arr)" class="da2"/>
+          <line x1="424" y1="514" x2="650" y2="514" stroke="rgba(0,212,255,0.4)" stroke-width="1.2" marker-end="url(#f1-arr)" stroke-dasharray="4 3"/>
+          <line x1="650" y1="506" x2="424" y2="506" stroke="rgba(167,139,250,0.4)" stroke-width="1" marker-end="url(#f1-arr-v)" stroke-dasharray="3 4"/>
+
+          <!-- ══════════════════════════════ ROW 7: CONFIDENCE ══════════════════════════════ -->
+          <text x="540" y="555" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.2)" letter-spacing="2">── CONFIDENCE ROUTING ──────────────────────────────────────────────────────────</text>
+
+          <rect x="196" y="562" width="228" height="44" rx="5" fill="#0d1117" stroke="rgba(0,212,255,0.3)" stroke-width="1.5"/>
+          <text x="310" y="580" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">ExtractConfidence()</text>
+          <text x="310" y="595" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">RouteByConfidence(score, thresholds)</text>
+
+          <line x1="310" y1="536" x2="310" y2="560" stroke="rgba(0,212,255,0.5)" stroke-width="1.2" marker-end="url(#f1-arr)" class="da2"/>
+
+          <!-- Fork diamond -->
+          <polygon points="310,618 336,636 310,654 284,636" fill="#0d1117" stroke="rgba(0,212,255,0.5)" stroke-width="1.5"/>
+          <text x="310" y="640" text-anchor="middle" font-size="8" fill="rgba(0,212,255,0.9)">route?</text>
+          <line x1="310" y1="606" x2="310" y2="616" stroke="rgba(0,212,255,0.5)" stroke-width="1.2" marker-end="url(#f1-arr)" class="da2"/>
+
+          <!-- ══════════════════════════════ ROW 8A: AUTO-APPROVE PATH ══════════════════════════════ -->
+
+          <!-- Left branch: auto-approve -->
+          <line x1="284" y1="636" x2="220" y2="636" stroke="rgba(34,211,160,0.6)" stroke-width="1.5" class="da1"/>
+          <line x1="220" y1="636" x2="220" y2="672" stroke="rgba(34,211,160,0.6)" stroke-width="1.5" marker-end="url(#f1-arr-g)" class="da1"/>
+          <text x="250" y="650" text-anchor="middle" font-size="8" fill="#22d3a0">bypass_review</text>
+
+          <rect x="196" y="672" width="228" height="44" rx="5" fill="#0d1117" stroke="rgba(34,211,160,0.4)" stroke-width="1.5"/>
+          <text x="310" y="690" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="700">delivering</text>
+          <text x="310" y="705" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">deliverOutput() → webhook / adapter</text>
+
+          <line x1="310" y1="716" x2="310" y2="730" stroke="rgba(34,211,160,0.5)" stroke-width="1.2" marker-end="url(#f1-arr-g)" class="da2"/>
+
+          <rect x="196" y="730" width="228" height="44" rx="5" fill="#0d1117" stroke="rgba(34,211,160,0.5)" stroke-width="2"/>
+          <text x="310" y="748" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="700">completed ✓</text>
+          <text x="310" y="763" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">preserveSession + cleanupContainer</text>
+
+          <!-- preserve + cleanup -->
+          <line x1="424" y1="752" x2="650" y2="752" stroke="rgba(34,211,160,0.4)" stroke-width="1.2" marker-end="url(#f1-arr-g)" class="da2"/>
+          <rect x="652" y="730" width="196" height="44" rx="5" fill="#0d1117" stroke="rgba(34,211,160,0.3)" stroke-width="1"/>
+          <text x="750" y="748" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="600">preserveSession()</text>
+          <text x="750" y="763" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">/data/sessions/{id} → volume</text>
+
+          <line x1="750" y1="774" x2="750" y2="788" stroke="rgba(99,179,237,0.5)" stroke-width="1.2" marker-end="url(#f1-arr)" class="da3"/>
+          <rect x="652" y="788" width="196" height="36" rx="5" fill="#131921" stroke="rgba(99,179,237,0.3)" stroke-width="1"/>
+          <text x="750" y="806" text-anchor="middle" font-size="9" fill="#63b3ed">docker stop sb-{id}</text>
+          <text x="750" y="818" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.3)">container removed</text>
+
+          <!-- Browser: execution_complete event -->
+          <line x1="194" y1="752" x2="172" y2="752" stroke="rgba(34,211,160,0.5)" stroke-width="1.5" marker-end="url(#f1-arr-o)" class="da-rev"/>
+          <rect x="10" y="730" width="160" height="44" rx="5" fill="#131921" stroke="rgba(34,211,160,0.4)" stroke-width="1"/>
+          <text x="90" y="748" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="700">Execution complete</text>
+          <text x="90" y="763" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">execution_complete SSE</text>
+
+          <!-- ══════════════════════════════ ROW 8B: GATE PATH ══════════════════════════════ -->
+
+          <!-- Right branch: needs review -->
+          <line x1="336" y1="636" x2="620" y2="636" stroke="rgba(167,139,250,0.6)" stroke-width="1.5" class="da1"/>
+          <line x1="620" y1="636" x2="620" y2="672" stroke="rgba(167,139,250,0.6)" stroke-width="1.5" marker-end="url(#f1-arr-v)" class="da1"/>
+          <text x="480" y="626" text-anchor="middle" font-size="8" fill="#a78bfa">low confidence / tool gate</text>
+
+          <rect x="452" y="672" width="340" height="44" rx="5" fill="#0d1117" stroke="rgba(167,139,250,0.4)" stroke-width="1.5"/>
+          <text x="622" y="690" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="700">awaiting_approval</text>
+          <text x="622" y="705" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">gate event → browser · 24h expiry</text>
+
+          <!-- Human approves / rejects -->
+          <line x1="622" y1="716" x2="622" y2="730" stroke="rgba(167,139,250,0.5)" stroke-width="1.2" marker-end="url(#f1-arr-v)" class="da3"/>
+          <polygon points="622,732 648,750 622,768 596,750" fill="#0d1117" stroke="rgba(167,139,250,0.5)" stroke-width="1.5"/>
+          <text x="622" y="754" text-anchor="middle" font-size="8" fill="rgba(167,139,250,0.9)">human</text>
+
+          <!-- Approve -->
+          <line x1="596" y1="750" x2="424" y2="750" stroke="rgba(34,211,160,0.5)" stroke-width="1.5" class="da1"/>
+          <line x1="424" y1="750" x2="424" y2="716" stroke="rgba(34,211,160,0.5)" stroke-width="1.5" marker-end="url(#f1-arr-g)" class="da1"/>
+          <text x="510" y="742" text-anchor="middle" font-size="8" fill="#22d3a0">approve</text>
+
+          <!-- Reject -->
+          <line x1="648" y1="750" x2="750" y2="750" stroke="rgba(255,107,53,0.5)" stroke-width="1.5" class="da1"/>
+          <line x1="750" y1="750" x2="750" y2="788" stroke="rgba(255,107,53,0.5)" stroke-width="1.5" marker-end="url(#f1-arr-o)" class="da1"/>
+          <text x="706" y="742" text-anchor="middle" font-size="8" fill="#ff6b35">reject</text>
+
+          <rect x="652" y="788" width="196" height="36" rx="4" fill="#131921" stroke="rgba(255,107,53,0.4)" stroke-width="1.5"/>
+          <text x="750" y="806" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="700">rejected (terminal)</text>
+          <text x="750" y="818" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.3)">no delivery · session deleted</text>
+
+          <!-- ══════════════════════════════ ROW 9: ERROR / RETRY ══════════════════════════════ -->
+          <text x="540" y="855" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.2)" letter-spacing="2">── ERROR PATHS ─────────────────────────────────────────────────────────────────</text>
+
+          <rect x="196" y="862" width="108" height="44" rx="5" fill="#131921" stroke="rgba(255,107,53,0.35)" stroke-width="1"/>
+          <text x="250" y="880" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="600">retrying</text>
+          <text x="250" y="895" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">exponential backoff</text>
+
+          <rect x="316" y="862" width="108" height="44" rx="5" fill="#131921" stroke="rgba(255,107,53,0.35)" stroke-width="1"/>
+          <text x="370" y="880" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="600">timed_out</text>
+          <text x="370" y="895" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">recovery on restart</text>
+
+          <rect x="452" y="862" width="128" height="44" rx="5" fill="#131921" stroke="rgba(100,116,139,0.35)" stroke-width="1"/>
+          <text x="516" y="880" text-anchor="middle" font-size="9" fill="#64748b" font-weight="600">dead_letter</text>
+          <text x="516" y="895" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.3)">max attempts reached</text>
+
+          <rect x="596" y="862" width="128" height="44" rx="5" fill="#131921" stroke="rgba(100,116,139,0.35)" stroke-width="1"/>
+          <text x="660" y="880" text-anchor="middle" font-size="9" fill="#64748b" font-weight="600">failed</text>
+          <text x="660" y="895" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.3)">non-retryable error</text>
+
+          <rect x="740" y="862" width="128" height="44" rx="5" fill="#131921" stroke="rgba(255,107,53,0.2)" stroke-width="1"/>
+          <text x="804" y="880" text-anchor="middle" font-size="9" fill="rgba(255,107,53,0.7)" font-weight="600">delivery_retrying</text>
+          <text x="804" y="895" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.3)">webhook failure retry</text>
+
+          <!-- ══════════════════════════════ ROW 10: CONTINUE (USER FOLLOW-UP) ══════════════════════════════ -->
+          <text x="540" y="926" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.2)" letter-spacing="2">── FOLLOW-UP (user sends message after completion) ─────────────────────────────</text>
+
+          <rect x="10" y="934" width="160" height="44" rx="5" fill="#131921" stroke="rgba(255,107,53,0.4)" stroke-width="1.5"/>
+          <text x="90" y="952" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="700">User follow-up</text>
+          <text x="90" y="967" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">POST /api/exec/{id}/continue</text>
+
+          <rect x="196" y="934" width="228" height="44" rx="5" fill="#0d1117" stroke="rgba(0,212,255,0.3)" stroke-width="1.5"/>
+          <text x="310" y="952" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">ContinueExecution()</text>
+          <text x="310" y="967" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">check container → restore → replay</text>
+
+          <line x1="170" y1="956" x2="194" y2="956" stroke="rgba(255,107,53,0.7)" stroke-width="1.5" marker-end="url(#f1-arr-o)" class="da1"/>
+
+          <text x="780" y="952" text-anchor="middle" font-size="9" fill="rgba(226,232,240,0.4)">→ see Diagram 3</text>
+          <line x1="424" y1="956" x2="650" y2="956" stroke="rgba(0,212,255,0.4)" stroke-width="1.2" marker-end="url(#f1-arr)" stroke-dasharray="5 4"/>
+
+          <!-- Vertical connector from completed to continue note -->
+          <line x1="90" y1="774" x2="90" y2="932" stroke="rgba(255,107,53,0.15)" stroke-width="1" stroke-dasharray="3 5"/>
+          <text x="92" y="860" font-size="8" fill="rgba(255,107,53,0.3)">later</text>
+
+        </svg>
+      </div>
+    </div>
+
+    <!-- ── DIAGRAM 2: SANDBOX + AGENT LIFECYCLE ── -->
+    <div style="margin-top:48px">
+      <div style="font-size:11px;letter-spacing:0.15em;text-transform:uppercase;color:var(--violet);margin-bottom:16px;display:flex;align-items:center;gap:8px">
+        <span style="display:inline-block;width:12px;height:1px;background:var(--violet)"></span>
+        Diagram 2 — Sandbox &amp; Agent Lifecycle
+      </div>
+      <div class="arch-diagram" style="padding:0;overflow-x:auto;">
+        <svg id="flow2" viewBox="0 0 1080 560" xmlns="http://www.w3.org/2000/svg" font-family="JetBrains Mono,monospace" style="min-width:760px">
+          <defs>
+            <marker id="f2-arr" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(167,139,250,0.85)"/></marker>
+            <marker id="f2-arr-c" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(0,212,255,0.85)"/></marker>
+            <marker id="f2-arr-g" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(34,211,160,0.85)"/></marker>
+            <marker id="f2-arr-o" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(255,107,53,0.85)"/></marker>
+            <style>
+              .da4{stroke-dasharray:6 4;animation:da 1.5s linear infinite}
+              .da4-r{stroke-dasharray:6 4;animation:da-r 1.5s linear infinite}
+            </style>
+          </defs>
+
+          <!-- Container outline -->
+          <rect x="20" y="20" width="1040" height="520" rx="10" fill="rgba(167,139,250,0.03)" stroke="rgba(167,139,250,0.15)" stroke-width="1.5" stroke-dasharray="6 4"/>
+          <text x="540" y="42" text-anchor="middle" font-size="9" fill="rgba(167,139,250,0.5)" letter-spacing="2">Docker Container: sb-{execID} (image: af-sandbox:latest)</text>
+
+          <!-- Phase labels (vertical bands) -->
+          <!-- Phase 1: Start -->
+          <rect x="40" y="55" width="200" height="460" rx="6" fill="rgba(99,179,237,0.04)" stroke="rgba(99,179,237,0.1)" stroke-width="1"/>
+          <text x="140" y="75" text-anchor="middle" font-size="8" fill="#63b3ed" letter-spacing="1" opacity="0.7">STARTUP</text>
+
+          <!-- Phase 2: OpenCode -->
+          <rect x="252" y="55" width="200" height="460" rx="6" fill="rgba(167,139,250,0.04)" stroke="rgba(167,139,250,0.1)" stroke-width="1"/>
+          <text x="352" y="75" text-anchor="middle" font-size="8" fill="#a78bfa" letter-spacing="1" opacity="0.7">OPENCODE INIT</text>
+
+          <!-- Phase 3: Session -->
+          <rect x="464" y="55" width="200" height="460" rx="6" fill="rgba(0,212,255,0.04)" stroke="rgba(0,212,255,0.1)" stroke-width="1"/>
+          <text x="564" y="75" text-anchor="middle" font-size="8" fill="#00d4ff" letter-spacing="1" opacity="0.7">SESSION / AGENT</text>
+
+          <!-- Phase 4: Events -->
+          <rect x="676" y="55" width="180" height="460" rx="6" fill="rgba(34,211,160,0.04)" stroke="rgba(34,211,160,0.1)" stroke-width="1"/>
+          <text x="766" y="75" text-anchor="middle" font-size="8" fill="#22d3a0" letter-spacing="1" opacity="0.7">SSE EVENTS</text>
+
+          <!-- Phase 5: Shutdown -->
+          <rect x="868" y="55" width="172" height="460" rx="6" fill="rgba(255,107,53,0.04)" stroke="rgba(255,107,53,0.1)" stroke-width="1"/>
+          <text x="954" y="75" text-anchor="middle" font-size="8" fill="#ff6b35" letter-spacing="1" opacity="0.7">SHUTDOWN</text>
+
+          <!-- ── STARTUP PHASE ── -->
+          <rect x="56" y="88" width="168" height="40" rx="4" fill="#0d1117" stroke="rgba(99,179,237,0.4)" stroke-width="1.5"/>
+          <text x="140" y="104" text-anchor="middle" font-size="9" fill="#63b3ed" font-weight="700">docker run</text>
+          <text x="140" y="118" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">--network af-network</text>
+
+          <line x1="140" y1="128" x2="140" y2="142" stroke="rgba(99,179,237,0.5)" stroke-width="1.2" marker-end="url(#f2-arr)" class="da4"/>
+
+          <rect x="56" y="142" width="168" height="40" rx="4" fill="#0d1117" stroke="rgba(99,179,237,0.3)" stroke-width="1"/>
+          <text x="140" y="158" text-anchor="middle" font-size="9" fill="#63b3ed" font-weight="600">entrypoint.sh</text>
+          <text x="140" y="172" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">sets PATH, OPENCODE_TOKEN_MAX</text>
+
+          <line x1="140" y1="182" x2="140" y2="196" stroke="rgba(99,179,237,0.5)" stroke-width="1.2" marker-end="url(#f2-arr)" class="da4"/>
+
+          <rect x="56" y="196" width="168" height="52" rx="4" fill="#0d1117" stroke="rgba(99,179,237,0.3)" stroke-width="1"/>
+          <text x="140" y="214" text-anchor="middle" font-size="9" fill="#63b3ed" font-weight="600">Write opencode.json</text>
+          <text x="140" y="228" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">API key · baseURL</text>
+          <text x="140" y="240" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">maxTokens: 3000 · model</text>
+
+          <line x1="140" y1="248" x2="140" y2="262" stroke="rgba(99,179,237,0.5)" stroke-width="1.2" marker-end="url(#f2-arr)" class="da4"/>
+
+          <rect x="56" y="262" width="168" height="40" rx="4" fill="#0d1117" stroke="rgba(99,179,237,0.25)" stroke-width="1"/>
+          <text x="140" y="278" text-anchor="middle" font-size="9" fill="#63b3ed" font-weight="600">Merge template override</text>
+          <text x="140" y="292" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">jq merge opencode.json</text>
+
+          <!-- Volume mount annotation -->
+          <rect x="56" y="316" width="168" height="40" rx="4" fill="rgba(255,107,53,0.05)" stroke="rgba(255,107,53,0.2)" stroke-width="1" stroke-dasharray="3 3"/>
+          <text x="140" y="332" text-anchor="middle" font-size="8.5" fill="rgba(255,107,53,0.7)" font-weight="600">Volumes mounted</text>
+          <text x="140" y="346" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">/home/agent/.templates/:ro</text>
+
+          <rect x="56" y="366" width="168" height="40" rx="4" fill="rgba(255,107,53,0.05)" stroke="rgba(255,107,53,0.2)" stroke-width="1" stroke-dasharray="3 3"/>
+          <text x="140" y="382" text-anchor="middle" font-size="8.5" fill="rgba(255,107,53,0.7)" font-weight="600">artifacts volume</text>
+          <text x="140" y="396" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">/home/agent/output/ (rw)</text>
+
+          <!-- ── OPENCODE INIT PHASE ── -->
+          <line x1="224" y1="270" x2="264" y2="270" stroke="rgba(167,139,250,0.5)" stroke-width="1.5" marker-end="url(#f2-arr)" class="da4"/>
+
+          <rect x="268" y="88" width="168" height="40" rx="4" fill="#0d1117" stroke="rgba(167,139,250,0.4)" stroke-width="1.5"/>
+          <text x="352" y="104" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="700">opencode web start</text>
+          <text x="352" y="118" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">--hostname 0.0.0.0 --port 4096</text>
+
+          <line x1="352" y1="128" x2="352" y2="142" stroke="rgba(167,139,250,0.5)" stroke-width="1.2" marker-end="url(#f2-arr)" class="da4"/>
+
+          <rect x="268" y="142" width="168" height="40" rx="4" fill="#0d1117" stroke="rgba(167,139,250,0.3)" stroke-width="1"/>
+          <text x="352" y="158" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="600">SQLite migration</text>
+          <text x="352" y="172" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">one-time DB setup</text>
+
+          <line x1="352" y1="182" x2="352" y2="196" stroke="rgba(167,139,250,0.5)" stroke-width="1.2" marker-end="url(#f2-arr)" class="da4"/>
+
+          <rect x="268" y="196" width="168" height="40" rx="4" fill="#0d1117" stroke="rgba(167,139,250,0.35)" stroke-width="1.5"/>
+          <text x="352" y="212" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="700">HTTP server :4096</text>
+          <text x="352" y="226" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">Basic Auth ready</text>
+
+          <!-- WaitForReady poll (from outside) -->
+          <rect x="268" y="248" width="168" height="40" rx="4" fill="rgba(0,212,255,0.05)" stroke="rgba(0,212,255,0.25)" stroke-width="1" stroke-dasharray="3 3"/>
+          <text x="352" y="264" text-anchor="middle" font-size="8.5" fill="rgba(0,212,255,0.7)" font-weight="600">← WaitForReady poll</text>
+          <text x="352" y="278" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">GET /session/status every 300ms</text>
+
+          <rect x="268" y="300" width="168" height="40" rx="4" fill="#0d1117" stroke="rgba(167,139,250,0.25)" stroke-width="1"/>
+          <text x="352" y="316" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="600">rewriteMCPURLs</text>
+          <text x="352" y="330" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">inject proxy base URLs</text>
+
+          <!-- ── SESSION / AGENT PHASE ── -->
+          <line x1="436" y1="214" x2="474" y2="214" stroke="rgba(0,212,255,0.5)" stroke-width="1.5" marker-end="url(#f2-arr-c)" class="da4"/>
+
+          <rect x="480" y="88" width="168" height="40" rx="4" fill="#0d1117" stroke="rgba(0,212,255,0.4)" stroke-width="1.5"/>
+          <text x="564" y="104" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">CreateSession</text>
+          <text x="564" y="118" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">POST /session → ses_{id}</text>
+
+          <line x1="564" y1="128" x2="564" y2="142" stroke="rgba(0,212,255,0.5)" stroke-width="1.2" marker-end="url(#f2-arr-c)" class="da4"/>
+
+          <rect x="480" y="142" width="168" height="40" rx="4" fill="#0d1117" stroke="rgba(0,212,255,0.35)" stroke-width="1.5"/>
+          <text x="564" y="158" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">SendMessage</text>
+          <text x="564" y="172" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">POST /session/{id}/message</text>
+
+          <line x1="564" y1="182" x2="564" y2="196" stroke="rgba(0,212,255,0.5)" stroke-width="1.2" marker-end="url(#f2-arr-c)" class="da4"/>
+
+          <!-- Agent runs tools -->
+          <rect x="480" y="196" width="168" height="80" rx="4" fill="#0d1117" stroke="rgba(0,212,255,0.3)" stroke-width="1.5"/>
+          <text x="564" y="214" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">Agent tool loop</text>
+          <text x="564" y="229" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">webfetch → parse result</text>
+          <text x="564" y="242" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">bash → exec in sandbox</text>
+          <text x="564" y="255" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">grep/glob → file search</text>
+          <text x="564" y="268" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">read/write → /home/agent/**</text>
+
+          <line x1="564" y1="276" x2="564" y2="290" stroke="rgba(0,212,255,0.5)" stroke-width="1.2" marker-end="url(#f2-arr-c)" class="da4"/>
+
+          <rect x="480" y="290" width="168" height="40" rx="4" fill="#0d1117" stroke="rgba(34,211,160,0.4)" stroke-width="1.5"/>
+          <text x="564" y="306" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="700">Message complete</text>
+          <text x="564" y="320" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">HTTP response → orchestrator</text>
+
+          <!-- GetMessages -->
+          <line x1="564" y1="330" x2="564" y2="344" stroke="rgba(34,211,160,0.5)" stroke-width="1.2" marker-end="url(#f2-arr-g)" class="da4"/>
+          <rect x="480" y="344" width="168" height="40" rx="4" fill="#0d1117" stroke="rgba(34,211,160,0.3)" stroke-width="1"/>
+          <text x="564" y="360" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="600">GET /session/{id}/message</text>
+          <text x="564" y="374" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">collect all messages for chatLog</text>
+
+          <!-- ── SSE EVENTS PHASE ── -->
+          <!-- flowing right from agent -->
+          <line x1="648" y1="236" x2="686" y2="236" stroke="rgba(34,211,160,0.5)" stroke-width="1.5" marker-end="url(#f2-arr-g)" class="da4"/>
+
+          <rect x="692" y="88" width="148" height="40" rx="4" fill="#0d1117" stroke="rgba(34,211,160,0.35)" stroke-width="1.5"/>
+          <text x="766" y="104" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="700">session.diff</text>
+          <text x="766" y="118" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">incremental state updates</text>
+
+          <rect x="692" y="138" width="148" height="40" rx="4" fill="#0d1117" stroke="rgba(34,211,160,0.3)" stroke-width="1"/>
+          <text x="766" y="154" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="600">message.part.delta</text>
+          <text x="766" y="168" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">streaming text tokens</text>
+
+          <rect x="692" y="188" width="148" height="40" rx="4" fill="#0d1117" stroke="rgba(34,211,160,0.3)" stroke-width="1"/>
+          <text x="766" y="204" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="600">message.part.updated</text>
+          <text x="766" y="218" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">tool start/complete/running</text>
+
+          <rect x="692" y="238" width="148" height="40" rx="4" fill="#0d1117" stroke="rgba(34,211,160,0.3)" stroke-width="1"/>
+          <text x="766" y="254" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="600">session.error</text>
+          <text x="766" y="268" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">LLM error / 402 → warning</text>
+
+          <rect x="692" y="288" width="148" height="40" rx="4" fill="#0d1117" stroke="rgba(34,211,160,0.3)" stroke-width="1"/>
+          <text x="766" y="304" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="600">session.idle</text>
+          <text x="766" y="318" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">agent finished → WaitForIdle</text>
+
+          <line x1="692" y1="108" x2="540" y2="108" stroke="rgba(34,211,160,0.25)" stroke-width="1" stroke-dasharray="2 4"/>
+          <line x1="692" y1="158" x2="648" y2="246" stroke="rgba(34,211,160,0.2)" stroke-width="1" stroke-dasharray="2 4"/>
+          <line x1="692" y1="208" x2="648" y2="226" stroke="rgba(34,211,160,0.2)" stroke-width="1" stroke-dasharray="2 4"/>
+
+          <!-- ── SHUTDOWN PHASE ── -->
+          <line x1="564" y1="384" x2="564" y2="410" stroke="rgba(34,211,160,0.4)" stroke-width="1.2" class="da4"/>
+          <line x1="564" y1="410" x2="880" y2="410" stroke="rgba(34,211,160,0.4)" stroke-width="1.2" class="da4"/>
+          <line x1="880" y1="410" x2="880" y2="424" stroke="rgba(255,107,53,0.5)" stroke-width="1.2" marker-end="url(#f2-arr-o)" class="da4"/>
+
+          <rect x="884" y="88" width="148" height="40" rx="4" fill="#0d1117" stroke="rgba(34,211,160,0.3)" stroke-width="1"/>
+          <text x="958" y="104" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="600">preserveSession()</text>
+          <text x="958" y="118" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">rsync session to volume</text>
+
+          <rect x="884" y="424" width="148" height="40" rx="4" fill="#0d1117" stroke="rgba(255,107,53,0.4)" stroke-width="1.5"/>
+          <text x="958" y="440" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="700">docker stop</text>
+          <text x="958" y="454" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">cleanupContainer()</text>
+
+          <line x1="958" y1="128" x2="958" y2="422" stroke="rgba(34,211,160,0.3)" stroke-width="1.2" marker-end="url(#f2-arr-o)" class="da4"/>
+
+          <rect x="884" y="474" width="148" height="40" rx="4" fill="#131921" stroke="rgba(255,107,53,0.3)" stroke-width="1"/>
+          <text x="958" y="490" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="600">session volume</text>
+          <text x="958" y="504" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">/data/sessions/{id}</text>
+          <text x="958" y="516" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">persisted for continuation</text>
+
+          <line x1="958" y1="464" x2="958" y2="472" stroke="rgba(255,107,53,0.4)" stroke-width="1.2" marker-end="url(#f2-arr-o)" class="da4"/>
+
+          <!-- Permission gate side note -->
+          <rect x="56" y="420" width="368" height="88" rx="6" fill="rgba(167,139,250,0.05)" stroke="rgba(167,139,250,0.2)" stroke-width="1" stroke-dasharray="4 3"/>
+          <text x="240" y="440" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="700">Permission Gate (SubscribeEvents)</text>
+          <text x="240" y="456" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">Parallel SSE subscription during SendMessage</text>
+          <text x="240" y="470" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">If agent requests risky action → PermissionEvent fires</text>
+          <text x="240" y="484" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">→ auto-approve (safe tools + high confidence)</text>
+          <text x="240" y="498" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">→ pause execution: awaiting_approval</text>
+
+        </svg>
+      </div>
+    </div>
+
+    <!-- ── DIAGRAM 3: CONTINUATION & RESTORE FLOW ── -->
+    <div style="margin-top:48px">
+      <div style="font-size:11px;letter-spacing:0.15em;text-transform:uppercase;color:var(--green);margin-bottom:16px;display:flex;align-items:center;gap:8px">
+        <span style="display:inline-block;width:12px;height:1px;background:var(--green)"></span>
+        Diagram 3 — Continuation &amp; Dead-Sandbox Restore
+      </div>
+      <div class="arch-diagram" style="padding:0;overflow-x:auto;">
+        <svg id="flow3" viewBox="0 0 1080 680" xmlns="http://www.w3.org/2000/svg" font-family="JetBrains Mono,monospace" style="min-width:760px">
+          <defs>
+            <marker id="f3-arr" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(0,212,255,0.85)"/></marker>
+            <marker id="f3-arr-g" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(34,211,160,0.85)"/></marker>
+            <marker id="f3-arr-v" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(167,139,250,0.85)"/></marker>
+            <marker id="f3-arr-o" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="rgba(255,107,53,0.85)"/></marker>
+            <style>
+              .da5{stroke-dasharray:7 4;animation:da 1.3s linear infinite}
+              .da5-r{stroke-dasharray:7 4;animation:da-r 1.3s linear infinite}
+            </style>
+          </defs>
+
+          <!-- Header -->
+          <text x="540" y="26" text-anchor="middle" font-size="10" fill="rgba(226,232,240,0.5)" font-style="italic">User sends follow-up message after original execution completed (sb-{id} container is dead)</text>
+
+          <!-- ── ENTRY POINT ── -->
+          <rect x="20" y="40" width="200" height="48" rx="5" fill="#131921" stroke="rgba(255,107,53,0.4)" stroke-width="1.5"/>
+          <text x="120" y="60" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="700">POST /api/exec/{id}/continue</text>
+          <text x="120" y="75" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">{ message: "How did score look?" }</text>
+
+          <line x1="220" y1="64" x2="260" y2="64" stroke="rgba(255,107,53,0.7)" stroke-width="1.5" marker-end="url(#f3-arr-o)" class="da5"/>
+
+          <!-- ContinueExecution check -->
+          <rect x="260" y="40" width="220" height="48" rx="5" fill="#0d1117" stroke="rgba(0,212,255,0.35)" stroke-width="1.5"/>
+          <text x="370" y="60" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">ContinueExecution()</text>
+          <text x="370" y="75" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.4)">max 10 continuations per execution</text>
+
+          <line x1="370" y1="88" x2="370" y2="106" stroke="rgba(0,212,255,0.5)" stroke-width="1.2" marker-end="url(#f3-arr)" class="da5"/>
+
+          <!-- Decision: container running? -->
+          <polygon points="370,108 420,134 370,160 320,134" fill="#0d1117" stroke="rgba(0,212,255,0.5)" stroke-width="1.5"/>
+          <text x="370" y="130" text-anchor="middle" font-size="8" fill="#00d4ff">container</text>
+          <text x="370" y="143" text-anchor="middle" font-size="8" fill="#00d4ff">running?</text>
+
+          <!-- YES: live container -->
+          <line x1="420" y1="134" x2="560" y2="134" stroke="rgba(34,211,160,0.6)" stroke-width="1.5" class="da5"/>
+          <line x1="560" y1="134" x2="560" y2="110" stroke="rgba(34,211,160,0.6)" stroke-width="1.5" marker-end="url(#f3-arr-g)" class="da5"/>
+          <text x="490" y="124" text-anchor="middle" font-size="8" fill="#22d3a0">YES (rare)</text>
+
+          <rect x="490" y="72" width="200" height="36" rx="4" fill="#0d1117" stroke="rgba(34,211,160,0.4)" stroke-width="1.5"/>
+          <text x="590" y="88" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="700">Direct SendMessage</text>
+          <text x="590" y="100" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">no restore needed</text>
+
+          <!-- NO: check session path -->
+          <line x1="370" y1="160" x2="370" y2="178" stroke="rgba(0,212,255,0.5)" stroke-width="1.2" marker-end="url(#f3-arr)" class="da5"/>
+          <text x="340" y="172" font-size="8" fill="rgba(226,232,240,0.4)">NO</text>
+
+          <!-- Decision: SessionPath exists? -->
+          <polygon points="370,180 440,206 370,232 300,206" fill="#0d1117" stroke="rgba(167,139,250,0.5)" stroke-width="1.5"/>
+          <text x="370" y="202" text-anchor="middle" font-size="8" fill="#a78bfa">SessionPath</text>
+          <text x="370" y="215" text-anchor="middle" font-size="8" fill="#a78bfa">exists?</text>
+
+          <!-- YES: continueWithRestore -->
+          <line x1="440" y1="206" x2="560" y2="206" stroke="rgba(34,211,160,0.6)" stroke-width="1.5" class="da5"/>
+          <text x="500" y="198" text-anchor="middle" font-size="8" fill="#22d3a0">YES</text>
+
+          <!-- ══════════════════════════════ PATH A: RESTORE FROM SESSION ══════════════════════════════ -->
+          <rect x="560" y="44" width="500" height="594" rx="8" fill="rgba(34,211,160,0.03)" stroke="rgba(34,211,160,0.15)" stroke-width="1" stroke-dasharray="5 4"/>
+          <text x="810" y="64" text-anchor="middle" font-size="9" fill="rgba(34,211,160,0.5)" letter-spacing="2">PATH A — continueWithRestore() — Full session restore</text>
+
+          <line x1="560" y1="206" x2="580" y2="206" stroke="rgba(34,211,160,0.6)" stroke-width="1.5" marker-end="url(#f3-arr-g)" class="da5"/>
+
+          <rect x="580" y="80" width="224" height="44" rx="5" fill="#0d1117" stroke="rgba(34,211,160,0.35)" stroke-width="1.5"/>
+          <text x="692" y="98" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="700">CreateContainerSuspended</text>
+          <text x="692" y="112" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">docker create sc-{id} (NOT started)</text>
+
+          <line x1="692" y1="124" x2="692" y2="138" stroke="rgba(34,211,160,0.5)" stroke-width="1.2" marker-end="url(#f3-arr-g)" class="da5"/>
+
+          <rect x="580" y="138" width="224" height="56" rx="5" fill="#0d1117" stroke="rgba(34,211,160,0.35)" stroke-width="1.5"/>
+          <text x="692" y="157" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="700">restoreSession()</text>
+          <text x="692" y="172" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">docker cp</text>
+          <text x="692" y="185" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">/data/sessions/{id} → container:</text>
+          <text x="692" y="196" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">/home/agent/.local/share/opencode/</text>
+
+          <!-- Session volume annotation -->
+          <rect x="820" y="138" width="220" height="56" rx="5" fill="rgba(255,107,53,0.05)" stroke="rgba(255,107,53,0.2)" stroke-width="1" stroke-dasharray="3 3"/>
+          <text x="930" y="157" text-anchor="middle" font-size="8.5" fill="rgba(255,107,53,0.7)">📁 sessions volume</text>
+          <text x="930" y="172" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">full OpenCode DB + history</text>
+          <text x="930" y="185" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">messages · tools · context</text>
+          <text x="930" y="198" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">saved when original run completed</text>
+
+          <line x1="804" y1="166" x2="820" y2="166" stroke="rgba(255,107,53,0.4)" stroke-width="1" marker-end="url(#f3-arr-o)" stroke-dasharray="3 3"/>
+
+          <line x1="692" y1="194" x2="692" y2="208" stroke="rgba(34,211,160,0.5)" stroke-width="1.2" marker-end="url(#f3-arr-g)" class="da5"/>
+
+          <rect x="580" y="208" width="224" height="44" rx="5" fill="#0d1117" stroke="rgba(0,212,255,0.35)" stroke-width="1.5"/>
+          <text x="692" y="226" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">setupContainerEnvironment</text>
+          <text x="692" y="240" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">inject API keys · maxTokens · model</text>
+
+          <line x1="692" y1="252" x2="692" y2="266" stroke="rgba(34,211,160,0.5)" stroke-width="1.2" marker-end="url(#f3-arr-g)" class="da5"/>
+
+          <rect x="580" y="266" width="224" height="44" rx="5" fill="#0d1117" stroke="rgba(167,139,250,0.35)" stroke-width="1.5"/>
+          <text x="692" y="284" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="700">docker exec -d opencode web</text>
+          <text x="692" y="298" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">start OpenCode detached</text>
+
+          <line x1="692" y1="310" x2="692" y2="324" stroke="rgba(167,139,250,0.5)" stroke-width="1.2" marker-end="url(#f3-arr-v)" class="da5"/>
+
+          <rect x="580" y="324" width="224" height="44" rx="5" fill="#0d1117" stroke="rgba(167,139,250,0.3)" stroke-width="1"/>
+          <text x="692" y="342" text-anchor="middle" font-size="9" fill="#a78bfa" font-weight="600">WaitForReady(60s)</text>
+          <text x="692" y="356" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">opencode rehydrates from session DB</text>
+
+          <line x1="692" y1="368" x2="692" y2="382" stroke="rgba(34,211,160,0.5)" stroke-width="1.2" marker-end="url(#f3-arr-g)" class="da5"/>
+
+          <rect x="580" y="382" width="224" height="56" rx="5" fill="#0d1117" stroke="rgba(34,211,160,0.45)" stroke-width="2"/>
+          <text x="692" y="401" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="700">SendMessage(ex.SessionID, msg)</text>
+          <text x="692" y="416" text-anchor="middle" font-size="7.5" fill="rgba(34,211,160,0.7)">↑ ORIGINAL session ID reused</text>
+          <text x="692" y="429" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">agent has full history + tool context</text>
+
+          <!-- Key annotation -->
+          <rect x="820" y="382" width="220" height="56" rx="5" fill="rgba(34,211,160,0.07)" stroke="rgba(34,211,160,0.25)" stroke-width="1.5"/>
+          <text x="930" y="401" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="700">Full Context Restored ✓</text>
+          <text x="930" y="416" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">agent remembers: prev messages</text>
+          <text x="930" y="429" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">tool outputs · full conversation</text>
+
+          <line x1="804" y1="410" x2="820" y2="410" stroke="rgba(34,211,160,0.5)" stroke-width="1.2" marker-end="url(#f3-arr-g)" class="da5"/>
+
+          <line x1="692" y1="438" x2="692" y2="452" stroke="rgba(34,211,160,0.5)" stroke-width="1.2" marker-end="url(#f3-arr-g)" class="da5"/>
+
+          <rect x="580" y="452" width="224" height="44" rx="5" fill="#0d1117" stroke="rgba(34,211,160,0.3)" stroke-width="1"/>
+          <text x="692" y="470" text-anchor="middle" font-size="9" fill="#22d3a0" font-weight="600">collectOutput + persistConversation</text>
+          <text x="692" y="484" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">update chatLog in store</text>
+
+          <line x1="692" y1="496" x2="692" y2="510" stroke="rgba(255,107,53,0.5)" stroke-width="1.2" marker-end="url(#f3-arr-o)" class="da5"/>
+
+          <rect x="580" y="510" width="224" height="36" rx="4" fill="#131921" stroke="rgba(255,107,53,0.35)" stroke-width="1"/>
+          <text x="692" y="527" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="600">docker stop sc-{id}</text>
+          <text x="692" y="540" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">continuation container removed</text>
+
+          <!-- ══════════════════════════════ PATH B: REPLAY ══════════════════════════════ -->
+          <!-- NO branch from SessionPath diamond -->
+          <line x1="370" y1="232" x2="370" y2="264" stroke="rgba(0,212,255,0.5)" stroke-width="1.2" marker-end="url(#f3-arr)" class="da5"/>
+          <text x="348" y="252" font-size="8" fill="rgba(226,232,240,0.4)">NO</text>
+
+          <!-- Decision: ChatLog exists? -->
+          <polygon points="370,266 440,292 370,318 300,292" fill="#0d1117" stroke="rgba(255,107,53,0.45)" stroke-width="1.5"/>
+          <text x="370" y="288" text-anchor="middle" font-size="8" fill="#ff6b35">ChatLog</text>
+          <text x="370" y="301" text-anchor="middle" font-size="8" fill="#ff6b35">exists?</text>
+
+          <rect x="20" y="412" width="480" height="254" rx="8" fill="rgba(255,107,53,0.03)" stroke="rgba(255,107,53,0.12)" stroke-width="1" stroke-dasharray="5 4"/>
+          <text x="260" y="430" text-anchor="middle" font-size="9" fill="rgba(255,107,53,0.5)" letter-spacing="2">PATH B — continueWithReplay() — Context injected as text</text>
+
+          <!-- YES to chatlog -->
+          <line x1="370" y1="318" x2="370" y2="440" stroke="rgba(255,107,53,0.6)" stroke-width="1.5" class="da5"/>
+          <line x1="370" y1="440" x2="40" y2="440" stroke="rgba(255,107,53,0.6)" stroke-width="1.5" class="da5"/>
+          <line x1="40" y1="440" x2="40" y2="454" stroke="rgba(255,107,53,0.6)" stroke-width="1.5" marker-end="url(#f3-arr-o)" class="da5"/>
+          <text x="290" y="432" text-anchor="middle" font-size="8" fill="#ff6b35">YES</text>
+
+          <rect x="36" y="454" width="178" height="44" rx="5" fill="#0d1117" stroke="rgba(255,107,53,0.35)" stroke-width="1.5"/>
+          <text x="125" y="472" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="700">CreateContainerSuspended</text>
+          <text x="125" y="486" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">+ setupEnv + start OpenCode</text>
+
+          <line x1="214" y1="476" x2="240" y2="476" stroke="rgba(255,107,53,0.5)" stroke-width="1.2" marker-end="url(#f3-arr-o)" class="da5"/>
+
+          <rect x="240" y="454" width="212" height="44" rx="5" fill="#0d1117" stroke="rgba(255,107,53,0.35)" stroke-width="1.5"/>
+          <text x="346" y="472" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="700">CreateSession (NEW)</text>
+          <text x="346" y="486" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">brand new session ID</text>
+
+          <line x1="346" y1="498" x2="346" y2="512" stroke="rgba(255,107,53,0.5)" stroke-width="1.2" marker-end="url(#f3-arr-o)" class="da5"/>
+
+          <rect x="36" y="512" width="416" height="64" rx="5" fill="#0d1117" stroke="rgba(255,107,53,0.4)" stroke-width="1.5"/>
+          <text x="244" y="531" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="700">Build fullPrompt (context injection)</text>
+          <text x="244" y="546" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">"Previous conversation:\n" + chatLog entries</text>
+          <text x="244" y="558" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.35)">+ "\n\nUser: " + message</text>
+          <text x="244" y="570" text-anchor="middle" font-size="7.5" fill="rgba(255,107,53,0.5)">⚠ text only — no tool history or session state</text>
+
+          <line x1="244" y1="576" x2="244" y2="590" stroke="rgba(255,107,53,0.5)" stroke-width="1.2" marker-end="url(#f3-arr-o)" class="da5"/>
+
+          <rect x="36" y="590" width="416" height="36" rx="4" fill="#131921" stroke="rgba(255,107,53,0.3)" stroke-width="1"/>
+          <text x="244" y="606" text-anchor="middle" font-size="9" fill="#ff6b35" font-weight="600">SendMessage(newSessionID, fullPrompt)</text>
+          <text x="244" y="618" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.3)">agent replies with context but no original tool access</text>
+
+          <!-- NO to chatlog -->
+          <line x1="300" y1="292" x2="30" y2="292" stroke="rgba(100,116,139,0.5)" stroke-width="1.5" class="da5"/>
+          <line x1="30" y1="292" x2="30" y2="360" stroke="rgba(100,116,139,0.5)" stroke-width="1.5" marker-end="url(#f3-arr)" class="da5"/>
+          <text x="166" y="284" text-anchor="middle" font-size="8" fill="#64748b">NO</text>
+
+          <rect x="34" y="360" width="280" height="36" rx="4" fill="#131921" stroke="rgba(100,116,139,0.3)" stroke-width="1"/>
+          <text x="174" y="376" text-anchor="middle" font-size="9" fill="#64748b">error: no conversation history</text>
+          <text x="174" y="388" text-anchor="middle" font-size="7.5" fill="rgba(226,232,240,0.25)">cannot continue execution</text>
+
+          <!-- Container naming legend -->
+          <rect x="820" y="476" width="220" height="88" rx="6" fill="rgba(0,212,255,0.04)" stroke="rgba(0,212,255,0.15)" stroke-width="1"/>
+          <text x="930" y="494" text-anchor="middle" font-size="9" fill="#00d4ff" font-weight="700">Container Names</text>
+          <text x="930" y="510" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.45)">sb-{execID} → original execution</text>
+          <text x="930" y="524" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.45)">sc-{execID} → continuation restore</text>
+          <text x="930" y="538" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.45)">sx-{sandboxID} → interactive</text>
+          <text x="930" y="552" text-anchor="middle" font-size="8" fill="rgba(226,232,240,0.35)">max 10 continuations per exec</text>
+
+        </svg>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+<!-- ===== TEMPLATES ===== -->
+<section id="templates">
+  <div class="container">
+    <div class="section-label">Agent Templates</div>
+    <h2 class="section-title">Built-in Templates</h2>
+    <p class="section-desc">
+      Templates are JSON definitions that configure the agent's model, prompt, data sources, tool permissions, and sandbox strategy. Each template maps to a directory with an optional <code style="color:var(--cyan)">AGENTS.md</code> skills file.
+    </p>
+
+    <div class="templates-grid">
+      <div class="template-card fade-up" style="--accent:var(--orange)">
+        <div class="t-id">ipl-standings</div>
+        <h3>IPL Points Table</h3>
+        <p>Fetches the live IPL (Indian Premier League) points table using web search and returns a structured summary of team standings.</p>
+        <div class="template-meta">
+          <span class="tag orange">claude-sonnet-4</span>
+          <span class="tag">auto-bypass</span>
+          <span class="tag">web search</span>
+        </div>
+      </div>
+
+      <div class="template-card fade-up" style="--accent:var(--cyan)">
+        <div class="t-id">explorer</div>
+        <h3>Knowledge Explorer</h3>
+        <p>Explores the knowledge base to find relevant information based on provided parameters. Has read access to the KB volume.</p>
+        <div class="template-meta">
+          <span class="tag cyan">claude-sonnet-4</span>
+          <span class="tag">knowledge-base</span>
+          <span class="tag">grep · glob</span>
+        </div>
+      </div>
+
+      <div class="template-card fade-up" style="--accent:var(--violet)">
+        <div class="t-id">kb-assistant</div>
+        <h3>KB Assistant</h3>
+        <p>Help assistant for knowledge base articles. Accepts an <code style="color:var(--cyan)">article</code> param and answers questions using grep, glob, and bash tools.</p>
+        <div class="template-meta">
+          <span class="tag violet">claude-haiku-4.5</span>
+          <span class="tag">params: article</span>
+          <span class="tag">knowledge-base</span>
+        </div>
+      </div>
+
+      <div class="template-card fade-up" style="--accent:var(--green)">
+        <div class="t-id">data-analyzer</div>
+        <h3>Data Analyzer</h3>
+        <p>Fetches live data using web search and analyzes it with custom formatting skills and bash tool calls. Outputs structured reports.</p>
+        <div class="template-meta">
+          <span class="tag green">claude-sonnet-4</span>
+          <span class="tag">web fetch</span>
+          <span class="tag">bash tools</span>
+        </div>
+      </div>
+
+      <div class="template-card fade-up" style="--accent:var(--violet)">
+        <div class="t-id">shell-tutor</div>
+        <h3>Shell Command Tutor</h3>
+        <p>Teaches shell commands on demand. Explains how a command works, demonstrates it with bash, and writes a <code style="color:var(--cyan)">learn.sh</code> script to output.</p>
+        <div class="template-meta">
+          <span class="tag violet">claude-haiku-4.5</span>
+          <span class="tag">params: query</span>
+          <span class="tag">bash demo</span>
+        </div>
+      </div>
+
+      <div class="template-card fade-up" style="--accent:rgba(100,116,139,0.8)">
+        <div class="t-id">quick-test</div>
+        <h3>Quick E2E Test</h3>
+        <p>Minimal agent for end-to-end testing. Reads a parameter and writes a response file. Used to validate the full orchestration pipeline.</p>
+        <div class="template-meta">
+          <span class="tag">claude-sonnet-4</span>
+          <span class="tag">e2e test</span>
+          <span class="tag">minimal</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="callout" style="margin-top:32px">
+      <p>
+        Templates live in <strong>/data/templates/</strong> (bind-mounted from <strong>./templates</strong> on the host). Each template directory contains <code style="color:var(--cyan)">template.json</code> (config), <code style="color:var(--cyan)">opencode.json</code> (optional model/MCP override), and <code style="color:var(--cyan)">AGENTS.md</code> (agent instructions / skills). Changes to templates are picked up on orchestrator restart.
+      </p>
+    </div>
+  </div>
+</section>
+
+<!-- ===== FEATURES ===== -->
+<section id="features">
+  <div class="container">
+    <div class="section-label">Capabilities</div>
+    <h2 class="section-title">Key Features</h2>
+    <p class="section-desc">Production-grade features for running AI agents reliably at scale.</p>
+
+    <div class="features-grid" style="margin-top:60px">
+      <div class="feature-card">
+        <span class="feature-icon">🔐</span>
+        <h3>Permission Gating</h3>
+        <p>When an agent requests a risky action (writing files outside allowed paths, external network calls, etc.), execution pauses and a <code>PendingAction</code> is written to the store. Operators approve, edit, or reject via the API. Gates expire after 24 hours and move to <code>dead_letter</code>.</p>
+      </div>
+
+      <div class="feature-card">
+        <span class="feature-icon">📡</span>
+        <h3>SSE Event Streaming</h3>
+        <p>The <code>ChatRelay</code> subscribes to OpenCode's event stream inside the sandbox and translates raw events into typed browser events: <code>message_delta</code>, <code>tool_start</code>, <code>tool_complete</code>, <code>agent_warning</code>, <code>state_change</code>. The SSE broker handles fan-out to multiple browser tabs.</p>
+      </div>
+
+      <div class="feature-card">
+        <span class="feature-icon">🏊</span>
+        <h3>Container Pool</h3>
+        <p>Templates can define a <code>pool_size</code> to keep pre-warmed containers running. The <code>PoolManager</code> maintains them with a health-check loop, dramatically reducing cold-start latency for high-frequency templates by skipping the provisioning phase entirely.</p>
+      </div>
+
+      <div class="feature-card">
+        <span class="feature-icon">💾</span>
+        <h3>Session Persistence</h3>
+        <p>After execution, OpenCode session state is preserved to <code>/data/sessions/{exec-id}/</code> (a named Docker volume). When a user sends a follow-up message, the orchestrator restores the session into a new container (<code>sc-</code> prefix), maintaining full conversation history.</p>
+      </div>
+
+      <div class="feature-card">
+        <span class="feature-icon">🎯</span>
+        <h3>Confidence Scoring</h3>
+        <p>Each execution carries a confidence score from the agent output. Templates define <code>bypass_review</code> and <code>require_review</code> thresholds. High-confidence outputs skip human review entirely; low-confidence outputs pause for <code>awaiting_approval</code> before delivery.</p>
+      </div>
+
+      <div class="feature-card">
+        <span class="feature-icon">🔗</span>
+        <h3>Webhook Delivery</h3>
+        <p>Completed executions can deliver results to external systems via configurable webhooks. The <code>DeliveryAdapter</code> interface is extensible — the webhook adapter handles retries, authentication, and payload formatting with automatic retry on failure.</p>
+      </div>
+
+      <div class="feature-card">
+        <span class="feature-icon">🔄</span>
+        <h3>Recovery & Retry</h3>
+        <p>On orchestrator startup, the recovery loop scans for executions in non-terminal states (<code>timed_out</code>, in-progress) and re-queues them. Each execution has a <code>max_attempts</code> counter; exhausted executions land in <code>dead_letter</code> for manual inspection.</p>
+      </div>
+
+      <div class="feature-card">
+        <span class="feature-icon">🔒</span>
+        <h3>Sandbox Isolation</h3>
+        <p>Per-execution Docker containers run as a non-root user with read/write permissions scoped to <code>/home/agent/**</code>. File system access, bash, grep, glob, and web fetch are all permission-controlled via OpenCode's permission model — no escape to host filesystem.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== API ===== -->
+<section id="api">
+  <div class="container">
+    <div class="section-label">REST API</div>
+    <h2 class="section-title">Key Endpoints</h2>
+    <p class="section-desc">All routes are served on port <code style="color:var(--cyan)">9091</code> (mapped from internal <code style="color:var(--cyan)">:8080</code>). Authentication uses session cookies.</p>
+
+    <div class="api-table" style="margin-top:48px">
+      <div class="api-row header">
+        <div class="api-cell">Method</div>
+        <div class="api-cell">Path</div>
+        <div class="api-cell">Description</div>
+      </div>
+
+      <div class="api-row">
+        <div class="api-cell"><span class="method post">POST</span></div>
+        <div class="api-cell"><span class="api-path">/api/executions</span></div>
+        <div class="api-cell api-desc">Create a new execution. Body: <code style="color:var(--cyan);font-size:11px">{ template_id, params }</code></div>
+      </div>
+      <div class="api-row">
+        <div class="api-cell"><span class="method get">GET</span></div>
+        <div class="api-cell"><span class="api-path">/api/executions</span></div>
+        <div class="api-cell api-desc">List executions. Supports pagination and state filter.</div>
+      </div>
+      <div class="api-row">
+        <div class="api-cell"><span class="method get">GET</span></div>
+        <div class="api-cell"><span class="api-path">/api/executions/:id</span></div>
+        <div class="api-cell api-desc">Get execution detail including state, output, and chat log.</div>
+      </div>
+      <div class="api-row">
+        <div class="api-cell"><span class="method get">GET</span></div>
+        <div class="api-cell"><span class="api-path">/api/executions/:id/events</span></div>
+        <div class="api-cell api-desc">SSE stream for real-time execution events in the browser.</div>
+      </div>
+      <div class="api-row">
+        <div class="api-cell"><span class="method get">GET</span></div>
+        <div class="api-cell"><span class="api-path">/api/executions/:id/chat</span></div>
+        <div class="api-cell api-desc">Chat history: messages, state, template, continuable flag.</div>
+      </div>
+      <div class="api-row">
+        <div class="api-cell"><span class="method post">POST</span></div>
+        <div class="api-cell"><span class="api-path">/api/executions/:id/continue</span></div>
+        <div class="api-cell api-desc">Send a follow-up message. Restores session if container stopped.</div>
+      </div>
+      <div class="api-row">
+        <div class="api-cell"><span class="method post">POST</span></div>
+        <div class="api-cell"><span class="api-path">/api/executions/:id/approve</span></div>
+        <div class="api-cell api-desc">Approve a pending permission gate and resume execution.</div>
+      </div>
+      <div class="api-row">
+        <div class="api-cell"><span class="method post">POST</span></div>
+        <div class="api-cell"><span class="api-path">/api/executions/:id/reject</span></div>
+        <div class="api-cell api-desc">Reject a pending gate. Execution moves to <code style="color:var(--orange);font-size:11px">rejected</code>.</div>
+      </div>
+      <div class="api-row">
+        <div class="api-cell"><span class="method post">POST</span></div>
+        <div class="api-cell"><span class="api-path">/api/executions/:id/steer</span></div>
+        <div class="api-cell api-desc">Inject a mid-execution message to redirect the running agent.</div>
+      </div>
+      <div class="api-row">
+        <div class="api-cell"><span class="method get">GET</span></div>
+        <div class="api-cell"><span class="api-path">/api/templates</span></div>
+        <div class="api-cell api-desc">List all loaded templates with their configuration.</div>
+      </div>
+      <div class="api-row">
+        <div class="api-cell"><span class="method get">GET</span></div>
+        <div class="api-cell"><span class="api-path">/api/sandboxes</span></div>
+        <div class="api-cell api-desc">List running sandbox containers with status and template.</div>
+      </div>
+      <div class="api-row">
+        <div class="api-cell"><span class="method get">GET</span></div>
+        <div class="api-cell"><span class="api-path">/api/metrics</span></div>
+        <div class="api-cell api-desc">Execution metrics: counts by state, latency, throughput.</div>
+      </div>
+      <div class="api-row">
+        <div class="api-cell"><span class="method post">POST</span></div>
+        <div class="api-cell"><span class="api-path">/webhooks/:template</span></div>
+        <div class="api-cell api-desc">External trigger endpoint. Creates an execution from a webhook payload.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== STACK ===== -->
+<section id="stack">
+  <div class="container">
+    <div class="section-label">Technology</div>
+    <h2 class="section-title">Technology Stack</h2>
+    <p class="section-desc">Chosen for reliability, minimal dependencies, and operational simplicity.</p>
+
+    <div class="stack-grid">
+      <div class="stack-card fade-up">
+        <span class="stack-logo">🐹</span>
+        <div class="stack-name">Go</div>
+        <div class="stack-role">Orchestrator runtime. Single binary, low memory, native concurrency for managing hundreds of concurrent executions.</div>
+      </div>
+      <div class="stack-card fade-up">
+        <span class="stack-logo">🐳</span>
+        <div class="stack-name">Docker</div>
+        <div class="stack-role">Sandbox isolation. Each execution gets a fresh <code style="color:var(--cyan);font-size:10px">af-sandbox:latest</code> container on a private bridge network.</div>
+      </div>
+      <div class="stack-card fade-up">
+        <span class="stack-logo">⚡</span>
+        <div class="stack-name">OpenCode</div>
+        <div class="stack-role">AI coding assistant running inside each sandbox in web mode. Handles all LLM calls, tool execution, and SSE event streaming.</div>
+      </div>
+      <div class="stack-card fade-up">
+        <span class="stack-logo">🗄️</span>
+        <div class="stack-name">SQLite</div>
+        <div class="stack-role">Embedded database via <code style="color:var(--cyan);font-size:10px">modernc.org/sqlite</code>. Stores executions, state transitions, sessions, and sandboxes with WAL mode.</div>
+      </div>
+      <div class="stack-card fade-up">
+        <span class="stack-logo">📡</span>
+        <div class="stack-name">SSE</div>
+        <div class="stack-role">Server-Sent Events for real-time streaming. The SSE broker fans out events to multiple browser subscribers with replay for late-joiners.</div>
+      </div>
+      <div class="stack-card fade-up">
+        <span class="stack-logo">🤖</span>
+        <div class="stack-name">OpenRouter</div>
+        <div class="stack-role">LLM API proxy providing access to Claude Haiku 4.5, Claude Sonnet 4, and other models through a unified API key.</div>
+      </div>
+      <div class="stack-card fade-up">
+        <span class="stack-logo">🧩</span>
+        <div class="stack-name">Vanilla JS</div>
+        <div class="stack-role">Chat UI built without frameworks. SSE native browser API, minimal DOM manipulation, no build step required.</div>
+      </div>
+      <div class="stack-card fade-up">
+        <span class="stack-logo">📦</span>
+        <div class="stack-name">Docker Compose</div>
+        <div class="stack-role">Single-command deployment. Named volumes for sessions, artifacts, knowledge base, and templates with live template bind-mount.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<!-- FOOTER -->
+<footer>
+  <div class="logo">AgentOrbit</div>
+  <div class="copy">v1 · Go + Docker + OpenCode + Claude</div>
+  <div class="port">localhost:9091</div>
+</footer>
+
+<script>
+  // Intersection Observer for fade-up animations
+  const observer = new IntersectionObserver((entries) => {
+    entries.forEach(entry => {
+      if (entry.isIntersecting) {
+        entry.target.classList.add('visible');
+      }
+    });
+  }, { threshold: 0.1 });
+
+  document.querySelectorAll('.fade-up').forEach(el => observer.observe(el));
+
+  // Active nav link highlighting
+  const sections = document.querySelectorAll('section[id]');
+  const navLinks = document.querySelectorAll('.nav-links a');
+
+  const navObserver = new IntersectionObserver((entries) => {
+    entries.forEach(entry => {
+      if (entry.isIntersecting) {
+        const id = entry.target.id;
+        navLinks.forEach(link => {
+          link.style.color = link.getAttribute('href') === `#${id}` ? 'var(--cyan)' : '';
+          link.style.background = link.getAttribute('href') === `#${id}` ? 'var(--cyan-dim)' : '';
+        });
+      }
+    });
+  }, { threshold: 0.5 });
+
+  sections.forEach(s => navObserver.observe(s));
+
+  // Animate pipeline steps on hover
+  document.querySelectorAll('.step-box').forEach(box => {
+    box.addEventListener('mouseenter', () => {
+      box.style.boxShadow = '0 0 20px rgba(0,212,255,0.15)';
+    });
+    box.addEventListener('mouseleave', () => {
+      box.style.boxShadow = '';
+    });
+  });
+
+  // Stagger fade-up groups
+  document.querySelectorAll('section').forEach(section => {
+    const cards = section.querySelectorAll('.fade-up');
+    cards.forEach((card, i) => {
+      card.style.transitionDelay = `${i * 0.08}s`;
+    });
+  });
+</script>
+
+</body>
+</html>

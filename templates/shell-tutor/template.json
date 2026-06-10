@@ -1,0 +1,23 @@
+{
+  "id": "shell-tutor",
+  "name": "Shell Command Tutor",
+  "version": "1.0.0",
+  "description": "Teaches shell commands on demand. Explains how a command works, demonstrates it with bash, and writes a learn.sh script to /home/agent/output/ for the user to run locally.",
+  "model": "openrouter/anthropic/claude-haiku-4.5",
+  "data_sources": [],
+  "credentials": [],
+  "sandbox_strategy": "per-execution",
+  "artifact_retention": "session",
+  "params": {
+    "query": {
+      "type": "string",
+      "description": "What the user wants to do in the shell, e.g. 'find all files modified in the last day'"
+    }
+  },
+  "examples": [
+    "Find all files modified in the last 24 hours",
+    "Show disk usage sorted by directory size",
+    "Kill a process running on port 3000",
+    "Recursively replace text across all files"
+  ]
+}

@@ -1,0 +1,241 @@
+package internal
+
+import (
+	"context"
+	"log"
+	"time"
+)
+
+type Executor struct {
+	orchestrator *Orchestrator
+	store        *Store
+	cfg          *Config
+	templates    *TemplateRegistry
+	cancel       context.CancelFunc
+	lastGC       time.Time
+}
+
+func NewExecutor(o *Orchestrator, store *Store, cfg *Config, templates *TemplateRegistry) *Executor {
+	return &Executor{
+		orchestrator: o,
+		store:        store,
+		cfg:          cfg,
+		templates:    templates,
+	}
+}
+
+func (e *Executor) Start() {
+	ctx, cancel := context.WithCancel(context.Background())
+	e.cancel = cancel
+	e.lastGC = now()
+	go e.tickLoop(ctx)
+	log.Println("executor started")
+}
+
+func (e *Executor) Stop() {
+	if e.cancel != nil {
+		e.cancel()
+	}
+}
+
+func (e *Executor) tickLoop(ctx context.Context) {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			e.tick(ctx)
+		}
+	}
+}
+
+func (e *Executor) tick(ctx context.Context) {
+	e.processQueued(ctx)
+	e.processRetrying(ctx)
+	e.processDeliveryRetrying(ctx)
+	e.processStaleDelivering(ctx)
+	e.processTimedOut(ctx)
+	e.processAwaitingApprovalExpiry(ctx)
+	e.processGC(ctx)
+	e.processArtifactGC(ctx)
+}
+
+func (e *Executor) processArtifactGC(ctx context.Context) {
+	_ = ctx
+	processArtifactGC(e.store, e.cfg, e.templates)
+}
+
+func (e *Executor) processQueued(ctx context.Context) {
+	execs, err := e.store.GetByState(StateQueued, "")
+	if err != nil {
+		log.Printf("list queued: %v", err)
+		return
+	}
+	for _, ex := range execs {
+		select {
+		case e.orchestrator.provisionSem <- struct{}{}:
+			go e.orchestrator.provisionAndExecute(ctx, ex)
+		default:
+			return
+		}
+	}
+}
+
+func (e *Executor) processRetrying(ctx context.Context) {
+	now := now()
+	execs, err := e.store.GetByState(StateRetrying, "next_retry_at <= ? AND next_retry_at != ''", now.Format(timeFormat))
+	if err != nil {
+		log.Printf("list retrying: %v", err)
+		return
+	}
+	for _, ex := range execs {
+		e.orchestrator.transition(ex, StateQueued, "backoff elapsed", &Execution{
+			NextRetryAt: nil,
+		})
+	}
+}
+
+func (e *Executor) processDeliveryRetrying(ctx context.Context) {
+	now := now()
+	execs, err := e.store.GetByState(StateDeliveryRetrying, "next_retry_at <= ? AND next_retry_at != ''", now.Format(timeFormat))
+	if err != nil {
+		log.Printf("list delivery_retrying: %v", err)
+		return
+	}
+	for _, ex := range execs {
+		if err := e.orchestrator.transition(ex, StateDelivering, "delivery retry", &Execution{
+			NextRetryAt: nil,
+		}); err != nil {
+			continue
+		}
+
+		output := ex.Output
+		if err := e.orchestrator.deliverOutput(ctx, ex, output); err != nil {
+			log.Printf("exec %s: delivery retry failed: %v", ex.ID[:8], err)
+			if isRetryable(err) && ex.Attempt < ex.MaxAttempts {
+				nextAttempt := ex.Attempt + 1
+				backoff := e.orchestrator.backoffDuration(nextAttempt)
+				nextRetry := now.Add(backoff)
+				e.orchestrator.transition(ex, StateDeliveryRetrying, "delivery retry: "+err.Error(), &Execution{
+					Attempt:     nextAttempt,
+					NextRetryAt: &nextRetry,
+					Error:       err.Error(),
+				})
+			} else if !isRetryable(err) {
+				e.orchestrator.transition(ex, StateFailed, "delivery non-retryable: "+err.Error(), &Execution{
+					Error: err.Error(),
+				})
+			} else {
+				e.orchestrator.transition(ex, StateDeadLetter, "delivery max attempts: "+err.Error(), &Execution{
+					Error: err.Error(),
+				})
+			}
+			continue
+		}
+
+		e.orchestrator.transition(ex, StateCompleted, "delivery retry success", nil)
+	}
+}
+
+func (e *Executor) processStaleDelivering(ctx context.Context) {
+	cutoff := now().Add(-5 * time.Minute)
+	execs, err := e.store.GetByState(StateDelivering, "updated_at <= ?", cutoff.Format(timeFormat))
+	if err != nil {
+		log.Printf("list stale delivering: %v", err)
+		return
+	}
+	for _, ex := range execs {
+		if err := e.orchestrator.deliverOutput(ctx, ex, ex.Output); err != nil {
+			log.Printf("exec %s: stale delivery failed: %v", ex.ID[:8], err)
+			if isRetryable(err) && ex.Attempt < ex.MaxAttempts {
+				nextAttempt := ex.Attempt + 1
+				backoff := e.orchestrator.backoffDuration(nextAttempt)
+				nextRetry := now().Add(backoff)
+				e.orchestrator.transition(ex, StateDeliveryRetrying, "stale delivery: "+err.Error(), &Execution{
+					Attempt:     nextAttempt,
+					NextRetryAt: &nextRetry,
+					Error:       err.Error(),
+				})
+			} else {
+				e.orchestrator.transition(ex, StateFailed, "stale delivery failed: "+err.Error(), &Execution{
+					Error: err.Error(),
+				})
+			}
+			continue
+		}
+		e.orchestrator.transition(ex, StateCompleted, "stale delivery success", nil)
+	}
+}
+
+func (e *Executor) processGC(ctx context.Context) {
+	if now().Sub(e.lastGC) < e.cfg.GCInterval {
+		return
+	}
+	e.lastGC = now()
+
+	idle, err := e.store.ListIdleSandboxes(e.cfg.IdleTimeout)
+	if err != nil {
+		log.Printf("gc: list idle: %v", err)
+		return
+	}
+	for _, sb := range idle {
+		log.Printf("gc: stopping idle sandbox %s (subdomain=%s)", sb.ID, sb.Subdomain)
+		e.orchestrator.manager.StopContainer(sb.ContainerID)
+		e.store.UpdateSandboxStatus(sb.ID, "stopped")
+	}
+	if len(idle) > 0 {
+		log.Printf("gc: stopped %d idle sandboxes", len(idle))
+	}
+}
+
+func (e *Executor) processAwaitingApprovalExpiry(ctx context.Context) {
+	cutoff := now().Add(-24 * time.Hour)
+	execs, err := e.store.GetByState(StateAwaitingApproval, "updated_at <= ?", cutoff.Format(timeFormat))
+	if err != nil {
+		log.Printf("list awaiting_approval: %v", err)
+		return
+	}
+	for _, ex := range execs {
+		log.Printf("exec %s: approval expired (updated_at <= %s), transitioning to dead_letter", ex.ID[:8], cutoff.Format(timeFormat))
+		e.orchestrator.transition(ex, StateTimedOut, "approval timeout", &Execution{
+			Error: "approval timed out after 24h",
+		})
+		e.orchestrator.transition(ex, StateDeadLetter, "approval timeout", &Execution{
+			Error: "approval timed out after 24h",
+		})
+		e.orchestrator.cleanupContainer(ex)
+	}
+}
+
+func (e *Executor) processTimedOut(ctx context.Context) {
+	cutoff := now().Add(-e.cfg.ExecutionTimeout)
+	execs, err := e.store.GetByState(StateExecuting, "COALESCE(NULLIF(started_at,''), updated_at) <= ?", cutoff.Format(timeFormat))
+	if err != nil {
+		log.Printf("list executing: %v", err)
+		return
+	}
+	for _, ex := range execs {
+		e.orchestrator.transition(ex, StateTimedOut, "execution timeout", &Execution{
+			Error: "execution timed out after " + e.cfg.ExecutionTimeout.String(),
+		})
+		e.orchestrator.cleanupContainer(ex)
+
+		if ex.Attempt < ex.MaxAttempts {
+			nextAttempt := ex.Attempt + 1
+			backoff := e.orchestrator.backoffDuration(nextAttempt)
+			nextRetry := now().Add(backoff)
+			e.orchestrator.transition(ex, StateRetrying, "timeout: retrying", &Execution{
+				Attempt:     nextAttempt,
+				NextRetryAt: &nextRetry,
+				Error:       "execution timed out after " + e.cfg.ExecutionTimeout.String(),
+			})
+		} else {
+			e.orchestrator.transition(ex, StateDeadLetter, "timeout: max attempts", &Execution{
+				Error: "execution timed out after " + e.cfg.ExecutionTimeout.String(),
+			})
+		}
+	}
+}

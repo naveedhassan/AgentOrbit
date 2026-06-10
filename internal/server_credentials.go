@@ -1,0 +1,82 @@
+package internal
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+)
+
+func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
+	service := strings.TrimPrefix(r.URL.Path, "/api/credentials/")
+	service = strings.Trim(service, "/")
+
+	switch r.Method {
+	case "GET":
+		creds, err := s.mcpProxy.CredStore().ListByTemplate("")
+		if err != nil {
+			writeJSONError(w, "list credentials: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		out := make([]map[string]interface{}, 0, len(creds))
+		for _, c := range creds {
+			out = append(out, map[string]interface{}{
+				"service_name":      c.ServiceName,
+				"auth_type":         c.AuthType,
+				"allowed_templates": c.AllowedTemplates,
+				"scopes":            c.Scopes,
+				"created_at":        c.CreatedAt,
+				"updated_at":        c.UpdatedAt,
+			})
+		}
+		writeJSON(w, http.StatusOK, out)
+
+	case "POST":
+		var req struct {
+			ServiceName      string          `json:"service_name"`
+			AuthType         string          `json:"auth_type"`
+			Token            string          `json:"token"`
+			AllowedTemplates []string        `json:"allowed_templates"`
+			Scopes           json.RawMessage `json:"scopes"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, "invalid body", http.StatusBadRequest)
+			return
+		}
+		if req.ServiceName == "" {
+			writeJSONError(w, "service_name required", http.StatusBadRequest)
+			return
+		}
+		if req.AuthType == "" {
+			req.AuthType = "None"
+		}
+		if len(req.AllowedTemplates) == 0 {
+			req.AllowedTemplates = []string{"*"}
+		}
+		cred := &Credential{
+			ServiceName:      req.ServiceName,
+			AuthType:         req.AuthType,
+			Token:            []byte(req.Token),
+			AllowedTemplates: req.AllowedTemplates,
+			Scopes:           req.Scopes,
+		}
+		if err := s.mcpProxy.CredStore().CreateCredential(cred); err != nil {
+			writeJSONError(w, "create credential: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "service_name": req.ServiceName})
+
+	case "DELETE":
+		if service == "" {
+			writeJSONError(w, "service name required", http.StatusBadRequest)
+			return
+		}
+		if err := s.mcpProxy.CredStore().DeleteCredential(service); err != nil {
+			writeJSONError(w, "delete: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+
+	default:
+		writeJSONError(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}

@@ -1,0 +1,38 @@
+volumes:
+  sessions:
+  artifacts:
+  kb:
+  orchestrator_data:
+  templates:
+
+services:
+  orchestrator:
+    build: .
+    ports: ["9091:8080"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - orchestrator_data:/data
+      - sessions:/data/sessions
+      - artifacts:/data/artifacts
+      - kb:/data/kb
+      - ./templates:/data/templates:ro
+      - templates:/data/shared-templates
+    environment:
+      BASE_DOMAIN: lvh.me
+      SCHEME: http
+      EXTERNAL_PORT: "9091"
+      SHARED_PASSWORD: dev
+      LISTEN_ADDR: ":8080"
+      DB_PATH: /data/orchestrator.db
+      SANDBOX_IMAGE: af-sandbox:latest
+      DOCKER_NETWORK: agentorbit_af-network
+      SHARED_TEMPLATES_DIR: /data/shared-templates
+      SHARED_TEMPLATES_VOLUME: agentorbit_templates
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY}"
+      OPENROUTER_BASE_URL: "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
+      CREDENTIAL_MASTER_KEY: "${CREDENTIAL_MASTER_KEY}"
+    networks: [af-network]
+
+networks:
+  af-network:
+    driver: bridge

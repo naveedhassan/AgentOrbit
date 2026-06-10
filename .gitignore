@@ -1,0 +1,7 @@
+.env
+bin/
+data/
+internal/store_test.db
+*.db-shm
+*.db-wal
+.DS_Store

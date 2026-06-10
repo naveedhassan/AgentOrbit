@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review Queue - AgentOrbit</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=Instrument+Serif:ital@1&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #FDFCF9; --surface: #FFFFFF; --surface-muted: #F6F2EA;
+  --border: #E3DDD0; --border-light: #EDE8DC;
+  --text: #1C1710; --text-muted: #7A6F63; --text-dim: #A89C8E;
+  --amber: #B45309; --amber-hover: #92400E; --amber-tint: #FEF3C7;
+  --red: #DC2626; --green: #16A34A; --yellow: #D97706; --purple: #7C3AED;
+  --radius: 10px; --radius-sm: 6px;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: 'Instrument Sans', -apple-system, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; }
+nav { background: var(--surface); border-bottom: 1px solid var(--border); padding: 0 24px; height: 52px; display: flex; align-items: center; justify-content: space-between; box-shadow: 0 1px 3px rgba(28,23,16,0.06); }
+nav h1 { font-size: 15px; font-weight: 600; font-family: 'Instrument Serif', serif; font-style: italic; color: var(--text); }
+nav .nav-links { display: flex; align-items: center; gap: 4px; }
+nav a { color: var(--text-muted); text-decoration: none; font-size: 13px; font-weight: 500; padding: 5px 10px; border-radius: var(--radius-sm); transition: all 0.15s; }
+nav a:hover { color: var(--text); background: var(--surface-muted); }
+main { max-width: 980px; margin: 32px auto; padding: 0 24px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 24px; box-shadow: 0 1px 4px rgba(28,23,16,0.06); }
+.card h2 { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); margin-bottom: 16px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; padding: 6px 12px; color: var(--text-dim); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 1px solid var(--border-light); }
+td { padding: 9px 12px; border-bottom: 1px solid var(--border-light); color: var(--text); vertical-align: middle; }
+tr:last-child td { border-bottom: none; }
+.no-data { color: var(--text-dim); font-size: 13px; text-align: center; padding: 32px 24px; }
+.state { display: inline-flex; align-items: center; gap: 5px; }
+.state .dot, .dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.dot.awaiting_approval { background: var(--yellow); box-shadow: 0 0 0 2px rgba(217,119,6,0.2); }
+button { padding: 5px 11px; border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-sm); font-size: 12px; font-weight: 500; font-family: inherit; cursor: pointer; transition: all 0.15s; color: var(--text); }
+.btn-approve { background: var(--green); color: white; border-color: transparent; margin-right: 4px; }
+.btn-reject { background: var(--red); color: white; border-color: transparent; margin-right: 4px; }
+.btn-reinvestigate { background: var(--amber); color: white; border-color: transparent; }
+.btn-approve:hover { background: #15803D; }
+.btn-reject:hover { background: #B91C1C; }
+.btn-reinvestigate:hover { background: var(--amber-hover); }
+.toast { position: fixed; bottom: 24px; right: 24px; background: #1C1710; color: white; padding: 11px 18px; border-radius: var(--radius-sm); font-size: 13px; display: none; z-index: 100; box-shadow: 0 4px 16px rgba(0,0,0,0.18); border-left: 3px solid var(--green); }
+.toast.error { border-left-color: var(--red); }
+.spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid rgba(180,83,9,0.25); border-top-color: var(--amber); border-radius: 50%; animation: spin 0.65s linear infinite; vertical-align: middle; }
+@keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<nav>
+  <h1>AgentOrbit</h1>
+  <div class="nav-links">
+    <a href="/dashboard">Dashboard</a>
+    <a href="/dashboard/reviews" class="active">Reviews</a>
+  </div>
+</nav>
+<main>
+  <div class="card">
+    <h2>Review Queue <span style="font-weight:400;text-transform:none;letter-spacing:0;color:var(--text-dim)">({{len .Executions}} pending)</span></h2>
+    {{if .Executions}}
+    <table>
+      <thead><tr><th>ID</th><th>Template</th><th>Tool</th><th>Title</th><th>Created</th><th>Actions</th></tr></thead>
+      <tbody>
+        {{range .Executions}}
+        <tr>
+          <td style="font-family:'Geist Mono',monospace;font-size:11.5px;color:var(--text-muted)">{{.ID | printf "%.8s"}}</td>
+          <td>{{.TemplateID}}</td>
+          <td>{{.PendingAction.Tool}}</td>
+          <td style="color:var(--text-muted);max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{.PendingAction.Title}}</td>
+          <td style="color:var(--text-dim);font-size:12px">{{.CreatedAt}}</td>
+          <td>
+            <button class="btn-approve" onclick="approve('{{.ID}}')">Approve</button>
+            <button class="btn-reject" onclick="reject('{{.ID}}')">Reject</button>
+            <button class="btn-reinvestigate" onclick="reinvestigate('{{.ID}}')">Re-investigate</button>
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    {{else}}
+    <div class="no-data">No pending approvals</div>
+    {{end}}
+  </div>
+</main>
+<div id="toast" class="toast"></div>
+
+<script>
+async function approve(id) {
+  const res = await fetch('/api/executions/' + id + '/approve', { method: 'POST' });
+  const data = await res.json();
+  if (data.ok) {
+    showToast('Approved ' + id.slice(0, 8), true);
+    setTimeout(() => location.reload(), 1500);
+  } else {
+    showToast(data.error || 'Approve failed', false);
+  }
+}
+
+async function reject(id) {
+  if (!confirm('Reject execution ' + id.slice(0, 8) + '?')) return;
+  const res = await fetch('/api/executions/' + id + '/reject', { method: 'POST' });
+  const data = await res.json();
+  if (data.ok) {
+    showToast('Rejected ' + id.slice(0, 8), true);
+    setTimeout(() => location.reload(), 1500);
+  } else {
+    showToast(data.error || 'Reject failed', false);
+  }
+}
+
+async function reinvestigate(id) {
+  const res = await fetch('/api/executions/' + id + '/re-investigate', { method: 'POST' });
+  const data = await res.json();
+  if (data.ok) {
+    showToast('Re-investigating ' + id.slice(0, 8), true);
+    setTimeout(() => location.reload(), 1500);
+  } else {
+    showToast(data.error || 'Re-investigate failed', false);
+  }
+}
+
+function showToast(msg, isSuccess) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast ' + (isSuccess ? 'success' : 'error');
+  el.style.display = 'block';
+  setTimeout(() => el.style.display = 'none', 4000);
+}
+</script>
+</body>
+</html>

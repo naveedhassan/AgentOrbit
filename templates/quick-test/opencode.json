@@ -1,0 +1,4 @@
+{
+  "model": "openrouter/anthropic/claude-sonnet-4",
+  "instructions": ["/home/agent/.templates/quick-test/AGENTS.md"]
+}

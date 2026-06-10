@@ -1,0 +1,466 @@
+package internal
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type Verifier interface {
+	Verify(source string, body []byte, signature string) error
+}
+
+type HMACVerifier struct {
+	secrets map[string][]byte
+}
+
+func NewHMACVerifier(secrets map[string][]byte) *HMACVerifier {
+	return &HMACVerifier{secrets: secrets}
+}
+
+func (v *HMACVerifier) Verify(source string, body []byte, signature string) error {
+	if v.secrets == nil {
+		return fmt.Errorf("no secrets configured")
+	}
+	secret, ok := v.secrets[source]
+	if !ok {
+		return fmt.Errorf("no secret for source: %s", source)
+	}
+	sig := strings.TrimPrefix(signature, "sha256=")
+	sig = strings.TrimPrefix(sig, "sha1=")
+	expectedSig, err := hex.DecodeString(sig)
+	if err != nil {
+		return fmt.Errorf("invalid signature format: %w", err)
+	}
+	mac := hmac.New(sha256.New, secret)
+	mac.Write(body)
+	expected := mac.Sum(nil)
+	if !hmac.Equal(expectedSig, expected) {
+		return fmt.Errorf("signature mismatch")
+	}
+	return nil
+}
+
+type DBTrigger struct {
+	ID              string    `json:"id"`
+	Source          string    `json:"source"`
+	TemplateID      string    `json:"template_id"`
+	EventFilter     string    `json:"event_filter"`
+	WebhookSecret   []byte    `json:"-"`
+	ParamExtractors string    `json:"param_extractors"`
+	CronExpr        string    `json:"cron_expr"`
+	Enabled         bool      `json:"enabled"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+type WebhookHandler struct {
+	store     *Store
+	orch      *Orchestrator
+	registry  *TemplateRegistry
+	verifiers map[string]Verifier
+}
+
+func NewWebhookHandler(store *Store, orch *Orchestrator, registry *TemplateRegistry) *WebhookHandler {
+	return &WebhookHandler{
+		store:     store,
+		orch:      orch,
+		registry:  registry,
+		verifiers: make(map[string]Verifier),
+	}
+}
+
+func (h *WebhookHandler) RegisterVerifier(source string, v Verifier) {
+	h.verifiers[source] = v
+}
+
+func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) != 2 || parts[0] != "hooks" {
+		http.NotFound(w, r)
+		return
+	}
+	source := parts[1]
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeJSONError(w, "Failed to read body", http.StatusBadRequest)
+		return
+	}
+	defer r.Body.Close()
+
+	if err := h.verifySignature(source, body, r); err != nil {
+		writeJSONError(w, "Signature verification failed", http.StatusUnauthorized)
+		return
+	}
+
+	eventID := h.extractEventID(source, r)
+
+	eventType := h.extractEventType(source, r)
+
+	tmpl := h.resolveTemplate(source, eventType)
+	if tmpl == nil {
+		writeJSONError(w, fmt.Sprintf("no template for source=%s event=%s", source, eventType), http.StatusNotFound)
+		return
+	}
+
+	trigger := h.findTriggerConfig(tmpl, source, eventType)
+
+	params := h.extractParams(body, trigger)
+
+	ex := &Execution{
+		ID:            uuid.New().String(),
+		EventID:       eventID,
+		TriggerType:   "webhook",
+		TriggerSource: source,
+		TemplateID:    tmpl.ID,
+		State:         StateReceived,
+		Attempt:       1,
+		MaxAttempts:   3,
+		Params:        params,
+		RawEvent:      body,
+		CreatedAt:     now(),
+		UpdatedAt:     now(),
+	}
+
+	if err := h.orch.SubmitExecution(ex); err != nil {
+		if err == ErrDuplicateEventID {
+			existing, _ := h.store.GetByState(StateReceived, "event_id = ?", eventID)
+			if len(existing) > 0 {
+				writeJSON(w, http.StatusOK, map[string]interface{}{
+					"execution_id": existing[0].ID,
+					"state":        existing[0].State,
+					"duplicate":    true,
+				})
+				return
+			}
+			writeJSONError(w, "Duplicate event", http.StatusConflict)
+			return
+		}
+		log.Printf("webhook: create execution: %v", err)
+		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"execution_id": ex.ID,
+		"state":        ex.State,
+	})
+}
+
+func (h *WebhookHandler) verifySignature(source string, body []byte, r *http.Request) error {
+	verifier, ok := h.verifiers[source]
+	if !ok {
+		return nil
+	}
+
+	sigHeader := r.Header.Get("X-" + titleCase(source) + "-Webhook-Signature")
+	if sigHeader == "" {
+		sigHeader = r.Header.Get("X-Hub-Signature-256")
+	}
+	if sigHeader == "" {
+		sigHeader = r.Header.Get("X-Hub-Signature")
+	}
+	if sigHeader == "" {
+		return fmt.Errorf("no signature header found")
+	}
+
+	return verifier.Verify(source, body, sigHeader)
+}
+
+func (h *WebhookHandler) extractEventID(source string, r *http.Request) string {
+	genericHeader := "X-" + titleCase(source) + "-Webhook-Id"
+	if id := r.Header.Get(genericHeader); id != "" {
+		return id
+	}
+	if id := r.Header.Get("X-GitHub-Delivery"); id != "" {
+		return id
+	}
+	if id := r.Header.Get("X-Zendesk-Webhook-Id"); id != "" {
+		return id
+	}
+	return uuid.New().String()
+}
+
+func (h *WebhookHandler) extractEventType(source string, r *http.Request) string {
+	genericHeader := "X-" + titleCase(source) + "-Webhook-Event"
+	if et := r.Header.Get(genericHeader); et != "" {
+		return et
+	}
+	if et := r.Header.Get("X-GitHub-Event"); et != "" {
+		return et
+	}
+	if et := r.Header.Get("X-Zendesk-Webhook-Event"); et != "" {
+		return et
+	}
+	if et := r.Header.Get("X-Event-Name"); et != "" {
+		return et
+	}
+	return "default"
+}
+
+func (h *WebhookHandler) resolveTemplate(source string, eventType string) *AgentTemplate {
+	tmpl := h.registry.Resolve(source, eventType)
+	if tmpl != nil {
+		return tmpl
+	}
+
+	triggers, err := h.store.ListTriggersBySource(source)
+	if err != nil || len(triggers) == 0 {
+		return nil
+	}
+	for _, t := range triggers {
+		if !t.Enabled {
+			continue
+		}
+		if t.EventFilter != "" {
+			var events []string
+			if json.Unmarshal([]byte(t.EventFilter), &events) == nil {
+				match := false
+				for _, e := range events {
+					if e == eventType || e == "*" {
+						match = true
+						break
+					}
+				}
+				if !match {
+					continue
+				}
+			}
+		}
+		return h.registry.Get(t.TemplateID)
+	}
+	return nil
+}
+
+func (h *WebhookHandler) findTriggerConfig(tmpl *AgentTemplate, source, eventType string) *TriggerConfig {
+	for i := range tmpl.Triggers {
+		t := &tmpl.Triggers[i]
+		if t.Source != source {
+			continue
+		}
+		if len(t.EventFilter) == 0 {
+			return t
+		}
+		for _, e := range t.EventFilter {
+			if e == eventType || e == "*" {
+				return t
+			}
+		}
+	}
+	return nil
+}
+
+func (h *WebhookHandler) extractParams(payload []byte, trigger *TriggerConfig) json.RawMessage {
+	if trigger == nil || len(trigger.ParamExtractors) == 0 {
+		return nil
+	}
+
+	var data interface{}
+	if err := json.Unmarshal(payload, &data); err != nil {
+		return nil
+	}
+
+	result := make(map[string]interface{})
+	for param, path := range trigger.ParamExtractors {
+		value := resolveJSONPath(data, path)
+		if value != nil {
+			result[param] = value
+		}
+	}
+
+	if len(result) == 0 {
+		return nil
+	}
+
+	raw, _ := json.Marshal(result)
+	return raw
+}
+
+func resolveJSONPath(data interface{}, path string) interface{} {
+	path = strings.TrimPrefix(path, "$.")
+	parts := strings.Split(path, ".")
+	current := data
+	for _, part := range parts {
+		m, ok := current.(map[string]interface{})
+		if !ok {
+			return nil
+		}
+		current, ok = m[part]
+		if !ok {
+			return nil
+		}
+	}
+	return current
+}
+
+func titleCase(s string) string {
+	if s == "" {
+		return ""
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+func (s *Store) CreateTrigger(t *DBTrigger) error {
+	_, err := s.db.Exec(
+		`INSERT INTO triggers (id, source, template_id, event_filter, webhook_secret, param_extractors, cron_expr, enabled, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Source, t.TemplateID, t.EventFilter, t.WebhookSecret,
+		t.ParamExtractors, t.CronExpr, boolToInt(t.Enabled),
+		t.CreatedAt.Format(timeFormat), t.UpdatedAt.Format(timeFormat),
+	)
+	return err
+}
+
+func (s *Store) GetTrigger(id string) (*DBTrigger, error) {
+	t := &DBTrigger{}
+	var eventFilter, paramExtractors, cronExpr string
+	var enabled int
+	var createdAt, updatedAt string
+	err := s.db.QueryRow(
+		`SELECT id, source, template_id, event_filter, webhook_secret, param_extractors, cron_expr, enabled, created_at, updated_at
+		 FROM triggers WHERE id = ?`, id,
+	).Scan(&t.ID, &t.Source, &t.TemplateID, &eventFilter, &t.WebhookSecret,
+		&paramExtractors, &cronExpr, &enabled, &createdAt, &updatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.EventFilter = eventFilter
+	t.ParamExtractors = paramExtractors
+	t.CronExpr = cronExpr
+	t.Enabled = enabled == 1
+	t.CreatedAt = parseTime(createdAt)
+	t.UpdatedAt = parseTime(updatedAt)
+	return t, nil
+}
+
+func (s *Store) ListTriggers() ([]*DBTrigger, error) {
+	rows, err := s.db.Query(
+		`SELECT id, source, template_id, event_filter, webhook_secret, param_extractors, cron_expr, enabled, created_at, updated_at
+		 FROM triggers ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []*DBTrigger
+	for rows.Next() {
+		t := &DBTrigger{}
+		var eventFilter, paramExtractors, cronExpr string
+		var enabled int
+		var createdAt, updatedAt string
+		if err := rows.Scan(&t.ID, &t.Source, &t.TemplateID, &eventFilter, &t.WebhookSecret,
+			&paramExtractors, &cronExpr, &enabled, &createdAt, &updatedAt); err != nil {
+			return nil, err
+		}
+		t.EventFilter = eventFilter
+		t.ParamExtractors = paramExtractors
+		t.CronExpr = cronExpr
+		t.Enabled = enabled == 1
+		t.CreatedAt = parseTime(createdAt)
+		t.UpdatedAt = parseTime(updatedAt)
+		result = append(result, t)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) ListTriggersBySource(source string) ([]*DBTrigger, error) {
+	rows, err := s.db.Query(
+		`SELECT id, source, template_id, event_filter, webhook_secret, param_extractors, cron_expr, enabled, created_at, updated_at
+		 FROM triggers WHERE source = ? ORDER BY created_at DESC`, source,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []*DBTrigger
+	for rows.Next() {
+		t := &DBTrigger{}
+		var eventFilter, paramExtractors, cronExpr string
+		var enabled int
+		var createdAt, updatedAt string
+		if err := rows.Scan(&t.ID, &t.Source, &t.TemplateID, &eventFilter, &t.WebhookSecret,
+			&paramExtractors, &cronExpr, &enabled, &createdAt, &updatedAt); err != nil {
+			return nil, err
+		}
+		t.EventFilter = eventFilter
+		t.ParamExtractors = paramExtractors
+		t.CronExpr = cronExpr
+		t.Enabled = enabled == 1
+		t.CreatedAt = parseTime(createdAt)
+		t.UpdatedAt = parseTime(updatedAt)
+		result = append(result, t)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) ListTriggersByTemplate(templateID string) ([]*DBTrigger, error) {
+	rows, err := s.db.Query(
+		`SELECT id, source, template_id, event_filter, webhook_secret, param_extractors, cron_expr, enabled, created_at, updated_at
+		 FROM triggers WHERE template_id = ? ORDER BY created_at DESC`, templateID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []*DBTrigger
+	for rows.Next() {
+		t := &DBTrigger{}
+		var eventFilter, paramExtractors, cronExpr string
+		var enabled int
+		var createdAt, updatedAt string
+		if err := rows.Scan(&t.ID, &t.Source, &t.TemplateID, &eventFilter, &t.WebhookSecret,
+			&paramExtractors, &cronExpr, &enabled, &createdAt, &updatedAt); err != nil {
+			return nil, err
+		}
+		t.EventFilter = eventFilter
+		t.ParamExtractors = paramExtractors
+		t.CronExpr = cronExpr
+		t.Enabled = enabled == 1
+		t.CreatedAt = parseTime(createdAt)
+		t.UpdatedAt = parseTime(updatedAt)
+		result = append(result, t)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) UpdateTrigger(t *DBTrigger) error {
+	_, err := s.db.Exec(
+		`UPDATE triggers SET
+			source = ?, template_id = ?, event_filter = ?, webhook_secret = ?,
+			param_extractors = ?, cron_expr = ?, enabled = ?, updated_at = ?
+		 WHERE id = ?`,
+		t.Source, t.TemplateID, t.EventFilter, t.WebhookSecret,
+		t.ParamExtractors, t.CronExpr, boolToInt(t.Enabled),
+		t.UpdatedAt.Format(timeFormat), t.ID,
+	)
+	return err
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

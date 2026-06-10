@@ -1,0 +1,116 @@
+package internal
+
+import (
+	"encoding/hex"
+	"fmt"
+	"os"
+	"time"
+)
+
+type Config struct {
+	BaseDomain              string
+	Scheme                  string
+	ExternalPort            string
+	SharedPassword          string
+	ListenAddr              string
+	DBPath                  string
+	SandboxImage            string
+	DockerNetwork           string
+	OpenRouterAPIKey        string
+	OpenRouterBaseURL       string
+	TemplatesDir            string
+	SharedTemplatesDir      string
+	SharedTemplatesVolume   string
+	DataRoot                string
+	ExecutionTimeout        time.Duration
+	IdleTimeout             time.Duration
+	GCInterval              time.Duration
+	MaxConcurrentProvisions int
+	MaxAttempts             int
+	InitialBackoff          time.Duration
+	MaxBackoff              time.Duration
+	BackoffMultiplier       float64
+	CredentialMasterKey     string
+	SSEEnabled              bool
+	PoolDefaultSize         int
+	RedactStripFields       string
+	RedactPatterns          string
+	LLMProviderBaseURL      string
+	ArtifactsVolume          string
+	ArtifactMaxDownloadSize  int64
+	ArtifactRetentionDefault string
+	SessionRetention         string
+	PoolAcquireTimeout       time.Duration
+	OrchestratorInternalURL  string
+}
+
+func (c *Config) SandboxURL(subdomain string) string {
+	url := c.Scheme + "://" + subdomain + "." + c.BaseDomain
+	if c.ExternalPort != "80" && c.ExternalPort != "443" {
+		url += ":" + c.ExternalPort
+	}
+	return url
+}
+
+func LoadConfig() (*Config, error) {
+	cfg := &Config{
+		BaseDomain:              os.Getenv("BASE_DOMAIN"),
+		Scheme:                  getEnv("SCHEME", "http"),
+		ExternalPort:            getEnv("EXTERNAL_PORT", "8080"),
+		SharedPassword:          os.Getenv("SHARED_PASSWORD"),
+		ListenAddr:              getEnv("LISTEN_ADDR", ":8080"),
+		DBPath:                  getEnv("DB_PATH", "/data/orchestrator.db"),
+		SandboxImage:            getEnv("SANDBOX_IMAGE", "af-sandbox:latest"),
+		DockerNetwork:           getEnv("DOCKER_NETWORK", "af-network"),
+		OpenRouterAPIKey:        os.Getenv("OPENROUTER_API_KEY"),
+		OpenRouterBaseURL:       getEnv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+		TemplatesDir:            getEnv("TEMPLATES_DIR", "/data/templates"),
+		SharedTemplatesDir:      getEnv("SHARED_TEMPLATES_DIR", ""),
+		SharedTemplatesVolume:   getEnv("SHARED_TEMPLATES_VOLUME", ""),
+		DataRoot:                getEnv("DATA_ROOT", "/data"),
+		ExecutionTimeout:        15 * time.Minute,
+		IdleTimeout:             30 * time.Minute,
+		GCInterval:              60 * time.Second,
+		MaxConcurrentProvisions: 5,
+		MaxAttempts:             3,
+		InitialBackoff:          5 * time.Second,
+		MaxBackoff:              5 * time.Minute,
+		BackoffMultiplier:       3.0,
+		CredentialMasterKey:     os.Getenv("CREDENTIAL_MASTER_KEY"),
+		SSEEnabled:              getEnv("SSE_ENABLED", "true") == "true",
+		PoolDefaultSize:         0,
+		RedactStripFields:       getEnv("REDACT_STRIP_FIELDS", ""),
+		RedactPatterns:          getEnv("REDACT_PATTERNS", ""),
+		LLMProviderBaseURL:      getEnv("LLM_PROVIDER_BASE_URL", "https://openrouter.ai/api/v1"),
+		ArtifactsVolume:         getEnv("ARTIFACTS_VOLUME", "agentorbit_artifacts"),
+		ArtifactMaxDownloadSize: 50 * 1024 * 1024,
+		ArtifactRetentionDefault: getEnv("ARTIFACT_RETENTION_DEFAULT", "720h"),
+		SessionRetention:         getEnv("SESSION_RETENTION", "720h"),
+		PoolAcquireTimeout:      5 * time.Second,
+		OrchestratorInternalURL: getEnv("ORCHESTRATOR_INTERNAL_URL", "http://orchestrator:8080"),
+	}
+
+	if cfg.BaseDomain == "" {
+		return nil, fmt.Errorf("BASE_DOMAIN is required")
+	}
+	if cfg.SharedPassword == "" {
+		return nil, fmt.Errorf("SHARED_PASSWORD is required")
+	}
+	if cfg.CredentialMasterKey != "" {
+		if len(cfg.CredentialMasterKey) != 64 {
+			return nil, fmt.Errorf("CREDENTIAL_MASTER_KEY must be 64 hex characters (32 bytes)")
+		}
+		if _, err := hex.DecodeString(cfg.CredentialMasterKey); err != nil {
+			return nil, fmt.Errorf("CREDENTIAL_MASTER_KEY: invalid hex: %w", err)
+		}
+	}
+
+	return cfg, nil
+}
+
+func getEnv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}

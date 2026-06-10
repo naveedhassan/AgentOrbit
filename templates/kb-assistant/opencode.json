@@ -1,0 +1,4 @@
+{
+  "model": "openrouter/anthropic/claude-haiku-4.5",
+  "instructions": ["/home/agent/.templates/kb-assistant/AGENTS.md"]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "quick-test",
+  "name": "Quick E2E Test",
+  "version": "1.0.0",
+  "description": "Minimal agent for end-to-end testing: reads a param and writes a response file.",
+  "model": "openrouter/anthropic/claude-sonnet-4",
+  "data_sources": [],
+  "credentials": [],
+  "sandbox_strategy": "per-execution",
+  "artifact_retention": "session"
+}

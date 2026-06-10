@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Login - AgentOrbit</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=Instrument+Serif:ital@1&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #FDFCF9; --surface: #FFFFFF;
+  --border: #E3DDD0; --border-light: #EDE8DC;
+  --text: #1C1710; --text-muted: #7A6F63; --text-dim: #A89C8E;
+  --amber: #B45309; --amber-hover: #92400E; --amber-tint: #FEF3C7;
+  --red: #DC2626; --radius: 12px; --radius-sm: 8px;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: 'Instrument Sans', -apple-system, sans-serif;
+  background: var(--bg);
+  background-image: radial-gradient(ellipse 80% 60% at 50% -10%, rgba(180,83,9,0.08) 0%, transparent 70%);
+  color: var(--text);
+  display: flex; align-items: center; justify-content: center; min-height: 100vh;
+  padding: 24px;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 40px;
+  width: 100%; max-width: 380px;
+  box-shadow: 0 4px 24px rgba(28,23,16,0.08), 0 1px 4px rgba(28,23,16,0.06);
+}
+.brand { margin-bottom: 28px; }
+h1 { font-size: 22px; font-family: 'Instrument Serif', serif; font-style: italic; color: var(--text); letter-spacing: -0.01em; }
+p { font-size: 13.5px; color: var(--text-muted); margin-top: 5px; line-height: 1.45; }
+label { display: block; font-size: 12px; font-weight: 500; color: var(--text-muted); margin-bottom: 5px; }
+input {
+  width: 100%;
+  padding: 10px 13px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: 14px;
+  font-family: inherit;
+  margin-bottom: 18px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+input:focus { outline: none; border-color: var(--amber); box-shadow: 0 0 0 3px rgba(180,83,9,0.12); }
+button {
+  width: 100%; padding: 10px 14px;
+  background: var(--amber); color: white;
+  border: none; border-radius: var(--radius-sm);
+  font-size: 14px; font-weight: 600;
+  font-family: inherit; cursor: pointer;
+  letter-spacing: 0.01em;
+  transition: background 0.15s, transform 0.1s;
+}
+button:hover { background: var(--amber-hover); }
+button:active { transform: scale(0.99); }
+.error { color: var(--red); font-size: 12.5px; margin-top: 10px; display: none; padding: 8px 12px; background: rgba(220,38,38,0.06); border: 1px solid rgba(220,38,38,0.2); border-radius: 6px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="brand">
+    <h1>AgentOrbit</h1>
+    <p>Enter the shared password to access the orchestrator.</p>
+  </div>
+  <form method="POST" action="/login">
+    <label for="password">Password</label>
+    <input type="password" name="password" id="password" placeholder="••••••••••" required autofocus>
+    <button type="submit">Sign in</button>
+    <div class="error" id="error">Invalid password. Please try again.</div>
+  </form>
+</div>
+<script>
+document.querySelector('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const data = new FormData(form);
+  const params = new URLSearchParams(Array.from(data.entries()));
+  const res = await fetch('/login', { method: 'POST', body: params, redirect: 'manual' });
+  if (res.ok || res.type === 'opaqueredirect') { window.location.href = '/dashboard'; return; }
+  if (res.status === 401) { document.getElementById('error').style.display = 'block'; }
+});
+</script>
+</body>
+</html>

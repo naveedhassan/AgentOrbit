@@ -1,0 +1,277 @@
+package internal
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"modernc.org/sqlite"
+)
+
+var ErrDuplicateEventID = fmt.Errorf("duplicate event_id")
+var ErrStateConflict = fmt.Errorf("state transition conflict")
+
+func (s *Store) CreateExecution(ex *Execution) error {
+	var sandboxID any
+	if ex.SandboxID != "" {
+		sandboxID = ex.SandboxID
+	}
+	var nextRetryAt any
+	if ex.NextRetryAt != nil {
+		nextRetryAt = ex.NextRetryAt.Format(timeFormat)
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO executions (
+			id, event_id, trigger_type, trigger_source, template_id,
+			state, attempt, max_attempts,
+			sandbox_id, params, raw_event,
+			created_at, updated_at, next_retry_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ex.ID, ex.EventID, ex.TriggerType, ex.TriggerSource, ex.TemplateID,
+		ex.State, ex.Attempt, ex.MaxAttempts,
+		sandboxID, string(ex.Params), string(ex.RawEvent),
+		ex.CreatedAt.Format(timeFormat), ex.UpdatedAt.Format(timeFormat),
+		nextRetryAt,
+	)
+	if err != nil {
+		var sqlErr *sqlite.Error
+		if errors.As(err, &sqlErr) && sqlErr.Code() == 2067 {
+			return ErrDuplicateEventID
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *Store) GetExecution(id string) (*Execution, error) {
+	return scanExecution(s.db.QueryRow(
+		`SELECT id, event_id, trigger_type, trigger_source, template_id,
+		        state, attempt, max_attempts,
+		        COALESCE(sandbox_id,''), COALESCE(session_id,''),
+		        COALESCE(params,''), COALESCE(raw_event,''),
+		        COALESCE(pending_action,''), COALESCE(review_decision,''),
+		        COALESCE(confidence,0), COALESCE(output,''), COALESCE(chat_log,''), COALESCE(artifacts,''),
+		        COALESCE(error,''),
+		        created_at, updated_at,
+		        COALESCE(started_at,''), COALESCE(completed_at,''), COALESCE(next_retry_at,''),
+		        COALESCE(session_path,''), COALESCE(conversation,'')
+		 FROM executions WHERE id = ?`, id,
+	))
+}
+
+func (s *Store) GetByState(state ExecutionState, extra string, args ...any) ([]*Execution, error) {
+	q := `SELECT id, event_id, trigger_type, trigger_source, template_id,
+	             state, attempt, max_attempts,
+	             COALESCE(sandbox_id,''), COALESCE(session_id,''),
+	             COALESCE(params,''), COALESCE(raw_event,''),
+	             COALESCE(pending_action,''), COALESCE(review_decision,''),
+	             COALESCE(confidence,0), COALESCE(output,''), COALESCE(chat_log,''), COALESCE(artifacts,''),
+	             COALESCE(error,''),
+	             created_at, updated_at,
+	             COALESCE(started_at,''), COALESCE(completed_at,''), COALESCE(next_retry_at,''),
+	             COALESCE(session_path,''), COALESCE(conversation,'')
+	      	     FROM executions WHERE state = ?`
+	if extra != "" {
+		q += " AND " + extra
+	}
+
+	allArgs := append([]any{state}, args...)
+	rows, err := s.db.Query(q, allArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []*Execution
+	for rows.Next() {
+		ex, err := scanExecution(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, ex)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) ListExecutions(limit int) ([]*Execution, error) {
+	rows, err := s.db.Query(
+		`SELECT id, event_id, trigger_type, trigger_source, template_id,
+		        state, attempt, max_attempts,
+		        COALESCE(sandbox_id,''), COALESCE(session_id,''),
+		        COALESCE(params,''), COALESCE(raw_event,''),
+		        COALESCE(pending_action,''), COALESCE(review_decision,''),
+		        COALESCE(confidence,0), COALESCE(output,''), COALESCE(chat_log,''), COALESCE(artifacts,''),
+		        COALESCE(error,''),
+		        created_at, updated_at,
+		        COALESCE(started_at,''), COALESCE(completed_at,''), COALESCE(next_retry_at,''),
+		        COALESCE(session_path,''), COALESCE(conversation,'')
+		 FROM executions ORDER BY created_at DESC LIMIT ?`, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []*Execution
+	for rows.Next() {
+		ex, err := scanExecution(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, ex)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) GetNonTerminal() ([]*Execution, error) {
+	rows, err := s.db.Query(
+		`SELECT id, event_id, trigger_type, trigger_source, template_id,
+		        state, attempt, max_attempts,
+		        COALESCE(sandbox_id,''), COALESCE(session_id,''),
+		        COALESCE(params,''), COALESCE(raw_event,''),
+		        COALESCE(pending_action,''), COALESCE(review_decision,''),
+		        COALESCE(confidence,0), COALESCE(output,''), COALESCE(chat_log,''), COALESCE(artifacts,''),
+		        COALESCE(error,''),
+		        created_at, updated_at,
+		        COALESCE(started_at,''), COALESCE(completed_at,''), COALESCE(next_retry_at,''),
+		        COALESCE(session_path,''), COALESCE(conversation,'')
+		 FROM executions
+		 WHERE state NOT IN ('completed', 'failed', 'rejected', 'dead_letter')`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []*Execution
+	for rows.Next() {
+		ex, err := scanExecution(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, ex)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) UpdateExecution(ex *Execution) error {
+	var sandboxID any
+	if ex.SandboxID != "" {
+		sandboxID = ex.SandboxID
+	}
+	var sessionID any
+	if ex.SessionID != "" {
+		sessionID = ex.SessionID
+	}
+	_, err := s.db.Exec(
+		`UPDATE executions SET
+			state = ?, attempt = ?, sandbox_id = ?, session_id = ?,
+			params = ?, raw_event = ?, pending_action = ?,
+			review_decision = ?, confidence = ?, output = ?, chat_log = ?, artifacts = ?,
+			error = ?, updated_at = ?, started_at = ?, completed_at = ?, next_retry_at = ?,
+			session_path = ?, conversation = ?
+		 WHERE id = ?`,
+		ex.State, ex.Attempt, sandboxID, sessionID,
+		string(ex.Params), string(ex.RawEvent), pendingActionJSON(ex.PendingAction),
+		ex.ReviewDecision, ex.Confidence, string(ex.Output), string(ex.ChatLog), artifactListJSON(ex.Artifacts),
+		ex.Error, ex.UpdatedAt.Format(timeFormat),
+		timePtrFormat(ex.StartedAt), timePtrFormat(ex.CompletedAt), timePtrFormat(ex.NextRetryAt),
+		ex.SessionPath, string(ex.Conversation),
+		ex.ID,
+	)
+	return err
+}
+
+type scannable interface {
+	Scan(dest ...any) error
+}
+
+func scanExecution(row scannable) (*Execution, error) {
+	ex := &Execution{}
+	var params, rawEvent, pendingAction, output, chatLog, artifacts, errStr string
+	var createdAt, updatedAt, startedAt, completedAt, nextRetryAt string
+	var sessionPath, conversation string
+	err := row.Scan(
+		&ex.ID, &ex.EventID, &ex.TriggerType, &ex.TriggerSource, &ex.TemplateID,
+		&ex.State, &ex.Attempt, &ex.MaxAttempts,
+		&ex.SandboxID, &ex.SessionID,
+		&params, &rawEvent, &pendingAction, &ex.ReviewDecision,
+		&ex.Confidence, &output, &chatLog, &artifacts, &errStr,
+		&createdAt, &updatedAt, &startedAt, &completedAt, &nextRetryAt,
+		&sessionPath, &conversation,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	ex.Params = json.RawMessage(params)
+	ex.RawEvent = json.RawMessage(rawEvent)
+	ex.Output = json.RawMessage(output)
+	ex.ChatLog = json.RawMessage(chatLog)
+	ex.Error = errStr
+
+	if pendingAction != "" {
+		json.Unmarshal([]byte(pendingAction), &ex.PendingAction)
+	}
+	if artifacts != "" {
+		json.Unmarshal([]byte(artifacts), &ex.Artifacts)
+	}
+
+	ex.CreatedAt = parseTime(createdAt)
+	ex.UpdatedAt = parseTime(updatedAt)
+	ex.StartedAt = parseTimePtr(startedAt)
+	ex.CompletedAt = parseTimePtr(completedAt)
+	ex.NextRetryAt = parseTimePtr(nextRetryAt)
+
+	ex.SessionPath = sessionPath
+	ex.Conversation = json.RawMessage(conversation)
+
+	return ex, nil
+}
+
+func parseTimePtr(s string) *time.Time {
+	if s == "" {
+		return nil
+	}
+	t := parseTime(s)
+	return &t
+}
+
+func pendingActionJSON(a *PendingAction) string {
+	if a == nil {
+		return ""
+	}
+	b, _ := json.Marshal(a)
+	return string(b)
+}
+
+func artifactListJSON(a []string) string {
+	if a == nil {
+		return ""
+	}
+	b, _ := json.Marshal(a)
+	return string(b)
+}
+
+func (s *Store) UpdateExecutionTemplateID(id, templateID string) error {
+	_, err := s.db.Exec(`UPDATE executions SET template_id = ? WHERE id = ?`, templateID, id)
+	return err
+}
+
+func (s *Store) UpdateSessionPath(id, sessionPath string) error {
+	_, err := s.db.Exec(`UPDATE executions SET session_path = ?, updated_at = ? WHERE id = ?`,
+		sessionPath, time.Now().UTC().Format(timeFormat), id)
+	return err
+}
+
+func timePtrFormat(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.Format(timeFormat)
+}

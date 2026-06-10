@@ -1,0 +1,399 @@
+package internal
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type OpenCodeClient struct {
+	httpClient *http.Client
+	password   string
+}
+
+func NewOpenCodeClient(password string) *OpenCodeClient {
+	return &OpenCodeClient{
+		httpClient: &http.Client{Timeout: 30 * time.Second},
+		password:   password,
+	}
+}
+
+func (c *OpenCodeClient) doRequest(ctx context.Context, method, url string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth("opencode", c.password)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return c.httpClient.Do(req)
+}
+
+func (c *OpenCodeClient) WaitForReady(ctx context.Context, addr string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	healthURL := fmt.Sprintf("http://%s/global/health", addr)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			resp, err := c.doRequest(ctx, "GET", healthURL, nil)
+			if err != nil {
+				continue
+			}
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+		}
+	}
+}
+
+type CreateSessionRequest struct {
+	Title string `json:"title,omitempty"`
+}
+
+type CreateSessionResponse struct {
+	ID string `json:"id"`
+}
+
+func (c *OpenCodeClient) CreateSession(ctx context.Context, addr string, title string) (string, error) {
+	url := fmt.Sprintf("http://%s/session", addr)
+	body, _ := json.Marshal(CreateSessionRequest{Title: title})
+
+	resp, err := c.doRequest(ctx, "POST", url, bytes.NewReader(body))
+	if err != nil {
+		return "", fmt.Errorf("create session: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("create session: status %d: %s", resp.StatusCode, string(data))
+	}
+
+	var s CreateSessionResponse
+	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
+		return "", fmt.Errorf("decode session: %w", err)
+	}
+	if s.ID == "" {
+		return "", fmt.Errorf("empty session id in response")
+	}
+	return s.ID, nil
+}
+
+type SendMessageRequest struct {
+	Parts []MessagePart `json:"parts"`
+}
+
+type MessagePart struct {
+	Type   string          `json:"type"`
+	Text   string          `json:"text"`
+	Tool   string          `json:"tool,omitempty"`
+	CallID string          `json:"callID,omitempty"`
+	State  *ToolPartState  `json:"state,omitempty"`
+	Input  json.RawMessage `json:"input,omitempty"`
+	Output string          `json:"output,omitempty"`
+}
+
+type ToolPartState struct {
+	Status string `json:"status"`
+}
+
+type MessageResponse struct {
+	Info  MessageInfo   `json:"info"`
+	Parts []interface{} `json:"parts"`
+}
+
+type MessageInfo struct {
+	ID   string `json:"id"`
+	Role string `json:"role"`
+}
+
+func (c *OpenCodeClient) SendMessage(ctx context.Context, addr, sessionID, prompt string) (json.RawMessage, error) {
+	sendURL := fmt.Sprintf("http://%s/session/%s/message", addr, sessionID)
+	body, _ := json.Marshal(SendMessageRequest{
+		Parts: []MessagePart{{Type: "text", Text: prompt}},
+	})
+
+	req, err := http.NewRequestWithContext(ctx, "POST", sendURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth("opencode", c.password)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	httpClient := &http.Client{
+		Timeout: 5 * time.Minute,
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("send message: %w", err)
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("send message: read body: %w", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("send message: status %d: %s", resp.StatusCode, string(data))
+	}
+
+	return json.RawMessage(data), nil
+}
+
+type SessionMessagesResponse struct {
+	Info  MessageInfo     `json:"info"`
+	Parts []MessagePart   `json:"parts"`
+}
+
+func (c *OpenCodeClient) GetMessages(ctx context.Context, addr, sessionID string) ([]SessionMessagesResponse, error) {
+	url := fmt.Sprintf("http://%s/session/%s/message", addr, sessionID)
+
+	resp, err := c.doRequest(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("get messages: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("get messages: status %d: %s", resp.StatusCode, string(data))
+	}
+
+	var msgs []SessionMessagesResponse
+	if err := json.NewDecoder(resp.Body).Decode(&msgs); err != nil {
+		return nil, fmt.Errorf("decode messages: %w", err)
+	}
+	return msgs, nil
+}
+
+type PermissionEvent struct {
+	Type      string         `json:"type"`
+	ID        string         `json:"id"`
+	ToolType  string         `json:"tool_type"`
+	Pattern   string         `json:"pattern"`
+	SessionID string         `json:"session_id"`
+	MessageID string         `json:"message_id"`
+	Title     string         `json:"title"`
+	Metadata  map[string]any `json:"metadata"`
+	Created   int64          `json:"created"`
+}
+
+func (c *OpenCodeClient) SubscribeEvents(ctx context.Context, addr string, gateCh chan<- *PermissionEvent, idleCh chan<- struct{}) error {
+	url := fmt.Sprintf("http://%s/global/event", addr)
+
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return fmt.Errorf("sse request: %w", err)
+	}
+	req.SetBasicAuth("opencode", c.password)
+	req.Header.Set("Accept", "text/event-stream")
+
+	client := &http.Client{Timeout: 0}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("sse connect: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return fmt.Errorf("sse: status %d", resp.StatusCode)
+	}
+
+	go c.readSSEEvents(ctx, resp.Body, gateCh, idleCh)
+	return nil
+}
+
+func (c *OpenCodeClient) readSSEEvents(ctx context.Context, body io.ReadCloser, gateCh chan<- *PermissionEvent, idleCh chan<- struct{}) {
+	defer body.Close()
+
+	scanner := bufio.NewScanner(body)
+	var eventType string
+	var dataBuf strings.Builder
+
+	for scanner.Scan() {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		line := scanner.Text()
+
+		if strings.HasPrefix(line, "event: ") {
+			eventType = strings.TrimPrefix(line, "event: ")
+			dataBuf.Reset()
+		} else if strings.HasPrefix(line, "data: ") {
+			dataBuf.WriteString(strings.TrimPrefix(line, "data: "))
+		} else if line == "" {
+			switch eventType {
+			case "permission.updated", "permission.replied":
+				var event PermissionEvent
+				if err := json.Unmarshal([]byte(dataBuf.String()), &event); err == nil {
+					event.Type = eventType
+					select {
+					case gateCh <- &event:
+					default:
+					}
+				}
+			case "session.idle":
+				select {
+				case idleCh <- struct{}{}:
+				default:
+				}
+			}
+			eventType = ""
+			dataBuf.Reset()
+		}
+	}
+}
+
+type OpenCodeEvent struct {
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+type SessionInfo struct {
+	SessionID string `json:"session_id"`
+	Title     string `json:"title"`
+	ProjectID string `json:"project_id"`
+	Directory string `json:"directory"`
+}
+
+func (c *OpenCodeClient) GetSession(ctx context.Context, addr, sessionID string) (*SessionInfo, error) {
+	url := fmt.Sprintf("http://%s/session/%s", addr, sessionID)
+	resp, err := c.doRequest(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("get session: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("get session: status %d: %s", resp.StatusCode, string(data))
+	}
+	var s SessionInfo
+	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
+		return nil, fmt.Errorf("decode session: %w", err)
+	}
+	return &s, nil
+}
+
+type SessionStatus struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+func (c *OpenCodeClient) GetSessionStatus(ctx context.Context, addr string) (*SessionStatus, error) {
+	url := fmt.Sprintf("http://%s/session/status", addr)
+	resp, err := c.doRequest(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("session status: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("session status: status %d: %s", resp.StatusCode, string(data))
+	}
+	var s SessionStatus
+	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
+		return nil, fmt.Errorf("decode session status: %w", err)
+	}
+	return &s, nil
+}
+
+// WaitForAssistantReply polls GetMessages until an assistant message exists,
+// indicating the agent has finished processing. Returns the full message list.
+func (c *OpenCodeClient) WaitForAssistantReply(ctx context.Context, addr, sessionID string, timeout time.Duration) ([]SessionMessagesResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			// Return whatever we have rather than an error — the agent may have
+			// partially completed and we still want to surface any output.
+			msgs, _ := c.GetMessages(ctx, addr, sessionID)
+			return msgs, nil
+		case <-ticker.C:
+			msgs, err := c.GetMessages(ctx, addr, sessionID)
+			if err != nil {
+				continue
+			}
+			for _, m := range msgs {
+				if m.Info.Role == "assistant" {
+					return msgs, nil
+				}
+			}
+		}
+	}
+}
+
+func (c *OpenCodeClient) WaitForIdle(ctx context.Context, addr string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil // timeout is non-fatal; proceed with whatever content is available
+		case <-ticker.C:
+			s, err := c.GetSessionStatus(ctx, addr)
+			if err != nil {
+				continue
+			}
+			if s.Status == "idle" || s.Status == "" {
+				return nil
+			}
+		}
+	}
+}
+
+func (c *OpenCodeClient) RespondPermission(ctx context.Context, addr, sessionID, permissionID, response string) error {
+	url := fmt.Sprintf("http://%s/session/%s/permissions/%s", addr, sessionID, permissionID)
+	body, _ := json.Marshal(map[string]string{"response": response})
+	resp, err := c.doRequest(ctx, "POST", url, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("respond permission: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("respond permission: status %d: %s", resp.StatusCode, string(data))
+	}
+	return nil
+}
+
+func (c *OpenCodeClient) DeleteSession(ctx context.Context, addr, sessionID string) error {
+	url := fmt.Sprintf("http://%s/session/%s", addr, sessionID)
+	resp, err := c.doRequest(ctx, "DELETE", url, nil)
+	if err != nil {
+		return fmt.Errorf("delete session: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("delete session: status %d: %s", resp.StatusCode, string(data))
+	}
+	return nil
+}

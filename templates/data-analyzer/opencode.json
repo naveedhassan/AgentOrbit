@@ -1,0 +1,7 @@
+{
+  "model": "openrouter/anthropic/claude-sonnet-4",
+  "instructions": ["/home/agent/.templates/data-analyzer/AGENTS.md"],
+  "skills": {
+    "paths": ["/home/agent/.templates/data-analyzer/skills"]
+  }
+}
