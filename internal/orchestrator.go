@@ -22,13 +22,13 @@ type pendingRestore struct {
 	containerName string
 	containerAddr string
 	password      string
-	oc            *OpenCodeClient
+	oc            AgentClient
 	expiresAt     time.Time
 }
 
 type Orchestrator struct {
 	store            *Store
-	manager          *Manager
+	manager          ContainerRuntime
 	opencode         *OpenCodeClient
 	templates        *TemplateRegistry
 	cfg              *Config
@@ -43,9 +43,12 @@ type Orchestrator struct {
 
 	continueMu  map[string]*sync.Mutex
 	continueCnt map[string]int
+
+	newAgent AgentClientFactory
+	clock    Clock
 }
 
-func NewOrchestrator(store *Store, manager *Manager, opencode *OpenCodeClient, templates *TemplateRegistry, cfg *Config, broker *SSEBroker, pool *PoolManager, deliveryAdapters map[string]DeliveryAdapter, chatRelay *ChatRelay) *Orchestrator {
+func NewOrchestrator(store *Store, manager ContainerRuntime, opencode *OpenCodeClient, templates *TemplateRegistry, cfg *Config, broker *SSEBroker, pool *PoolManager, deliveryAdapters map[string]DeliveryAdapter, chatRelay *ChatRelay) *Orchestrator {
 	// Minimal password for OpenCodeClient — real password is per-sandbox.
 	// We create per-sandbox clients in provisionAndExecute.
 	_ = opencode
@@ -56,22 +59,28 @@ func NewOrchestrator(store *Store, manager *Manager, opencode *OpenCodeClient, t
 		opencode:         opencode,
 		templates:        templates,
 		cfg:              cfg,
-		broker:            broker,
+		broker:           broker,
 		pool:             pool,
 		deliveryAdapters: deliveryAdapters,
 		chatRelay:        chatRelay,
 		provisionSem:     make(chan struct{}, cfg.MaxConcurrentProvisions),
 		continueMu:       make(map[string]*sync.Mutex),
 		continueCnt:      make(map[string]int),
+		newAgent:         defaultAgentClientFactory,
+		clock:            realClock{},
 	}
+}
+
+func (o *Orchestrator) now() time.Time {
+	return o.clock.Now().UTC()
 }
 
 func (o *Orchestrator) transition(ex *Execution, to ExecutionState, reason string, opts *Execution) error {
 	from := ex.State
 	ex.State = to
-	ex.UpdatedAt = now()
+	ex.UpdatedAt = o.now()
 	if to.IsTerminal() {
-		t := now()
+		t := o.now()
 		ex.CompletedAt = &t
 	}
 	if opts != nil {
@@ -164,7 +173,7 @@ func (o *Orchestrator) transition(ex *Execution, to ExecutionState, reason strin
 	if _, err := tx.Exec(
 		`INSERT INTO state_log (execution_id, from_state, to_state, reason, timestamp)
 		 VALUES (?, ?, ?, ?, ?)`,
-		ex.ID, from, to, reason, now().Format(timeFormat),
+		ex.ID, from, to, reason, o.now().Format(timeFormat),
 	); err != nil {
 		return fmt.Errorf("log state: %w", err)
 	}
@@ -187,7 +196,7 @@ func (o *Orchestrator) handleExecutionError(ex *Execution, err error) {
 		o.cleanupContainer(ex)
 		nextAttempt := ex.Attempt + 1
 		backoff := o.backoffDuration(nextAttempt)
-		nextRetry := now().Add(backoff)
+		nextRetry := o.now().Add(backoff)
 		if terr := o.transition(ex, StateRetrying, "retryable: "+errStr, &Execution{
 			Attempt:     nextAttempt,
 			NextRetryAt: &nextRetry,
@@ -286,8 +295,8 @@ func (o *Orchestrator) provisionAndExecute(ctx context.Context, ex *Execution) {
 			TemplateID:  ex.TemplateID,
 			Password:    sandboxPassword,
 			Status:      "running",
-			LastActive:  now(),
-			CreatedAt:   now(),
+			LastActive:  o.now(),
+			CreatedAt:   o.now(),
 		}
 		if err := o.store.CreateSandbox(sb); err != nil {
 			o.manager.StopContainer(containerID)
@@ -298,13 +307,13 @@ func (o *Orchestrator) provisionAndExecute(ctx context.Context, ex *Execution) {
 	}
 
 	ex.SandboxID = sandboxID
-	t := now()
+	t := o.now()
 	ex.StartedAt = &t
 	if err := o.transition(ex, StateExecuting, "container running", &Execution{SandboxID: sandboxID}); err != nil {
 		return
 	}
 
-	oc := NewOpenCodeClient(sandboxPassword)
+	oc := o.newAgent(sandboxPassword)
 	containerAddr := fmt.Sprintf("%s:4096", containerName)
 
 	if err := oc.WaitForReady(ctx, containerAddr, 30*time.Second); err != nil {
@@ -313,7 +322,7 @@ func (o *Orchestrator) provisionAndExecute(ctx context.Context, ex *Execution) {
 	}
 	log.Printf("exec %s: opencode ready at %s", ex.ID[:8], containerAddr)
 
-	time.Sleep(2 * time.Second)
+	<-o.clock.After(2 * time.Second)
 
 	sessionID, err := oc.CreateSession(ctx, containerAddr, "execution-"+ex.ID)
 	if err != nil {
@@ -349,7 +358,7 @@ func (o *Orchestrator) provisionAndExecute(ctx context.Context, ex *Execution) {
 	var resp json.RawMessage
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+			<-o.clock.After(time.Duration(attempt) * 500 * time.Millisecond)
 		}
 		resp, err = o.runAgentWithGates(ctx, oc, containerAddr, sessionID, prompt, ex)
 		if err == nil {
@@ -496,7 +505,7 @@ func normalizeChatLog(msgs []SessionMessagesResponse) []ChatMessage {
 	return out
 }
 
-func (o *Orchestrator) collectOutput(ctx context.Context, oc *OpenCodeClient, containerAddr, sessionID string, postResp json.RawMessage, ex *Execution) (json.RawMessage, json.RawMessage) {
+func (o *Orchestrator) collectOutput(ctx context.Context, oc AgentClient, containerAddr, sessionID string, postResp json.RawMessage, ex *Execution) (json.RawMessage, json.RawMessage) {
 	// SendMessage returns an async ACK — wait for the agent to actually reply.
 	msgs, _ := oc.WaitForAssistantReply(ctx, containerAddr, sessionID, 5*time.Minute)
 
@@ -552,15 +561,15 @@ func (o *Orchestrator) CreateSandboxSession(templateID, title string, params jso
 		TemplateID:  templateID,
 		Password:    sandboxPassword,
 		Status:      "running",
-		LastActive:  now(),
-		CreatedAt:   now(),
+		LastActive:  o.now(),
+		CreatedAt:   o.now(),
 	}
 	if err := o.store.CreateSandbox(sb); err != nil {
 		o.manager.StopContainer(containerName)
 		return "", "", "", fmt.Errorf("save sandbox: %w", err)
 	}
 
-	oc := NewOpenCodeClient(sandboxPassword)
+	oc := o.newAgent(sandboxPassword)
 	containerAddr := fmt.Sprintf("%s:4096", containerName)
 
 	log.Printf("sandbox session %s: waiting for opencode at %s", sandboxID, containerAddr)
@@ -632,7 +641,7 @@ func (o *Orchestrator) SteerExecution(execID, message, reason string) error {
 		return fmt.Errorf("sandbox not found for execution %s", execID)
 	}
 
-	oc := NewOpenCodeClient(sb.Password)
+	oc := o.newAgent(sb.Password)
 	containerAddr := fmt.Sprintf("%s:4096", sb.ContainerID)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -704,7 +713,7 @@ func (e *GateError) Error() string {
 	return fmt.Sprintf("permission gate: %s (%s)", e.Gate.ToolType, e.Gate.ID)
 }
 
-func (o *Orchestrator) runAgentWithGates(ctx context.Context, oc *OpenCodeClient, addr, sessionID, prompt string, ex *Execution) (json.RawMessage, error) {
+func (o *Orchestrator) runAgentWithGates(ctx context.Context, oc AgentClient, addr, sessionID, prompt string, ex *Execution) (json.RawMessage, error) {
 	gateCh := make(chan *PermissionEvent, 1)
 	idleCh := make(chan struct{}, 1)
 
@@ -758,7 +767,7 @@ func (o *Orchestrator) runAgentWithGates(ctx context.Context, oc *OpenCodeClient
 }
 
 func (o *Orchestrator) handlePermissionGate(ex *Execution, gate *PermissionEvent) {
-	now := now()
+	now := o.now()
 	expiresAt := now.Add(24 * time.Hour)
 
 	pa := &PendingAction{
@@ -818,7 +827,7 @@ func (o *Orchestrator) shouldAutoApprove(ex *Execution, gate *PermissionEvent) b
 	return false
 }
 
-func (o *Orchestrator) completeExecution(ctx context.Context, ex *Execution, oc *OpenCodeClient, addr string, resp json.RawMessage) {
+func (o *Orchestrator) completeExecution(ctx context.Context, ex *Execution, oc AgentClient, addr string, resp json.RawMessage) {
 	if err := o.transition(ex, StateCollecting, "message complete", nil); err != nil {
 		return
 	}
@@ -840,7 +849,7 @@ func (o *Orchestrator) completeExecution(ctx context.Context, ex *Execution, oc 
 	output = StripConfidenceKeys(output)
 
 	if route != ReviewAutoApprove {
-		now := now()
+		now := o.now()
 		pa := &PendingAction{
 			Tool:      "confidence_review",
 			Title:     fmt.Sprintf("Confidence %s (%.2f)", route, confidence),
@@ -895,7 +904,7 @@ func (o *Orchestrator) completeExecution(ctx context.Context, ex *Execution, oc 
 		if isRetryable(err) && ex.Attempt < ex.MaxAttempts {
 			nextAttempt := ex.Attempt + 1
 			backoff := o.backoffDuration(nextAttempt)
-			nextRetry := now().Add(backoff)
+			nextRetry := o.now().Add(backoff)
 			o.transition(ex, StateDeliveryRetrying, "delivery: "+err.Error(), &Execution{
 				Attempt:     nextAttempt,
 				NextRetryAt: &nextRetry,
@@ -951,7 +960,7 @@ func (o *Orchestrator) ContinueAfterGate(ctx context.Context, ex *Execution) {
 		return
 	}
 
-	oc := NewOpenCodeClient(sb.Password)
+	oc := o.newAgent(sb.Password)
 	containerName := "sb-" + ex.ID
 	containerAddr := fmt.Sprintf("%s:4096", containerName)
 
@@ -995,7 +1004,7 @@ func (o *Orchestrator) ContinueExecution(ctx context.Context, ex *Execution, mes
 	// Use pre-restored container if available (user clicked "Restore Context" first).
 	if v, ok := o.pendingRestores.LoadAndDelete(ex.ID); ok {
 		pr := v.(*pendingRestore)
-		if time.Now().Before(pr.expiresAt) {
+		if o.clock.Now().Before(pr.expiresAt) {
 			return o.continueWithPending(ctx, ex, message, relayReady, pr)
 		}
 		// Expired — stop the dangling container and fall through.
@@ -1012,7 +1021,7 @@ func (o *Orchestrator) ContinueExecution(ctx context.Context, ex *Execution, mes
 	if o.manager.IsRunning(containerName) {
 		sb, err := o.store.GetSandbox(ex.SandboxID)
 		if err == nil && sb != nil {
-			oc := NewOpenCodeClient(sb.Password)
+			oc := o.newAgent(sb.Password)
 			addr := fmt.Sprintf("%s:4096", containerName)
 			go func() {
 				if relayReady != nil {
@@ -1108,7 +1117,7 @@ func (o *Orchestrator) persistConversation(ex *Execution) error {
 
 	_, err = tx.Exec(
 		`UPDATE executions SET chat_log = ?, conversation = ?, updated_at = ? WHERE id = ?`,
-		string(ex.ChatLog), string(ex.Conversation), now().Format(timeFormat), ex.ID,
+		string(ex.ChatLog), string(ex.Conversation), o.now().Format(timeFormat), ex.ID,
 	)
 	if err != nil {
 		return fmt.Errorf("update conversation: %w", err)
@@ -1149,7 +1158,7 @@ func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, m
 		return "", "", "", fmt.Errorf("start opencode: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 
-	oc := NewOpenCodeClient(sandboxPassword)
+	oc := o.newAgent(sandboxPassword)
 	containerAddr := fmt.Sprintf("%s:4096", containerName)
 	if err := oc.WaitForReady(ctx, containerAddr, 60*time.Second); err != nil {
 		o.manager.StopContainer(containerName)
@@ -1175,8 +1184,8 @@ func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, m
 		TemplateID:  ex.TemplateID,
 		Password:    sandboxPassword,
 		Status:      "running",
-		LastActive:  now(),
-		CreatedAt:   now(),
+		LastActive:  o.now(),
+		CreatedAt:   o.now(),
 	}
 	o.store.CreateSandbox(sb)
 
@@ -1316,7 +1325,7 @@ func (o *Orchestrator) PreRestoreExecution(ex *Execution) {
 		return
 	}
 
-	oc := NewOpenCodeClient(sandboxPassword)
+	oc := o.newAgent(sandboxPassword)
 	containerAddr := fmt.Sprintf("%s:4096", containerName)
 	if err := oc.WaitForReady(ctx, containerAddr, 60*time.Second); err != nil {
 		o.manager.StopContainer(containerName)
@@ -1331,7 +1340,7 @@ func (o *Orchestrator) PreRestoreExecution(ex *Execution) {
 		containerAddr: containerAddr,
 		password:      sandboxPassword,
 		oc:            oc,
-		expiresAt:     time.Now().Add(10 * time.Minute),
+		expiresAt:     o.clock.Now().Add(10 * time.Minute),
 	})
 
 	emit("restore_complete", map[string]interface{}{"message_count": msgCount})
@@ -1485,7 +1494,7 @@ func (o *Orchestrator) continueWithReplay(ctx context.Context, ex *Execution, me
 		return "", "", "", fmt.Errorf("start opencode: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 
-	oc := NewOpenCodeClient(sandboxPassword)
+	oc := o.newAgent(sandboxPassword)
 	containerAddr := fmt.Sprintf("%s:4096", containerName)
 	if err := oc.WaitForReady(ctx, containerAddr, 60*time.Second); err != nil {
 		o.manager.StopContainer(containerName)
@@ -1509,8 +1518,8 @@ func (o *Orchestrator) continueWithReplay(ctx context.Context, ex *Execution, me
 		TemplateID:  ex.TemplateID,
 		Password:    sandboxPassword,
 		Status:      "running",
-		LastActive:  now(),
-		CreatedAt:   now(),
+		LastActive:  o.now(),
+		CreatedAt:   o.now(),
 	}
 	o.store.CreateSandbox(sb)
 

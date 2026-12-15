@@ -27,7 +27,7 @@ func NewExecutor(o *Orchestrator, store *Store, cfg *Config, templates *Template
 func (e *Executor) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	e.cancel = cancel
-	e.lastGC = now()
+	e.lastGC = e.orchestrator.now()
 	go e.tickLoop(ctx)
 	log.Println("executor started")
 }
@@ -85,7 +85,7 @@ func (e *Executor) processQueued(ctx context.Context) {
 }
 
 func (e *Executor) processRetrying(ctx context.Context) {
-	now := now()
+	now := e.orchestrator.now()
 	execs, err := e.store.GetByState(StateRetrying, "next_retry_at <= ? AND next_retry_at != ''", now.Format(timeFormat))
 	if err != nil {
 		log.Printf("list retrying: %v", err)
@@ -99,7 +99,7 @@ func (e *Executor) processRetrying(ctx context.Context) {
 }
 
 func (e *Executor) processDeliveryRetrying(ctx context.Context) {
-	now := now()
+	now := e.orchestrator.now()
 	execs, err := e.store.GetByState(StateDeliveryRetrying, "next_retry_at <= ? AND next_retry_at != ''", now.Format(timeFormat))
 	if err != nil {
 		log.Printf("list delivery_retrying: %v", err)
@@ -141,7 +141,7 @@ func (e *Executor) processDeliveryRetrying(ctx context.Context) {
 }
 
 func (e *Executor) processStaleDelivering(ctx context.Context) {
-	cutoff := now().Add(-5 * time.Minute)
+	cutoff := e.orchestrator.now().Add(-5 * time.Minute)
 	execs, err := e.store.GetByState(StateDelivering, "updated_at <= ?", cutoff.Format(timeFormat))
 	if err != nil {
 		log.Printf("list stale delivering: %v", err)
@@ -153,7 +153,7 @@ func (e *Executor) processStaleDelivering(ctx context.Context) {
 			if isRetryable(err) && ex.Attempt < ex.MaxAttempts {
 				nextAttempt := ex.Attempt + 1
 				backoff := e.orchestrator.backoffDuration(nextAttempt)
-				nextRetry := now().Add(backoff)
+				nextRetry := e.orchestrator.now().Add(backoff)
 				e.orchestrator.transition(ex, StateDeliveryRetrying, "stale delivery: "+err.Error(), &Execution{
 					Attempt:     nextAttempt,
 					NextRetryAt: &nextRetry,
@@ -171,10 +171,10 @@ func (e *Executor) processStaleDelivering(ctx context.Context) {
 }
 
 func (e *Executor) processGC(ctx context.Context) {
-	if now().Sub(e.lastGC) < e.cfg.GCInterval {
+	if e.orchestrator.now().Sub(e.lastGC) < e.cfg.GCInterval {
 		return
 	}
-	e.lastGC = now()
+	e.lastGC = e.orchestrator.now()
 
 	idle, err := e.store.ListIdleSandboxes(e.cfg.IdleTimeout)
 	if err != nil {
@@ -192,7 +192,7 @@ func (e *Executor) processGC(ctx context.Context) {
 }
 
 func (e *Executor) processAwaitingApprovalExpiry(ctx context.Context) {
-	cutoff := now().Add(-24 * time.Hour)
+	cutoff := e.orchestrator.now().Add(-24 * time.Hour)
 	execs, err := e.store.GetByState(StateAwaitingApproval, "updated_at <= ?", cutoff.Format(timeFormat))
 	if err != nil {
 		log.Printf("list awaiting_approval: %v", err)
@@ -211,7 +211,7 @@ func (e *Executor) processAwaitingApprovalExpiry(ctx context.Context) {
 }
 
 func (e *Executor) processTimedOut(ctx context.Context) {
-	cutoff := now().Add(-e.cfg.ExecutionTimeout)
+	cutoff := e.orchestrator.now().Add(-e.cfg.ExecutionTimeout)
 	execs, err := e.store.GetByState(StateExecuting, "COALESCE(NULLIF(started_at,''), updated_at) <= ?", cutoff.Format(timeFormat))
 	if err != nil {
 		log.Printf("list executing: %v", err)
@@ -226,7 +226,7 @@ func (e *Executor) processTimedOut(ctx context.Context) {
 		if ex.Attempt < ex.MaxAttempts {
 			nextAttempt := ex.Attempt + 1
 			backoff := e.orchestrator.backoffDuration(nextAttempt)
-			nextRetry := now().Add(backoff)
+			nextRetry := e.orchestrator.now().Add(backoff)
 			e.orchestrator.transition(ex, StateRetrying, "timeout: retrying", &Execution{
 				Attempt:     nextAttempt,
 				NextRetryAt: &nextRetry,

@@ -51,7 +51,7 @@ func (o *Orchestrator) recoverExecution(ctx context.Context, ex *Execution) {
 }
 
 func (o *Orchestrator) recoverAwaitingApproval(ctx context.Context, ex *Execution) {
-	if ex.PendingAction != nil && !ex.PendingAction.ExpiresAt.IsZero() && now().After(ex.PendingAction.ExpiresAt) {
+	if ex.PendingAction != nil && !ex.PendingAction.ExpiresAt.IsZero() && o.now().After(ex.PendingAction.ExpiresAt) {
 		log.Printf("recovery: exec %s approval expired, transitioning to dead_letter", ex.ID)
 		o.transition(ex, StateTimedOut, "recovery: approval expired", &Execution{
 			Error: "approval expired",
@@ -138,7 +138,7 @@ func (o *Orchestrator) recoverExecuting(ctx context.Context, ex *Execution) {
 		return
 	}
 
-	oc := NewOpenCodeClient(sb.Password)
+	oc := o.newAgent(sb.Password)
 	containerName := "sb-" + ex.ID
 	containerAddr := fmt.Sprintf("%s:4096", containerName)
 
@@ -159,7 +159,7 @@ func (o *Orchestrator) recoverExecuting(ctx context.Context, ex *Execution) {
 	}
 }
 
-func (o *Orchestrator) resumePolling(ctx context.Context, ex *Execution, oc *OpenCodeClient, addr string) error {
+func (o *Orchestrator) resumePolling(ctx context.Context, ex *Execution, oc AgentClient, addr string) error {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
@@ -220,7 +220,7 @@ func (o *Orchestrator) recoverDelivering(ctx context.Context, ex *Execution) {
 		if isRetryable(err) && ex.Attempt < ex.MaxAttempts {
 			nextAttempt := ex.Attempt + 1
 			backoff := o.backoffDuration(nextAttempt)
-			nextRetry := now().Add(backoff)
+			nextRetry := o.now().Add(backoff)
 			o.transition(ex, StateDeliveryRetrying, "recovery: "+err.Error(), &Execution{
 				Attempt:     nextAttempt,
 				NextRetryAt: &nextRetry,
@@ -242,7 +242,7 @@ func (o *Orchestrator) recoverTimedOut(_ context.Context, ex *Execution) {
 	if ex.Attempt < ex.MaxAttempts {
 		nextAttempt := ex.Attempt + 1
 		backoff := o.backoffDuration(nextAttempt)
-		nextRetry := now().Add(backoff)
+		nextRetry := o.now().Add(backoff)
 		o.transition(ex, StateRetrying, "recovery: timeout retry", &Execution{
 			Attempt:     nextAttempt,
 			NextRetryAt: &nextRetry,
@@ -263,7 +263,7 @@ func (o *Orchestrator) recoverDeliveryRetrying(ctx context.Context, ex *Executio
 		if isRetryable(err) && ex.Attempt < ex.MaxAttempts {
 			nextAttempt := ex.Attempt + 1
 			backoff := o.backoffDuration(nextAttempt)
-			nextRetry := now().Add(backoff)
+			nextRetry := o.now().Add(backoff)
 			o.transition(ex, StateDeliveryRetrying, "recovery: "+err.Error(), &Execution{
 				Attempt:     nextAttempt,
 				NextRetryAt: &nextRetry,

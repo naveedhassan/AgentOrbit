@@ -1,0 +1,416 @@
+package internal
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// ---- fakeClock ----
+
+// fakeClock is a manually advanced Clock. After() fires immediately and
+// records the requested duration so tests never really sleep.
+type fakeClock struct {
+	mu    sync.Mutex
+	t     time.Time
+	waits []time.Duration
+}
+
+func newFakeClock() *fakeClock {
+	// Start at the real current time (truncated to seconds, the store's
+	// timestamp resolution) because a few store queries still use now().
+	return &fakeClock{t: time.Now().UTC().Truncate(time.Second)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+func (c *fakeClock) After(d time.Duration) <-chan time.Time {
+	c.mu.Lock()
+	c.waits = append(c.waits, d)
+	t := c.t
+	c.mu.Unlock()
+	ch := make(chan time.Time, 1)
+	ch <- t
+	return ch
+}
+
+func (c *fakeClock) Waits() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.waits...)
+}
+
+// ---- fakeRuntime ----
+
+type fakeRuntime struct {
+	mu        sync.Mutex
+	createErr error
+	created   []string
+	suspended []string
+	stopped   []string
+	removed   []string
+	running   map[string]bool
+	exists    map[string]bool
+	nextIP    int
+}
+
+func newFakeRuntime() *fakeRuntime {
+	return &fakeRuntime{running: map[string]bool{}, exists: map[string]bool{}}
+}
+
+func (r *fakeRuntime) create(name string, suspended bool) (string, string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.createErr != nil {
+		return "", "", r.createErr
+	}
+	if suspended {
+		r.suspended = append(r.suspended, name)
+	} else {
+		r.created = append(r.created, name)
+	}
+	r.exists[name] = true
+	r.running[name] = !suspended
+	r.nextIP++
+	return "ctr-" + name + "-id", fmt.Sprintf("10.9.0.%d", r.nextIP), nil
+}
+
+func (r *fakeRuntime) CreateContainer(name, pw, execID, tmpl string, ds []string) (string, string, error) {
+	return r.create(name, false)
+}
+
+func (r *fakeRuntime) CreateContainerSuspended(name, pw, execID, tmpl string, ds []string) (string, string, error) {
+	return r.create(name, true)
+}
+
+func (r *fakeRuntime) StopContainer(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopped = append(r.stopped, id)
+	r.running[id] = false
+	r.exists[id] = false
+	return nil
+}
+
+func (r *fakeRuntime) ForceRemoveContainer(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.removed = append(r.removed, id)
+	r.running[id] = false
+	r.exists[id] = false
+	return nil
+}
+
+func (r *fakeRuntime) IsRunning(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.running[id]
+}
+
+func (r *fakeRuntime) ContainerExists(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.exists[id]
+}
+
+func (r *fakeRuntime) setLive(name string) {
+	r.mu.Lock()
+	r.running[name] = true
+	r.exists[name] = true
+	r.mu.Unlock()
+}
+
+func (r *fakeRuntime) stoppedList() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.stopped...)
+}
+
+func (r *fakeRuntime) removedList() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.removed...)
+}
+
+// ---- fakeAgent ----
+
+type sentMessage struct {
+	Addr, SessionID, Prompt string
+}
+
+// fakeAgent is a scriptable AgentClient shared by every client the factory hands out.
+type fakeAgent struct {
+	mu sync.Mutex
+
+	readyErr   error
+	sessionErr error
+	sendFn     func(ctx context.Context, prompt string) (json.RawMessage, error)
+	messages   []SessionMessagesResponse
+	messagesFn func() ([]SessionMessagesResponse, error)
+	gate       *PermissionEvent // emitted once from SubscribeEvents, if set
+
+	passwords []string // passwords the factory was called with
+	sent      []sentMessage
+	permResp  []string
+	sessions  int
+}
+
+func (a *fakeAgent) factory() AgentClientFactory {
+	return func(password string) AgentClient {
+		a.mu.Lock()
+		a.passwords = append(a.passwords, password)
+		a.mu.Unlock()
+		return a
+	}
+}
+
+func (a *fakeAgent) WaitForReady(ctx context.Context, addr string, timeout time.Duration) error {
+	return a.readyErr
+}
+
+func (a *fakeAgent) CreateSession(ctx context.Context, addr, title string) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.sessionErr != nil {
+		return "", a.sessionErr
+	}
+	a.sessions++
+	return fmt.Sprintf("ses-%d", a.sessions), nil
+}
+
+func (a *fakeAgent) SendMessage(ctx context.Context, addr, sessionID, prompt string) (json.RawMessage, error) {
+	a.mu.Lock()
+	a.sent = append(a.sent, sentMessage{addr, sessionID, prompt})
+	fn := a.sendFn
+	a.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, prompt)
+	}
+	return json.RawMessage(`{"ok":true}`), nil
+}
+
+func (a *fakeAgent) GetMessages(ctx context.Context, addr, sessionID string) ([]SessionMessagesResponse, error) {
+	a.mu.Lock()
+	fn := a.messagesFn
+	msgs := a.messages
+	a.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return msgs, nil
+}
+
+func (a *fakeAgent) SubscribeEvents(ctx context.Context, addr string, gateCh chan<- *PermissionEvent, idleCh chan<- struct{}) error {
+	a.mu.Lock()
+	g := a.gate
+	a.gate = nil
+	a.mu.Unlock()
+	if g != nil {
+		gateCh <- g
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (a *fakeAgent) WaitForAssistantReply(ctx context.Context, addr, sessionID string, timeout time.Duration) ([]SessionMessagesResponse, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.messages, nil
+}
+
+func (a *fakeAgent) RespondPermission(ctx context.Context, addr, sessionID, permissionID, response string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.permResp = append(a.permResp, permissionID+":"+response)
+	return nil
+}
+
+func (a *fakeAgent) sentPrompts() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []string
+	for _, m := range a.sent {
+		out = append(out, m.Prompt)
+	}
+	return out
+}
+
+func assistantReply(text string) SessionMessagesResponse {
+	return SessionMessagesResponse{
+		Info:  MessageInfo{ID: "msg-" + uuid.New().String()[:6], Role: "assistant"},
+		Parts: []MessagePart{{Type: "text", Text: text}},
+	}
+}
+
+func userMsg(text string) SessionMessagesResponse {
+	return SessionMessagesResponse{
+		Info:  MessageInfo{ID: "msg-" + uuid.New().String()[:6], Role: "user"},
+		Parts: []MessagePart{{Type: "text", Text: text}},
+	}
+}
+
+// ---- harness ----
+
+type testEnv struct {
+	o       *Orchestrator
+	store   *Store
+	rt      *fakeRuntime
+	agent   *fakeAgent
+	clock   *fakeClock
+	broker  *SSEBroker
+	cfg     *Config
+	tmpls   *TemplateRegistry
+	dataDir string
+}
+
+// newTestEnv builds an Orchestrator wired to fakes and a temp SQLite store.
+// Nothing here needs Docker or network.
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	dir := t.TempDir()
+	store := newTestStore(t)
+	rt := newFakeRuntime()
+	agent := &fakeAgent{}
+	clock := newFakeClock()
+	broker := NewSSEBroker()
+
+	cfg := &Config{
+		Scheme:                  "http",
+		BaseDomain:              "example.com",
+		ExternalPort:            "8080",
+		DataRoot:                dir,
+		ExecutionTimeout:        15 * time.Minute,
+		IdleTimeout:             30 * time.Minute,
+		GCInterval:              60 * time.Second,
+		MaxConcurrentProvisions: 5,
+		MaxAttempts:             3,
+		InitialBackoff:          5 * time.Second,
+		MaxBackoff:              5 * time.Minute,
+		BackoffMultiplier:       3.0,
+	}
+
+	tmpls := NewTemplateRegistry()
+	// bypass_review so a clean run is delivered without the confidence gate.
+	tmpls.templates["auto"] = &AgentTemplate{
+		ID:                   "auto",
+		Name:                 "Auto",
+		ConfidenceThresholds: &ConfidenceConfig{BypassReview: true},
+	}
+	// no thresholds: output without _confidence routes to ReviewFlagged.
+	tmpls.templates["gated"] = &AgentTemplate{ID: "gated", Name: "Gated"}
+
+	o := NewOrchestrator(store, rt, nil, tmpls, cfg, broker, nil, map[string]DeliveryAdapter{}, nil)
+	o.newAgent = agent.factory()
+	o.clock = clock
+
+	return &testEnv{o: o, store: store, rt: rt, agent: agent, clock: clock, broker: broker, cfg: cfg, tmpls: tmpls, dataDir: dir}
+}
+
+// newExec inserts an execution row directly in the given state.
+func (e *testEnv) newExec(t *testing.T, tmpl string, state ExecutionState) *Execution {
+	t.Helper()
+	now := e.clock.Now()
+	ex := &Execution{
+		ID:            uuid.New().String(),
+		EventID:       uuid.New().String(),
+		TriggerType:   "api",
+		TriggerSource: "test",
+		TemplateID:    tmpl,
+		State:         state,
+		Attempt:       1,
+		MaxAttempts:   3,
+		Params:        json.RawMessage(`{"prompt":"do the thing"}`),
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := e.store.CreateExecution(ex); err != nil {
+		t.Fatalf("create execution: %v", err)
+	}
+	return ex
+}
+
+// newSandbox inserts a sandbox row for the execution (container name sb-<id>).
+func (e *testEnv) newSandbox(t *testing.T, ex *Execution, ip string) *Sandbox {
+	t.Helper()
+	sb := &Sandbox{
+		ID:          uuid.New().String()[:8],
+		Subdomain:   "sx-" + ex.ID[:8],
+		ContainerID: "sb-" + ex.ID,
+		ContainerIP: ip,
+		TemplateID:  ex.TemplateID,
+		Password:    "pw-" + ex.ID[:6],
+		Status:      "running",
+		LastActive:  e.clock.Now(),
+		CreatedAt:   e.clock.Now(),
+	}
+	if err := e.store.CreateSandbox(sb); err != nil {
+		t.Fatalf("create sandbox: %v", err)
+	}
+	return sb
+}
+
+// setState writes a state straight to the row (bypassing transition) and
+// mirrors it onto ex. Used to arrange scenarios.
+func (e *testEnv) setState(t *testing.T, ex *Execution, state ExecutionState, cols map[string]any) {
+	t.Helper()
+	if _, err := e.store.db.Exec(`UPDATE executions SET state = ? WHERE id = ?`, state, ex.ID); err != nil {
+		t.Fatalf("set state: %v", err)
+	}
+	for col, val := range cols {
+		if _, err := e.store.db.Exec(`UPDATE executions SET `+col+` = ? WHERE id = ?`, val, ex.ID); err != nil {
+			t.Fatalf("set %s: %v", col, err)
+		}
+	}
+	ex.State = state
+}
+
+func (e *testEnv) get(t *testing.T, id string) *Execution {
+	t.Helper()
+	ex, err := e.store.GetExecution(id)
+	if err != nil || ex == nil {
+		t.Fatalf("get execution %s: %v", id, err)
+	}
+	return ex
+}
+
+func (e *testEnv) states(t *testing.T, id string) []ExecutionState {
+	t.Helper()
+	log, err := e.store.GetStateLog(id)
+	if err != nil {
+		t.Fatalf("state log: %v", err)
+	}
+	var out []ExecutionState
+	for _, l := range log {
+		out = append(out, l.ToState)
+	}
+	return out
+}
+
+func waitForState(t *testing.T, e *testEnv, id string, want ExecutionState) *Execution {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		ex := e.get(t, id)
+		if ex.State == want {
+			return ex
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("execution %s: state = %s, want %s", id, e.get(t, id).State, want)
+	return nil
+}
