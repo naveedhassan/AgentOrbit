@@ -10,6 +10,7 @@ import (
 )
 
 func (s *Server) registerWorkstreamRoutes() {
+	s.registerSPARoutes()
 	s.mux.HandleFunc("/api/workstreams", s.requireAuth(s.handleWorkstreams))
 	s.mux.HandleFunc("/api/workstreams/", s.requireAuth(s.handleWorkstreams))
 }
