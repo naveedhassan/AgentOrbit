@@ -74,9 +74,19 @@ func (e *Executor) processQueued(ctx context.Context) {
 		log.Printf("list queued: %v", err)
 		return
 	}
+	started := map[string][]string{} // workers started this tick, per workstream
 	for _, ex := range execs {
+		// A workstream worker waits in queued while its workstream already
+		// has its cap of workers running.
+		wsID, active, workerCap, isWorker := e.store.WorkerSlots(ex.ID, started)
+		if isWorker && active >= workerCap {
+			continue
+		}
 		select {
 		case e.orchestrator.provisionSem <- struct{}{}:
+			if isWorker {
+				started[wsID] = append(started[wsID], ex.ID)
+			}
 			go e.orchestrator.provisionAndExecute(ctx, ex)
 		default:
 			return

@@ -15,6 +15,16 @@ const (
 	WorkstreamArchived  = "archived"
 )
 
+// Execution roles inside a workstream, the default worker cap, and the
+// continuation caps stored on each execution row (lead is woken often, workers rarely).
+const (
+	RoleLead              = "lead"
+	RoleWorker            = "worker"
+	DefaultWorkerCap      = 4
+	LeadContinuationCap   = 200
+	WorkerContinuationCap = 20
+)
+
 // Task statuses (factory.ai's set).
 const (
 	TaskTodo       = "todo"
@@ -40,6 +50,7 @@ type Workstream struct {
 	Goal            string    `json:"goal,omitempty"`
 	LeadExecutionID string    `json:"lead_execution_id,omitempty"`
 	LeadSessionRef  string    `json:"lead_session_ref,omitempty"`
+	WorkerCap       int       `json:"worker_cap"`
 	State           string    `json:"state"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
@@ -78,6 +89,7 @@ func (s *Store) migrateWorkstreams() error {
 		lead_execution_id TEXT NOT NULL DEFAULT '',
 		lead_session_ref  TEXT NOT NULL DEFAULT '',
 		state             TEXT NOT NULL DEFAULT 'active',
+		worker_cap        INTEGER NOT NULL DEFAULT 4,
 		task_seq          INTEGER NOT NULL DEFAULT 0,
 		created_at        TEXT NOT NULL,
 		updated_at        TEXT NOT NULL
@@ -110,6 +122,13 @@ func (s *Store) migrateWorkstreams() error {
 	if _, err := s.db.Exec(ddl); err != nil {
 		return fmt.Errorf("workstream tables: %w", err)
 	}
+	var capCols int
+	s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('workstreams') WHERE name='worker_cap'").Scan(&capCols)
+	if capCols == 0 {
+		if _, err := s.db.Exec("ALTER TABLE workstreams ADD COLUMN worker_cap INTEGER NOT NULL DEFAULT 4"); err != nil {
+			return fmt.Errorf("add workstreams.worker_cap column: %w", err)
+		}
+	}
 	for _, col := range []string{
 		"workstream_id TEXT", "role TEXT", "task_id TEXT", "last_activity_at TEXT",
 	} {
@@ -134,21 +153,21 @@ func (s *Store) CreateWorkstream(ws *Workstream) error {
 		userID = ws.UserID
 	}
 	_, err := s.db.Exec(
-		`INSERT INTO workstreams (id, user_id, title, repo_url, goal, lead_execution_id, lead_session_ref, state, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ws.ID, userID, ws.Title, ws.RepoURL, ws.Goal, ws.LeadExecutionID, ws.LeadSessionRef, ws.State,
+		`INSERT INTO workstreams (id, user_id, title, repo_url, goal, lead_execution_id, lead_session_ref, worker_cap, state, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ws.ID, userID, ws.Title, ws.RepoURL, ws.Goal, ws.LeadExecutionID, ws.LeadSessionRef, ws.WorkerCap, ws.State,
 		ws.CreatedAt.Format(timeFormat), ws.UpdatedAt.Format(timeFormat),
 	)
 	return err
 }
 
-const workstreamCols = `id, COALESCE(user_id,''), title, repo_url, goal, lead_execution_id, lead_session_ref, state, created_at, updated_at`
+const workstreamCols = `id, COALESCE(user_id,''), title, repo_url, goal, lead_execution_id, lead_session_ref, worker_cap, state, created_at, updated_at`
 
 func scanWorkstream(sc interface{ Scan(...any) error }) (*Workstream, error) {
 	ws := &Workstream{}
 	var created, updated string
 	if err := sc.Scan(&ws.ID, &ws.UserID, &ws.Title, &ws.RepoURL, &ws.Goal, &ws.LeadExecutionID,
-		&ws.LeadSessionRef, &ws.State, &created, &updated); err != nil {
+		&ws.LeadSessionRef, &ws.WorkerCap, &ws.State, &created, &updated); err != nil {
 		return nil, err
 	}
 	ws.CreatedAt = parseTime(created)
@@ -307,4 +326,55 @@ func (s *Store) ExecutionWorkstreamID(execID string) string {
 	var id sql.NullString
 	s.db.QueryRow(`SELECT workstream_id FROM executions WHERE id = ?`, execID).Scan(&id)
 	return id.String
+}
+
+// DeleteWorkstream removes a workstream row (tasks and events cascade).
+func (s *Store) DeleteWorkstream(id string) error {
+	_, err := s.db.Exec(`DELETE FROM workstreams WHERE id = ?`, id)
+	return err
+}
+
+// ExecutionWorkstreamRole returns the workstream, role and task of the live
+// (non-terminal) execution running in the sandbox. Empty when the sandbox runs
+// no workstream execution.
+func (s *Store) ExecutionWorkstreamRole(sandboxID string) (execID, wsID, role, taskID string) {
+	var ws, r, t sql.NullString
+	err := s.db.QueryRow(
+		`SELECT id, workstream_id, role, task_id FROM executions
+		 WHERE sandbox_id = ? AND workstream_id IS NOT NULL AND workstream_id != ''
+		   AND state NOT IN ('completed', 'failed', 'rejected', 'dead_letter')
+		 ORDER BY created_at DESC LIMIT 1`, sandboxID).Scan(&execID, &ws, &r, &t)
+	if err != nil {
+		return "", "", "", ""
+	}
+	return execID, ws.String, r.String, t.String
+}
+
+// WorkerSlots reports, for a queued execution, whether it is a workstream
+// worker, how many of that workstream's workers hold a sandbox, and its cap.
+// launched lists, per workstream, the workers the executor started this tick
+// whose goroutines may not have left queued yet; they count once, whatever
+// their stored state.
+func (s *Store) WorkerSlots(execID string, launchedByWS map[string][]string) (wsID string, active, workerCap int, isWorker bool) {
+	var ws, role sql.NullString
+	if err := s.db.QueryRow(`SELECT workstream_id, role FROM executions WHERE id = ?`, execID).Scan(&ws, &role); err != nil {
+		return "", 0, 0, false
+	}
+	if ws.String == "" || role.String != RoleWorker {
+		return "", 0, 0, false
+	}
+	s.db.QueryRow(`SELECT worker_cap FROM workstreams WHERE id = ?`, ws.String).Scan(&workerCap)
+	if workerCap <= 0 {
+		workerCap = DefaultWorkerCap
+	}
+	launched := launchedByWS[ws.String]
+	q := `SELECT COUNT(*) FROM executions WHERE workstream_id = ? AND role = 'worker'
+		 AND state IN ('provisioning', 'executing', 'awaiting_approval', 'collecting', 'delivering')`
+	args := []any{ws.String}
+	for _, id := range launched {
+		q += ` AND id != ?`
+		args = append(args, id)
+	}
+	s.db.QueryRow(q, args...).Scan(&active)
+	return ws.String, active + len(launched), workerCap, true
 }

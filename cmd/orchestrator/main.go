@@ -100,9 +100,14 @@ func main() {
 		seedPublicCredentials(credStore, templates)
 	}
 
+	workstreams.SetLauncher(orch, templates)
+
 	var mcpProxy *internal.MCPProxy
 	if credStore != nil {
 		mcpProxy = internal.NewMCPProxy(credStore, store, redactEngine, cfg)
+		mcpProxy.RegisterBuiltin("orchestrator", internal.NewWorkstreamMCP(workstreams))
+	} else {
+		log.Printf("workstreams: CREDENTIAL_MASTER_KEY unset, the orchestrator MCP service is unavailable")
 	}
 
 	llmProxy := internal.NewLLMProxy(store, templates, cfg)
@@ -189,7 +194,7 @@ func seedPublicCredentials(cs internal.CredentialStore, tmpls *internal.Template
 	seen := map[string]bool{}
 	for _, tmpl := range tmpls.List() {
 		for _, svc := range tmpl.CredentialRequirements {
-			if seen[svc] {
+			if seen[svc] || svc == "orchestrator" { // built-in service, no credential
 				continue
 			}
 			seen[svc] = true

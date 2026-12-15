@@ -30,6 +30,7 @@ type MCPProxy struct {
 	sseSessions    map[string]*sseSession // keyed by sandbox ID
 	mcpSessionsMu  sync.RWMutex
 	mcpSessions    map[string]string // sandbox ID → MCP-Session-Id from upstream
+	builtins       map[string]BuiltinMCP
 }
 
 func NewMCPProxy(credStore CredentialStore, store *Store, redact *RedactionEngine, cfg *Config) *MCPProxy {
@@ -40,7 +41,14 @@ func NewMCPProxy(credStore CredentialStore, store *Store, redact *RedactionEngin
 		cfg:         cfg,
 		sseSessions: make(map[string]*sseSession),
 		mcpSessions: make(map[string]string),
+		builtins:    make(map[string]BuiltinMCP),
 	}
+}
+
+// RegisterBuiltin serves service in-process: /mcp-proxy/<service>/... is
+// answered by b instead of an HTTP upstream.
+func (p *MCPProxy) RegisterBuiltin(service string, b BuiltinMCP) {
+	p.builtins[service] = b
 }
 
 func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -56,6 +64,12 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil || sb == nil {
 		log.Printf("mcp proxy: resolve sandbox: %v", err)
 		writeJSONError(w, "sandbox resolution failed", http.StatusBadGateway)
+		return
+	}
+
+	if b := p.builtins[service]; b != nil {
+		p.auditLogProxyCall(sb.ID, p.resolveExecutionID(sb.ID), service, tool)
+		p.serveBuiltin(w, r, b, sb, service, tool)
 		return
 	}
 
@@ -251,6 +265,12 @@ func (p *MCPProxy) handleSSEMessage(w http.ResponseWriter, r *http.Request, sand
 		}
 	}
 
+	p.replyMessages(w, sandboxID, messages)
+}
+
+// replyMessages hands JSON-RPC replies back to the caller: through the open
+// legacy SSE stream when there is one, else inline in the HTTP response.
+func (p *MCPProxy) replyMessages(w http.ResponseWriter, sandboxID string, messages []string) {
 	// Check if an SSE GET stream is already registered for legacy SSE transport.
 	// Wait up to 200ms for it — opencode (legacy SSE) sends GET and POST nearly
 	// simultaneously, but opencode (Streamable HTTP / type:"remote") sends POST only.
@@ -335,4 +355,121 @@ func (p *MCPProxy) resolveExecutionID(sandboxID string) string {
 		return ""
 	}
 	return execID
+}
+
+// ToolSpec describes one tool of a built-in MCP service. Roles lists the
+// workstream roles that may call it.
+type ToolSpec struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"inputSchema"`
+	Roles       []string        `json:"-"`
+}
+
+// BuiltinMCP is an MCP service implemented inside the orchestrator. The proxy
+// resolves the calling sandbox from the connection (source IP) before calling
+// it, so a tool can trust sb.
+type BuiltinMCP interface {
+	Tools() []ToolSpec
+	Call(ctx context.Context, sb *Sandbox, tool string, args json.RawMessage) (any, error)
+}
+
+// sandboxToolLister is optionally implemented to list only the tools the
+// sandbox's role may call.
+type sandboxToolLister interface {
+	ToolsFor(sb *Sandbox) []ToolSpec
+}
+
+type rpcRequest struct {
+	ID     json.RawMessage `json:"id,omitempty"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params,omitempty"`
+}
+
+// serveBuiltin speaks MCP (legacy SSE transport or plain POST) for a built-in
+// service: initialize, ping, tools/list and tools/call.
+func (p *MCPProxy) serveBuiltin(w http.ResponseWriter, r *http.Request, b BuiltinMCP, sb *Sandbox, service, tool string) {
+	if tool == "sse" && r.Method == http.MethodGet {
+		p.handleSSEOpen(w, r, service, sb.ID, "")
+		return
+	}
+	if (tool != "sse" && tool != "message") || r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeJSONError(w, "read body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	var req rpcRequest
+	if err := json.Unmarshal(body, &req); err != nil || req.Method == "" {
+		writeJSONError(w, "invalid JSON-RPC request", http.StatusBadRequest)
+		return
+	}
+	if len(req.ID) == 0 { // notification: no reply
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	reply := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+	result, rpcErr := p.builtinRPC(r.Context(), b, sb, req)
+	if rpcErr != nil {
+		reply["error"] = rpcErr
+	} else {
+		reply["result"] = result
+	}
+	out, _ := json.Marshal(reply)
+	p.replyMessages(w, sb.ID, []string{string(out)})
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (p *MCPProxy) builtinRPC(ctx context.Context, b BuiltinMCP, sb *Sandbox, req rpcRequest) (any, *rpcError) {
+	switch req.Method {
+	case "initialize":
+		var params struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		json.Unmarshal(req.Params, &params)
+		if params.ProtocolVersion == "" {
+			params.ProtocolVersion = "2024-11-05"
+		}
+		return map[string]any{
+			"protocolVersion": params.ProtocolVersion,
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"serverInfo":      map[string]any{"name": "orchestrator", "version": "1.0.0"},
+		}, nil
+	case "ping":
+		return map[string]any{}, nil
+	case "tools/list":
+		tools := b.Tools()
+		if l, ok := b.(sandboxToolLister); ok {
+			tools = l.ToolsFor(sb)
+		}
+		if tools == nil {
+			tools = []ToolSpec{}
+		}
+		return map[string]any{"tools": tools}, nil
+	case "tools/call":
+		var params struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
+			return nil, &rpcError{-32602, "invalid params"}
+		}
+		res, err := b.Call(ctx, sb, params.Name, params.Arguments)
+		if err != nil {
+			return map[string]any{
+				"isError": true,
+				"content": []map[string]any{{"type": "text", "text": err.Error()}},
+			}, nil
+		}
+		text, _ := json.Marshal(res)
+		return map[string]any{"content": []map[string]any{{"type": "text", "text": string(text)}}}, nil
+	}
+	return nil, &rpcError{-32601, "method not found: " + req.Method}
 }

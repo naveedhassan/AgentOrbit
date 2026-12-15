@@ -40,6 +40,7 @@ type Config struct {
 	RedactPatterns          string
 	LLMProviderBaseURL      string
 	ArtifactsVolume          string
+	WorkerCap                int    // default parallel workers per workstream
 	WorkstreamsVolume        string // docker volume holding per-workstream shared folders (mounted at DataRoot/workstreams)
 	ArtifactMaxDownloadSize  int64
 	ArtifactRetentionDefault string
@@ -114,6 +115,15 @@ func LoadConfig() (*Config, error) {
 			return nil, fmt.Errorf("SANDBOX_PIDS_LIMIT must be a positive integer")
 		}
 		cfg.SandboxPidsLimit = n
+	}
+
+	cfg.WorkerCap = DefaultWorkerCap
+	if v := os.Getenv("WORKSTREAM_WORKER_CAP"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("WORKSTREAM_WORKER_CAP must be a positive integer")
+		}
+		cfg.WorkerCap = n
 	}
 
 	if cfg.BaseDomain == "" {

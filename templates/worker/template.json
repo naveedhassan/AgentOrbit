@@ -1,0 +1,15 @@
+{
+  "id": "worker",
+  "name": "Workstream Worker",
+  "version": "1.0.0",
+  "description": "Worker agent of a workstream: does one task from the lead's brief in its own sandbox.",
+  "model": "openrouter/anthropic/claude-sonnet-4",
+  "data_sources": [],
+  "credentials_required": ["orchestrator"],
+  "sandbox_strategy": "per-execution",
+  "artifact_retention": "session",
+  "confidence_thresholds": {
+    "bypass_review": true
+  },
+  "default_prompt": "You are a workstream worker. Read your task and do it."
+}

@@ -2,6 +2,7 @@ package internal
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -23,8 +24,13 @@ type WorkstreamChange struct {
 // truth; every task change is mirrored to tasks/<id>/task.json in the
 // workstream's shared folder, which only the orchestrator writes.
 type WorkstreamManager struct {
-	store    *Store
-	dataRoot string
+	store      *Store
+	dataRoot   string
+	workerCap  int
+	maxAttempt int
+
+	launcher  ExecutionLauncher // nil until SetLauncher: no lead or worker is started
+	templates *TemplateRegistry
 
 	mu   sync.Mutex // serializes task writes with their mirror
 	subM sync.Mutex
@@ -32,11 +38,53 @@ type WorkstreamManager struct {
 }
 
 func NewWorkstreamManager(store *Store, cfg *Config) *WorkstreamManager {
-	return &WorkstreamManager{
-		store:    store,
-		dataRoot: cfg.DataRoot,
-		subs:     map[string]map[chan WorkstreamChange]struct{}{},
+	wc := cfg.WorkerCap
+	if wc <= 0 {
+		wc = DefaultWorkerCap
 	}
+	return &WorkstreamManager{
+		store:      store,
+		dataRoot:   cfg.DataRoot,
+		workerCap:  wc,
+		maxAttempt: cfg.MaxAttempts,
+		subs:       map[string]map[chan WorkstreamChange]struct{}{},
+	}
+}
+
+// ExecutionLauncher queues an execution that belongs to a workstream. The
+// link (workstream, role, task) is stored before the execution becomes
+// queued, so the executor never sees it unlinked.
+type ExecutionLauncher interface {
+	SubmitWorkstreamExecution(ex *Execution, wsID, role, taskID string) error
+}
+
+// SetLauncher enables starting agents: CreateWorkstream then starts the lead
+// and the start_worker tool can start workers.
+func (w *WorkstreamManager) SetLauncher(l ExecutionLauncher, templates *TemplateRegistry) {
+	w.launcher = l
+	w.templates = templates
+}
+
+// SubmitWorkstreamExecution stores ex linked to its workstream, role and
+// task, applies the role's continuation cap, and queues it.
+func (o *Orchestrator) SubmitWorkstreamExecution(ex *Execution, wsID, role, taskID string) error {
+	if err := o.store.CreateExecution(ex); err != nil {
+		return err
+	}
+	if err := o.store.SetExecutionWorkstream(ex.ID, wsID, role, taskID); err != nil {
+		return err
+	}
+	capN := WorkerContinuationCap
+	if role == RoleLead {
+		capN = LeadContinuationCap
+	}
+	if err := o.store.SetContinuationCap(ex.ID, capN); err != nil {
+		return err
+	}
+	if err := o.transition(ex, StateQueued, "accepted", nil); err != nil {
+		return fmt.Errorf("queue execution: %w", err)
+	}
+	return nil
 }
 
 // SharedDir is the workstream's read-write folder, mounted into its sandboxes
@@ -46,7 +94,8 @@ func (w *WorkstreamManager) SharedDir(wsID string) string {
 }
 
 // CreateWorkstream inserts a workstream for the user and creates its shared
-// folder. The lead execution is started in a later phase.
+// folder, then starts the lead from the lead template with the goal (when a
+// launcher is set). A lead that cannot be started undoes the creation.
 func (w *WorkstreamManager) CreateWorkstream(userID, title, repoURL, goal string) (*Workstream, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
@@ -55,13 +104,18 @@ func (w *WorkstreamManager) CreateWorkstream(userID, title, repoURL, goal string
 	t := now()
 	ws := &Workstream{
 		ID: uuid.New().String(), UserID: userID, Title: title,
-		RepoURL: strings.TrimSpace(repoURL), Goal: goal, State: WorkstreamActive,
+		RepoURL: strings.TrimSpace(repoURL), Goal: goal, State: WorkstreamActive, WorkerCap: w.workerCap,
 		CreatedAt: t, UpdatedAt: t,
 	}
 	if err := w.ensureSharedDir(ws.ID); err != nil {
 		return nil, err
 	}
 	if err := w.store.CreateWorkstream(ws); err != nil {
+		os.RemoveAll(w.SharedDir(ws.ID))
+		return nil, err
+	}
+	if err := w.startLead(ws); err != nil {
+		w.store.DeleteWorkstream(ws.ID)
 		os.RemoveAll(w.SharedDir(ws.ID))
 		return nil, err
 	}
@@ -366,4 +420,151 @@ func (w *WorkstreamManager) publish(wsID string, c WorkstreamChange) {
 		default: // slow client; it refetches on its next event
 		}
 	}
+}
+
+// ---- starting agents ----
+
+// ErrNoLauncher is returned when agents are started on a manager that was not
+// given a launcher.
+var ErrNoLauncher = errors.New("workstream agents are not enabled")
+
+func (w *WorkstreamManager) newExecution(ws *Workstream, templateID, prompt string) (*Execution, error) {
+	params, err := json.Marshal(map[string]string{"prompt": prompt})
+	if err != nil {
+		return nil, err
+	}
+	t := now()
+	return &Execution{
+		ID: uuid.New().String(), UserID: ws.UserID, EventID: uuid.New().String(),
+		TriggerType: "workstream", TriggerSource: "workstream:" + ws.ID,
+		TemplateID: templateID, State: StateReceived, Attempt: 1, MaxAttempts: w.maxAttempt,
+		Params: params, CreatedAt: t, UpdatedAt: t,
+	}, nil
+}
+
+func (w *WorkstreamManager) template(id string) error {
+	if w.templates == nil || w.templates.Get(id) == nil {
+		return fmt.Errorf("%w: template %q not found", ErrInvalidWorkstream, id)
+	}
+	return nil
+}
+
+// startLead queues the lead execution from the lead template with the goal.
+// Without a launcher it does nothing (workstream data model only).
+func (w *WorkstreamManager) startLead(ws *Workstream) error {
+	if w.launcher == nil {
+		return nil
+	}
+	if err := w.template(RoleLead); err != nil {
+		return err
+	}
+	ex, err := w.newExecution(ws, RoleLead, leadPrompt(ws))
+	if err != nil {
+		return err
+	}
+	if err := w.launcher.SubmitWorkstreamExecution(ex, ws.ID, RoleLead, ""); err != nil {
+		return fmt.Errorf("start lead: %w", err)
+	}
+	if err := w.store.SetWorkstreamLead(ws.ID, ex.ID, ""); err != nil {
+		return err
+	}
+	ws.LeadExecutionID = ex.ID
+	return nil
+}
+
+func leadPrompt(ws *Workstream) string {
+	goal := strings.TrimSpace(ws.Goal)
+	if goal == "" {
+		goal = ws.Title
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Workstream: %s\n\nGoal:\n%s\n", ws.Title, goal)
+	if ws.RepoURL != "" {
+		fmt.Fprintf(&b, "\nRepository: %s\n", ws.RepoURL)
+	}
+	b.WriteString("\nSplit the goal into tasks with create_task, then start a worker for each task with start_worker. Then end your turn.")
+	return b.String()
+}
+
+func workerPrompt(ws *Workstream, t *Task, brief string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are the worker for %s: %s\n\nBrief from the lead:\n%s\n", t.ID, t.Title, strings.TrimSpace(brief))
+	if t.Notes != "" {
+		fmt.Fprintf(&b, "\nTask notes:\n%s\n", t.Notes)
+	}
+	if ws.RepoURL != "" {
+		fmt.Fprintf(&b, "\nRepository: %s\n", ws.RepoURL)
+	}
+	fmt.Fprintf(&b, "\nThe shared folder is /home/agent/shared; your task file is tasks/%s/task.json (read only).", t.ID)
+	return b.String()
+}
+
+// StartWorker creates a worker execution for a task, queues it and returns at
+// once. The executor starts it when the workstream has a free worker slot (the
+// cap is enforced there, so a fifth worker simply stays queued). The task
+// moves to in_progress and records the execution as its owner.
+func (w *WorkstreamManager) StartWorker(wsID, taskID, brief, templateID string) (*Execution, error) {
+	if w.launcher == nil {
+		return nil, ErrNoLauncher
+	}
+	if strings.TrimSpace(brief) == "" {
+		return nil, fmt.Errorf("brief is required")
+	}
+	if templateID == "" {
+		templateID = RoleWorker
+	}
+	tmpl := w.templates.Get(templateID)
+	if tmpl == nil {
+		return nil, fmt.Errorf("template %q not found", templateID)
+	}
+	if !hasString(tmpl.CredentialRequirements, "orchestrator") {
+		return nil, fmt.Errorf("template %q cannot run in a workstream", templateID)
+	}
+	ws, err := w.store.GetWorkstream(wsID)
+	if err != nil {
+		return nil, err
+	}
+	if ws == nil {
+		return nil, ErrWorkstreamNotFound
+	}
+	if ws.State != WorkstreamActive {
+		return nil, fmt.Errorf("workstream is %s", ws.State)
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t, err := w.store.GetTask(wsID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, ErrTaskNotFound
+	}
+	if t.Status != TaskTodo {
+		return nil, fmt.Errorf("%s is %s; only a todo task can get a worker", t.ID, t.Status)
+	}
+	ex, err := w.newExecution(ws, templateID, workerPrompt(ws, t, brief))
+	if err != nil {
+		return nil, err
+	}
+	if err := w.launcher.SubmitWorkstreamExecution(ex, wsID, RoleWorker, t.ID); err != nil {
+		return nil, fmt.Errorf("start worker: %w", err)
+	}
+	t.Status, t.OwnerExecutionID = TaskInProgress, ex.ID
+	if err := w.store.SaveTask(t); err != nil {
+		return nil, err
+	}
+	w.mirrorTask(t)
+	w.publish(wsID, WorkstreamChange{Kind: "tasks", ID: t.ID})
+	w.publish(wsID, WorkstreamChange{Kind: "agents", ID: ex.ID})
+	return ex, nil
+}
+
+func hasString(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }

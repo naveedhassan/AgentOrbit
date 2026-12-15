@@ -1,0 +1,140 @@
+package internal
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+)
+
+// WorkstreamMCP is the built-in `orchestrator` MCP service: the tools a lead
+// uses to plan and start workers, and the read tools workers share. The role
+// comes from the execution running in the calling sandbox, never from the
+// request.
+type WorkstreamMCP struct {
+	ws *WorkstreamManager
+}
+
+func NewWorkstreamMCP(ws *WorkstreamManager) *WorkstreamMCP { return &WorkstreamMCP{ws: ws} }
+
+var (
+	leadOnly   = []string{RoleLead}
+	leadWorker = []string{RoleLead, RoleWorker}
+)
+
+func (m *WorkstreamMCP) Tools() []ToolSpec {
+	return []ToolSpec{
+		{"create_task", "Create a task in this workstream. Returns the task with its TASK-n id.",
+			schema(`{"title":{"type":"string"},"notes":{"type":"string"}}`, "title"), leadOnly},
+		{"update_task", "Change a task's status (todo, in_progress, in_review, done, canceled), title or notes.",
+			schema(`{"id":{"type":"string"},"status":{"type":"string"},"title":{"type":"string"},"notes":{"type":"string"}}`, "id"), leadOnly},
+		{"delete_task", "Delete a task.", schema(`{"id":{"type":"string"}}`, "id"), leadOnly},
+		{"read_task", "Read one task.", schema(`{"id":{"type":"string"}}`, "id"), leadWorker},
+		{"list_tasks", "List all tasks in this workstream.", schema(`{}`), leadWorker},
+		{"start_worker", "Start a worker agent for a todo task. Returns at once; the worker runs in parallel (at most the workstream's worker cap run at a time, the rest wait queued). End your turn after starting workers.",
+			schema(`{"task_id":{"type":"string"},"brief":{"type":"string","description":"What the worker must do; workers do not see your conversation"},"template":{"type":"string"}}`, "task_id", "brief"), leadOnly},
+	}
+}
+
+func schema(props string, required ...string) json.RawMessage {
+	req, _ := json.Marshal(required)
+	if required == nil {
+		req = []byte("[]")
+	}
+	return json.RawMessage(fmt.Sprintf(`{"type":"object","properties":%s,"required":%s}`, props, req))
+}
+
+func roleAllows(t ToolSpec, role string) bool { return hasString(t.Roles, role) }
+
+// ToolsFor lists the tools the sandbox's role may call.
+func (m *WorkstreamMCP) ToolsFor(sb *Sandbox) []ToolSpec {
+	_, wsID, role, _ := m.ws.store.ExecutionWorkstreamRole(sb.ID)
+	var out []ToolSpec
+	if wsID == "" {
+		return out
+	}
+	for _, t := range m.Tools() {
+		if roleAllows(t, role) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+type taskArgs struct {
+	ID       string  `json:"id"`
+	Title    *string `json:"title"`
+	Notes    *string `json:"notes"`
+	Status   *string `json:"status"`
+	TaskID   string  `json:"task_id"`
+	Brief    string  `json:"brief"`
+	Template string  `json:"template"`
+}
+
+func (m *WorkstreamMCP) Call(ctx context.Context, sb *Sandbox, tool string, raw json.RawMessage) (any, error) {
+	_, wsID, role, _ := m.ws.store.ExecutionWorkstreamRole(sb.ID)
+	if wsID == "" {
+		return nil, errors.New("this sandbox is not part of a workstream")
+	}
+	var spec *ToolSpec
+	for _, t := range m.Tools() {
+		if t.Name == tool {
+			t := t
+			spec = &t
+		}
+	}
+	if spec == nil {
+		return nil, fmt.Errorf("unknown tool %q", tool)
+	}
+	if !roleAllows(*spec, role) {
+		return nil, fmt.Errorf("tool %s is not available to a %s", tool, role)
+	}
+	var a taskArgs
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+
+	switch tool {
+	case "create_task":
+		if a.Title == nil {
+			return nil, errors.New("title is required")
+		}
+		notes := ""
+		if a.Notes != nil {
+			notes = *a.Notes
+		}
+		return m.ws.CreateTask(wsID, *a.Title, notes)
+	case "update_task":
+		if a.ID == "" {
+			return nil, errors.New("id is required")
+		}
+		return m.ws.UpdateTask(wsID, a.ID, TaskUpdate{Title: a.Title, Notes: a.Notes, Status: a.Status})
+	case "delete_task":
+		if a.ID == "" {
+			return nil, errors.New("id is required")
+		}
+		if err := m.ws.DeleteTask(wsID, a.ID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"deleted": a.ID}, nil
+	case "read_task":
+		if a.ID == "" {
+			return nil, errors.New("id is required")
+		}
+		return m.ws.GetTask(wsID, a.ID)
+	case "list_tasks":
+		return m.ws.ListTasks(wsID)
+	case "start_worker":
+		if a.TaskID == "" {
+			return nil, errors.New("task_id is required")
+		}
+		ex, err := m.ws.StartWorker(wsID, a.TaskID, a.Brief, a.Template)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"execution_id": ex.ID, "task_id": a.TaskID, "template": ex.TemplateID, "state": StateQueued}, nil
+	}
+	return nil, fmt.Errorf("unknown tool %q", tool)
+}

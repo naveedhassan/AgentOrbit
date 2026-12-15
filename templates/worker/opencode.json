@@ -1,0 +1,10 @@
+{
+  "model": "openrouter/anthropic/claude-sonnet-4",
+  "instructions": ["/home/agent/.templates/worker/AGENTS.md"],
+  "mcp": {
+    "orchestrator": {
+      "type": "remote",
+      "url": "http://orchestrator:8080/mcp-proxy/orchestrator/sse"
+    }
+  }
+}
