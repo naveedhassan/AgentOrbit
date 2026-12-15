@@ -47,6 +47,12 @@ func main() {
 		mgr.SetEgressProxy(cfg.EgressProxyURL)
 	}
 
+	workstreams := internal.NewWorkstreamManager(store, cfg)
+	mgr.SetWorkstreams(cfg.WorkstreamsVolume, store.ExecutionWorkstreamID)
+	if err := workstreams.RebuildMirrors(); err != nil {
+		log.Printf("workstreams: rebuild mirrors: %v", err)
+	}
+
 	if cfg.SharedTemplatesDir != "" {
 		mgr.InitSharedTemplates()
 	}
@@ -148,6 +154,7 @@ func main() {
 	executor.Start()
 
 	srv := internal.NewServer(cfg, store, orch, templates, mgr, broker, mcpProxy, llmProxy, redactEngine, poolManager, webhookHandler, chatRelay)
+	srv.SetWorkstreams(workstreams)
 
 	httpServer := &http.Server{
 		Addr:    cfg.ListenAddr,

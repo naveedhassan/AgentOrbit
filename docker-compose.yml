@@ -1,6 +1,7 @@
 volumes:
   sessions:
   artifacts:
+  workstreams:
   kb:
   orchestrator_data:
   templates:
@@ -14,6 +15,7 @@ services:
       - orchestrator_data:/data
       - sessions:/data/sessions
       - artifacts:/data/artifacts
+      - workstreams:/data/workstreams
       - kb:/data/kb
       - ./templates:/data/templates:ro
       - templates:/data/shared-templates

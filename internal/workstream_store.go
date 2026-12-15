@@ -1,0 +1,310 @@
+package internal
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Workstream states.
+const (
+	WorkstreamActive    = "active"
+	WorkstreamPaused    = "paused"
+	WorkstreamCompleted = "completed"
+	WorkstreamArchived  = "archived"
+)
+
+// Task statuses (factory.ai's set).
+const (
+	TaskTodo       = "todo"
+	TaskInProgress = "in_progress"
+	TaskInReview   = "in_review"
+	TaskDone       = "done"
+	TaskCanceled   = "canceled"
+)
+
+var (
+	ErrWorkstreamNotFound = errors.New("workstream not found")
+	ErrTaskNotFound       = errors.New("task not found")
+	ErrInvalidTaskStatus  = errors.New("invalid task status")
+	ErrTaskTransition     = errors.New("task status transition not allowed")
+	ErrInvalidWorkstream  = errors.New("invalid workstream")
+)
+
+type Workstream struct {
+	ID              string    `json:"id"`
+	UserID          string    `json:"user_id,omitempty"`
+	Title           string    `json:"title"`
+	RepoURL         string    `json:"repo_url,omitempty"`
+	Goal            string    `json:"goal,omitempty"`
+	LeadExecutionID string    `json:"lead_execution_id,omitempty"`
+	LeadSessionRef  string    `json:"lead_session_ref,omitempty"`
+	State           string    `json:"state"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+type Task struct {
+	ID               string    `json:"id"` // TASK-n, unique within the workstream
+	WorkstreamID     string    `json:"workstream_id"`
+	Title            string    `json:"title"`
+	Notes            string    `json:"notes"`
+	Status           string    `json:"status"`
+	OwnerExecutionID string    `json:"owner_execution_id,omitempty"`
+	PRURL            string    `json:"pr_url,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// WorkstreamEvent is a row of the lead's inbox (filled from phase 8).
+type WorkstreamEvent struct {
+	ID           int64      `json:"id"`
+	WorkstreamID string     `json:"workstream_id"`
+	Kind         string     `json:"kind"`
+	Payload      string     `json:"payload"`
+	CreatedAt    time.Time  `json:"created_at"`
+	DeliveredAt  *time.Time `json:"delivered_at,omitempty"`
+}
+
+func (s *Store) migrateWorkstreams() error {
+	ddl := `
+	CREATE TABLE IF NOT EXISTS workstreams (
+		id                TEXT PRIMARY KEY,
+		user_id           TEXT REFERENCES users(id),
+		title             TEXT NOT NULL,
+		repo_url          TEXT NOT NULL DEFAULT '',
+		goal              TEXT NOT NULL DEFAULT '',
+		lead_execution_id TEXT NOT NULL DEFAULT '',
+		lead_session_ref  TEXT NOT NULL DEFAULT '',
+		state             TEXT NOT NULL DEFAULT 'active',
+		task_seq          INTEGER NOT NULL DEFAULT 0,
+		created_at        TEXT NOT NULL,
+		updated_at        TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_workstreams_user ON workstreams(user_id);
+
+	CREATE TABLE IF NOT EXISTS tasks (
+		id                 TEXT NOT NULL,
+		workstream_id      TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+		title              TEXT NOT NULL,
+		notes              TEXT NOT NULL DEFAULT '',
+		status             TEXT NOT NULL DEFAULT 'todo',
+		owner_execution_id TEXT NOT NULL DEFAULT '',
+		pr_url             TEXT NOT NULL DEFAULT '',
+		created_at         TEXT NOT NULL,
+		updated_at         TEXT NOT NULL,
+		PRIMARY KEY (workstream_id, id)
+	);
+
+	CREATE TABLE IF NOT EXISTS events (
+		id            INTEGER PRIMARY KEY AUTOINCREMENT,
+		workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+		kind          TEXT NOT NULL,
+		payload       TEXT NOT NULL DEFAULT '',
+		created_at    TEXT NOT NULL,
+		delivered_at  TEXT
+	);
+	CREATE INDEX IF NOT EXISTS idx_events_ws ON events(workstream_id, delivered_at);
+	`
+	if _, err := s.db.Exec(ddl); err != nil {
+		return fmt.Errorf("workstream tables: %w", err)
+	}
+	for _, col := range []string{
+		"workstream_id TEXT", "role TEXT", "task_id TEXT", "last_activity_at TEXT",
+	} {
+		name := col[:len(col)-len(" TEXT")]
+		var count int
+		s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('executions') WHERE name=?", name).Scan(&count)
+		if count == 0 {
+			if _, err := s.db.Exec("ALTER TABLE executions ADD COLUMN " + col); err != nil {
+				return fmt.Errorf("add executions.%s column: %w", name, err)
+			}
+		}
+	}
+	if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_exec_workstream ON executions(workstream_id)"); err != nil {
+		return fmt.Errorf("executions workstream index: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) CreateWorkstream(ws *Workstream) error {
+	var userID any
+	if ws.UserID != "" {
+		userID = ws.UserID
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO workstreams (id, user_id, title, repo_url, goal, lead_execution_id, lead_session_ref, state, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ws.ID, userID, ws.Title, ws.RepoURL, ws.Goal, ws.LeadExecutionID, ws.LeadSessionRef, ws.State,
+		ws.CreatedAt.Format(timeFormat), ws.UpdatedAt.Format(timeFormat),
+	)
+	return err
+}
+
+const workstreamCols = `id, COALESCE(user_id,''), title, repo_url, goal, lead_execution_id, lead_session_ref, state, created_at, updated_at`
+
+func scanWorkstream(sc interface{ Scan(...any) error }) (*Workstream, error) {
+	ws := &Workstream{}
+	var created, updated string
+	if err := sc.Scan(&ws.ID, &ws.UserID, &ws.Title, &ws.RepoURL, &ws.Goal, &ws.LeadExecutionID,
+		&ws.LeadSessionRef, &ws.State, &created, &updated); err != nil {
+		return nil, err
+	}
+	ws.CreatedAt = parseTime(created)
+	ws.UpdatedAt = parseTime(updated)
+	return ws, nil
+}
+
+// GetWorkstream returns nil when absent. It does no ownership check.
+func (s *Store) GetWorkstream(id string) (*Workstream, error) {
+	ws, err := scanWorkstream(s.db.QueryRow(`SELECT `+workstreamCols+` FROM workstreams WHERE id = ?`, id))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return ws, err
+}
+
+// ListWorkstreams returns the workstreams u may see, newest first. A nil user
+// sees all (internal callers only).
+func (s *Store) ListWorkstreams(u *User) ([]*Workstream, error) {
+	cond, args := ownerClause(u, "user_id")
+	rows, err := s.db.Query(`SELECT `+workstreamCols+` FROM workstreams WHERE `+cond+` ORDER BY created_at DESC, id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Workstream
+	for rows.Next() {
+		ws, err := scanWorkstream(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ws)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateWorkstreamState(id, state string) error {
+	res, err := s.db.Exec(`UPDATE workstreams SET state = ?, updated_at = ? WHERE id = ?`,
+		state, now().Format(timeFormat), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrWorkstreamNotFound
+	}
+	return nil
+}
+
+func (s *Store) SetWorkstreamLead(id, executionID, sessionRef string) error {
+	_, err := s.db.Exec(`UPDATE workstreams SET lead_execution_id = ?, lead_session_ref = ?, updated_at = ? WHERE id = ?`,
+		executionID, sessionRef, now().Format(timeFormat), id)
+	return err
+}
+
+// CreateTask allocates the next TASK-n for the workstream. The counter lives on
+// the workstream row, so deleted IDs are never reused.
+func (s *Store) CreateTask(wsID, title, notes string) (*Task, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.Exec(`UPDATE workstreams SET task_seq = task_seq + 1 WHERE id = ?`, wsID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrWorkstreamNotFound
+	}
+	var seq int
+	if err := tx.QueryRow(`SELECT task_seq FROM workstreams WHERE id = ?`, wsID).Scan(&seq); err != nil {
+		return nil, err
+	}
+	t := &Task{
+		ID: fmt.Sprintf("TASK-%d", seq), WorkstreamID: wsID, Title: title, Notes: notes,
+		Status: TaskTodo, CreatedAt: now(), UpdatedAt: now(),
+	}
+	_, err = tx.Exec(
+		`INSERT INTO tasks (id, workstream_id, title, notes, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, wsID, title, notes, t.Status, t.CreatedAt.Format(timeFormat), t.UpdatedAt.Format(timeFormat),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return t, tx.Commit()
+}
+
+const taskCols = `id, workstream_id, title, notes, status, owner_execution_id, pr_url, created_at, updated_at`
+
+func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
+	t := &Task{}
+	var created, updated string
+	if err := sc.Scan(&t.ID, &t.WorkstreamID, &t.Title, &t.Notes, &t.Status, &t.OwnerExecutionID, &t.PRURL, &created, &updated); err != nil {
+		return nil, err
+	}
+	t.CreatedAt = parseTime(created)
+	t.UpdatedAt = parseTime(updated)
+	return t, nil
+}
+
+// GetTask returns nil when absent.
+func (s *Store) GetTask(wsID, id string) (*Task, error) {
+	t, err := scanTask(s.db.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE workstream_id = ? AND id = ?`, wsID, id))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return t, err
+}
+
+// ListTasks returns the workstream's tasks in creation order (never nil).
+func (s *Store) ListTasks(wsID string) ([]*Task, error) {
+	rows, err := s.db.Query(`SELECT `+taskCols+` FROM tasks WHERE workstream_id = ? ORDER BY CAST(SUBSTR(id, 6) AS INTEGER)`, wsID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Task{}
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SaveTask(t *Task) error {
+	t.UpdatedAt = now()
+	_, err := s.db.Exec(
+		`UPDATE tasks SET title = ?, notes = ?, status = ?, owner_execution_id = ?, pr_url = ?, updated_at = ?
+		 WHERE workstream_id = ? AND id = ?`,
+		t.Title, t.Notes, t.Status, t.OwnerExecutionID, t.PRURL, t.UpdatedAt.Format(timeFormat), t.WorkstreamID, t.ID)
+	return err
+}
+
+func (s *Store) DeleteTask(wsID, id string) (bool, error) {
+	res, err := s.db.Exec(`DELETE FROM tasks WHERE workstream_id = ? AND id = ?`, wsID, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// SetExecutionWorkstream links an execution to a workstream role and task.
+func (s *Store) SetExecutionWorkstream(execID, wsID, role, taskID string) error {
+	_, err := s.db.Exec(`UPDATE executions SET workstream_id = ?, role = ?, task_id = ? WHERE id = ?`,
+		wsID, role, taskID, execID)
+	return err
+}
+
+// ExecutionWorkstreamID returns the workstream an execution belongs to, or "".
+func (s *Store) ExecutionWorkstreamID(execID string) string {
+	var id sql.NullString
+	s.db.QueryRow(`SELECT workstream_id FROM executions WHERE id = ?`, execID).Scan(&id)
+	return id.String
+}

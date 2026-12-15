@@ -83,6 +83,7 @@ type Server struct {
 	pool           *PoolManager
 	webhookHandler *WebhookHandler
 	chatRelay      *ChatRelay
+	workstreams    *WorkstreamManager
 	mux            *http.ServeMux
 }
 
@@ -100,6 +101,7 @@ func NewServer(cfg *Config, store *Store, orch *Orchestrator, tmpls *TemplateReg
 		pool:           pool,
 		webhookHandler: webhookHandler,
 		chatRelay:      chatRelay,
+		workstreams:    NewWorkstreamManager(store, cfg),
 		mux:            http.NewServeMux(),
 	}
 	s.registerRoutes()
@@ -156,6 +158,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/chat", s.requireAuth(s.handleChatPage))
 	s.mux.HandleFunc("/chat/", s.requireAuth(s.handleChatPageByID))
 	s.mux.HandleFunc("/static/", s.handleStaticFiles)
+
+	s.registerWorkstreamRoutes()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {

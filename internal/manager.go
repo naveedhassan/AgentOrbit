@@ -28,6 +28,9 @@ type Manager struct {
 	llmProxyBaseURL      string
 	baseURL              string
 	orchestratorBaseURL  string
+
+	workstreamsVol string
+	workstreamFor  func(execID string) string
 }
 
 func NewManager(image, network, dataRoot, artifactsVol, templatesDir, sharedTemplatesDir, sharedTemplatesVol, llmProxyBaseURL, baseURL, orchestratorBaseURL string) *Manager {
@@ -68,6 +71,14 @@ func (m *Manager) SetLimits(l SandboxLimits) {
 	if l.PidsLimit > 0 {
 		m.limits.PidsLimit = l.PidsLimit
 	}
+}
+
+// SetWorkstreams enables the per-workstream shared folder: executions that
+// belong to a workstream (looked up by execution ID) get the volume subpath
+// <workstream id> mounted read-write at /home/agent/shared.
+func (m *Manager) SetWorkstreams(volume string, workstreamFor func(execID string) string) {
+	m.workstreamsVol = volume
+	m.workstreamFor = workstreamFor
 }
 
 // SetEgressProxy sets the forward proxy URL sandboxes use for outbound web
@@ -131,6 +142,12 @@ func (m *Manager) containerRunArgs(name, sandboxPassword, execID, templateID str
 	}
 	args = append(args, "--mount",
 		fmt.Sprintf("type=volume,source=%s,target=/home/agent/output,volume-subpath=%s", m.artifactsVol, execID))
+	if m.workstreamsVol != "" && m.workstreamFor != nil && execID != "" {
+		if wsID := m.workstreamFor(execID); wsID != "" {
+			args = append(args, "--mount",
+				fmt.Sprintf("type=volume,source=%s,target=/home/agent/shared,volume-subpath=%s", m.workstreamsVol, wsID))
+		}
+	}
 	args = append(args, m.image)
 	if suspended {
 		args = append(args, "sleep", "infinity")

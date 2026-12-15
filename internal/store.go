@@ -281,6 +281,10 @@ func (s *Store) createTables() error {
 		return fmt.Errorf("executions user index: %w", err)
 	}
 
+	if err := s.migrateWorkstreams(); err != nil {
+		return err
+	}
+
 	return nil
 }
 

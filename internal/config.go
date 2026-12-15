@@ -40,6 +40,7 @@ type Config struct {
 	RedactPatterns          string
 	LLMProviderBaseURL      string
 	ArtifactsVolume          string
+	WorkstreamsVolume        string // docker volume holding per-workstream shared folders (mounted at DataRoot/workstreams)
 	ArtifactMaxDownloadSize  int64
 	ArtifactRetentionDefault string
 	SessionRetention         string
@@ -93,6 +94,7 @@ func LoadConfig() (*Config, error) {
 		RedactPatterns:          getEnv("REDACT_PATTERNS", ""),
 		LLMProviderBaseURL:      getEnv("LLM_PROVIDER_BASE_URL", "https://openrouter.ai/api/v1"),
 		ArtifactsVolume:         getEnv("ARTIFACTS_VOLUME", "agentorbit_artifacts"),
+		WorkstreamsVolume:       getEnv("WORKSTREAMS_VOLUME", "agentorbit_workstreams"),
 		ArtifactMaxDownloadSize: 50 * 1024 * 1024,
 		ArtifactRetentionDefault: getEnv("ARTIFACT_RETENTION_DEFAULT", "720h"),
 		SessionRetention:         getEnv("SESSION_RETENTION", "720h"),
