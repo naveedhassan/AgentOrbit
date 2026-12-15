@@ -15,6 +15,12 @@ type ContainerRuntime interface {
 	ForceRemoveContainer(id string) error
 	IsRunning(id string) bool
 	ContainerExists(id string) bool
+
+	// Seams over the remaining docker exec / docker cp calls.
+	SetupEnvironment(ctx context.Context, containerName string) error
+	StartAgent(ctx context.Context, containerName string) error
+	PreserveSession(ctx context.Context, ex *Execution, containerName, dataRoot string) error
+	RestoreSession(ctx context.Context, ex *Execution, containerName, dataRoot string) error
 }
 
 // AgentClient is the subset of the OpenCode HTTP API the Orchestrator and

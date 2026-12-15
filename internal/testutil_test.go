@@ -67,6 +67,13 @@ type fakeRuntime struct {
 	running   map[string]bool
 	exists    map[string]bool
 	nextIP    int
+
+	// seam calls, recorded as "<op>:<container>"
+	calls       []string
+	setupErr    error
+	startErr    error
+	restoreErr  error
+	preserveErr error
 }
 
 func newFakeRuntime() *fakeRuntime {
@@ -126,6 +133,42 @@ func (r *fakeRuntime) ContainerExists(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.exists[id]
+}
+
+func (r *fakeRuntime) record(op, name string) {
+	r.mu.Lock()
+	r.calls = append(r.calls, op+":"+name)
+	r.mu.Unlock()
+}
+
+func (r *fakeRuntime) SetupEnvironment(ctx context.Context, name string) error {
+	r.record("setup", name)
+	return r.setupErr
+}
+
+func (r *fakeRuntime) StartAgent(ctx context.Context, name string) error {
+	r.record("start", name)
+	return r.startErr
+}
+
+func (r *fakeRuntime) PreserveSession(ctx context.Context, ex *Execution, name, dataRoot string) error {
+	r.record("preserve", name)
+	if r.preserveErr != nil {
+		return r.preserveErr
+	}
+	ex.SessionPath = sessionBackupPath(dataRoot, ex.ID)
+	return nil
+}
+
+func (r *fakeRuntime) RestoreSession(ctx context.Context, ex *Execution, name, dataRoot string) error {
+	r.record("restore", name)
+	return r.restoreErr
+}
+
+func (r *fakeRuntime) callList() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.calls...)
 }
 
 func (r *fakeRuntime) setLive(name string) {

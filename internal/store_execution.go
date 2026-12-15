@@ -275,3 +275,32 @@ func timePtrFormat(t *time.Time) string {
 	}
 	return t.Format(timeFormat)
 }
+
+// TryIncrementContinuation atomically counts one more continuation unless the
+// row's cap (continuation_cap, or defaultCap when 0) is reached. It returns
+// the count after the attempt and whether the increment happened.
+func (s *Store) TryIncrementContinuation(id string, defaultCap int) (int, bool, error) {
+	res, err := s.db.Exec(
+		`UPDATE executions SET continuations = continuations + 1
+		 WHERE id = ? AND continuations < CASE WHEN continuation_cap > 0 THEN continuation_cap ELSE ? END`,
+		id, defaultCap)
+	if err != nil {
+		return 0, false, err
+	}
+	n, _ := res.RowsAffected()
+	count, err := s.GetContinuations(id)
+	return count, n == 1, err
+}
+
+// GetContinuations returns how many continuations the execution has used.
+func (s *Store) GetContinuations(id string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT continuations FROM executions WHERE id = ?`, id).Scan(&n)
+	return n, err
+}
+
+// SetContinuationCap stores a per-execution cap (0 restores the default).
+func (s *Store) SetContinuationCap(id string, cap int) error {
+	_, err := s.db.Exec(`UPDATE executions SET continuation_cap = ? WHERE id = ?`, cap, id)
+	return err
+}

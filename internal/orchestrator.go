@@ -41,8 +41,7 @@ type Orchestrator struct {
 	mu              sync.Mutex
 	pendingRestores sync.Map // execID -> *pendingRestore
 
-	continueMu  map[string]*sync.Mutex
-	continueCnt map[string]int
+	continueMu map[string]*sync.Mutex
 
 	newAgent AgentClientFactory
 	clock    Clock
@@ -65,7 +64,6 @@ func NewOrchestrator(store *Store, manager ContainerRuntime, opencode *OpenCodeC
 		chatRelay:        chatRelay,
 		provisionSem:     make(chan struct{}, cfg.MaxConcurrentProvisions),
 		continueMu:       make(map[string]*sync.Mutex),
-		continueCnt:      make(map[string]int),
 		newAgent:         defaultAgentClientFactory,
 		clock:            realClock{},
 	}
@@ -860,7 +858,7 @@ func (o *Orchestrator) completeExecution(ctx context.Context, ex *Execution, oc 
 
 		containerName := "sb-" + ex.ID
 		if ex.PoolPS == nil {
-			if err := preserveSession(ctx, ex, containerName, o.cfg.DataRoot); err != nil {
+			if err := o.manager.PreserveSession(ctx, ex, containerName, o.cfg.DataRoot); err != nil {
 				log.Printf("exec %s: preserve session before gate: %v", ex.ID[:8], err)
 			}
 		}
@@ -931,7 +929,7 @@ func (o *Orchestrator) completeExecution(ctx context.Context, ex *Execution, oc 
 
 	containerName := "sb-" + ex.ID
 	if ex.PoolPS == nil {
-		if err := preserveSession(ctx, ex, containerName, o.cfg.DataRoot); err != nil {
+		if err := o.manager.PreserveSession(ctx, ex, containerName, o.cfg.DataRoot); err != nil {
 			log.Printf("exec %s: preserve session: %v", ex.ID[:8], err)
 		} else if ex.SessionPath != "" {
 			if err := o.store.UpdateSessionPath(ex.ID, ex.SessionPath); err != nil {
@@ -983,19 +981,46 @@ func (o *Orchestrator) ContinueAfterGate(ctx context.Context, ex *Execution) {
 	o.completeExecution(ctx, ex, oc, containerAddr, resp)
 }
 
+// defaultContinuationCap is the chat cap; a row with continuation_cap > 0 overrides it.
+const defaultContinuationCap = 10
+
+// ResumeTarget identifies the agent session a resume started or reused.
+type ResumeTarget struct {
+	Addr      string
+	Password  string
+	SessionID string
+}
+
+// ContinueExecution is the browser-facing wrapper: it enforces the persisted
+// continuation cap, then resumes with the browser's relayReady gate.
 func (o *Orchestrator) ContinueExecution(ctx context.Context, ex *Execution, message string, relayReady <-chan struct{}) (containerAddr string, password string, sessionID string, err error) {
+	n, ok, err := o.store.TryIncrementContinuation(ex.ID, defaultContinuationCap)
+	if err != nil {
+		return "", "", "", fmt.Errorf("continuation count: %w", err)
+	}
+	if !ok {
+		return "", "", "", fmt.Errorf("maximum continuations (%d) reached", n)
+	}
+	t, err := o.resume(ctx, ex, message, relayReady)
+	if err != nil {
+		return "", "", "", err
+	}
+	return t.Addr, t.Password, t.SessionID, nil
+}
+
+// resumeExecution is the browser-free resume core: pending restore, session
+// restore, live container send, then replay. It applies no continuation cap.
+func (o *Orchestrator) resumeExecution(ctx context.Context, ex *Execution, message string) (ResumeTarget, error) {
+	return o.resume(ctx, ex, message, nil)
+}
+
+func (o *Orchestrator) resume(ctx context.Context, ex *Execution, message string, relayReady <-chan struct{}) (ResumeTarget, error) {
 	o.mu.Lock()
 	mu, ok := o.continueMu[ex.ID]
 	if !ok {
 		mu = &sync.Mutex{}
 		o.continueMu[ex.ID] = mu
 	}
-	cnt := o.continueCnt[ex.ID]
-	if cnt >= 10 {
-		o.mu.Unlock()
-		return "", "", "", fmt.Errorf("maximum continuations (10) reached")
-	}
-	o.continueCnt[ex.ID] = cnt + 1
 	o.mu.Unlock()
 
 	mu.Lock()
@@ -1005,7 +1030,7 @@ func (o *Orchestrator) ContinueExecution(ctx context.Context, ex *Execution, mes
 	if v, ok := o.pendingRestores.LoadAndDelete(ex.ID); ok {
 		pr := v.(*pendingRestore)
 		if o.clock.Now().Before(pr.expiresAt) {
-			return o.continueWithPending(ctx, ex, message, relayReady, pr)
+			return toTarget(o.continueWithPending(ctx, ex, message, relayReady, pr))
 		}
 		// Expired — stop the dangling container and fall through.
 		o.manager.StopContainer(pr.containerName)
@@ -1014,7 +1039,7 @@ func (o *Orchestrator) ContinueExecution(ctx context.Context, ex *Execution, mes
 	// Prefer restore over live-container: if session was preserved the execution is
 	// done, even if the sb-container hasn't been cleaned up yet.
 	if ex.SessionPath != "" {
-		return o.continueWithRestore(ctx, ex, message, relayReady)
+		return toTarget(o.continueWithRestore(ctx, ex, message, relayReady))
 	}
 
 	containerName := "sb-" + ex.ID
@@ -1037,75 +1062,23 @@ func (o *Orchestrator) ContinueExecution(ctx context.Context, ex *Execution, mes
 					}
 				}
 			}()
-			return addr, sb.Password, ex.SessionID, nil
+			return ResumeTarget{Addr: addr, Password: sb.Password, SessionID: ex.SessionID}, nil
 		}
-		return "", "", "", fmt.Errorf("sandbox not found for execution %s", ex.ID)
+		return ResumeTarget{}, fmt.Errorf("sandbox not found for execution %s", ex.ID)
 	}
 
 	if len(ex.ChatLog) > 0 {
-		return o.continueWithReplay(ctx, ex, message, relayReady)
+		return toTarget(o.continueWithReplay(ctx, ex, message, relayReady))
 	}
 
-	return "", "", "", fmt.Errorf("cannot continue — no conversation history available")
+	return ResumeTarget{}, fmt.Errorf("cannot continue — no conversation history available")
 }
 
-func (o *Orchestrator) setupContainerEnvironment(ctx context.Context, containerName string) error {
-	script := `
-set -e
-mkdir -p /home/agent/.config/opencode /home/agent/output /home/agent/.local/state /home/agent/.local/share
-
-SKILLS_PATH="/home/agent/.templates/${TEMPLATE_ID:-explorer}"
-
-cat > /tmp/opencode-base.json << CONFIG
-{
-  "\$schema": "https://opencode.ai/config.json",
-  "model": "OPENROUTER_MODEL_PLACEHOLDER",
-  "permission": {
-    "edit": "allow",
-    "write": "allow",
-    "bash": { "*": "allow" },
-    "read": { "/home/agent/**": "allow", "*": "deny" },
-    "glob": { "/home/agent/**": "allow", "*": "deny" },
-    "grep": { "/home/agent/**": "allow", "*": "deny" },
-    "external_directory": { "/home/agent/**": "allow", "*": "deny" },
-    "webfetch": "allow",
-    "websearch": "allow"
-  },
-  "provider": {
-    "openrouter": {
-      "options": {
-        "apiKey": "OPENROUTER_API_KEY_PLACEHOLDER",
-        "baseURL": "OPENROUTER_BASE_URL_PLACEHOLDER",
-        "maxTokens": 3000
-      }
-    }
-  },
-  "skills": {
-    "paths": ["${SKILLS_PATH}"]
-  }
-}
-CONFIG
-
-TEMPLATE_OVERRIDE="${SKILLS_PATH}/opencode.json"
-if [ -f "$TEMPLATE_OVERRIDE" ] && [ "$(stat -c%s "$TEMPLATE_OVERRIDE" 2>/dev/null || stat -f%z "$TEMPLATE_OVERRIDE" 2>/dev/null)" -gt 2 ]; then
-  jq -s ".[0] * .[1]" /tmp/opencode-base.json "$TEMPLATE_OVERRIDE" > /home/agent/.config/opencode/opencode.json
-else
-  cp /tmp/opencode-base.json /home/agent/.config/opencode/opencode.json
-fi
-
-if [ -n "$LLM_PROXY_BASE_URL" ]; then
-  sed -i "s|OPENROUTER_BASE_URL_PLACEHOLDER|${LLM_PROXY_BASE_URL}|g" /home/agent/.config/opencode/opencode.json
-else
-  sed -i "s|OPENROUTER_BASE_URL_PLACEHOLDER|${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}|g" /home/agent/.config/opencode/opencode.json
-fi
-sed -i "s|OPENROUTER_API_KEY_PLACEHOLDER|${OPENROUTER_API_KEY:-sk-placeholder}|g" /home/agent/.config/opencode/opencode.json
-sed -i "s|OPENROUTER_MODEL_PLACEHOLDER|${OPENROUTER_MODEL:-openrouter/anthropic/claude-haiku-4.5}|g" /home/agent/.config/opencode/opencode.json
-`
-	cmd := exec.CommandContext(ctx, "docker", "exec", containerName, "bash", "-c", script)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("setup container env: %s: %w", strings.TrimSpace(string(out)), err)
+func toTarget(addr, password, sessionID string, err error) (ResumeTarget, error) {
+	if err != nil {
+		return ResumeTarget{}, err
 	}
-	return nil
+	return ResumeTarget{Addr: addr, Password: password, SessionID: sessionID}, nil
 }
 
 func (o *Orchestrator) persistConversation(ex *Execution) error {
@@ -1142,20 +1115,19 @@ func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, m
 	}
 	_ = containerID
 
-	if err := restoreSession(ctx, ex, containerName, o.cfg.DataRoot); err != nil {
+	if err := o.manager.RestoreSession(ctx, ex, containerName, o.cfg.DataRoot); err != nil {
 		o.manager.StopContainer(containerName)
 		return "", "", "", fmt.Errorf("restore session: %w", err)
 	}
 
-	if err := o.setupContainerEnvironment(ctx, containerName); err != nil {
+	if err := o.manager.SetupEnvironment(ctx, containerName); err != nil {
 		o.manager.StopContainer(containerName)
 		return "", "", "", fmt.Errorf("setup env: %w", err)
 	}
 
-	startCmd := exec.CommandContext(ctx, "docker", "exec", "-d", containerName, "/home/agent/.opencode/bin/opencode", "web")
-	if out, err := startCmd.CombinedOutput(); err != nil {
+	if err := o.manager.StartAgent(ctx, containerName); err != nil {
 		o.manager.StopContainer(containerName)
-		return "", "", "", fmt.Errorf("start opencode: %s: %w", strings.TrimSpace(string(out)), err)
+		return "", "", "", err
 	}
 
 	oc := o.newAgent(sandboxPassword)
@@ -1241,7 +1213,7 @@ func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, m
 				Payload: map[string]interface{}{},
 			})
 		}
-		if err := preserveSession(bgCtx, ex, containerName, o.cfg.DataRoot); err != nil {
+		if err := o.manager.PreserveSession(bgCtx, ex, containerName, o.cfg.DataRoot); err != nil {
 			log.Printf("continue %s: re-preserve session: %v", ex.ID[:8], err)
 		} else if ex.SessionPath != "" {
 			if err := o.store.UpdateSessionPath(ex.ID, ex.SessionPath); err != nil {
@@ -1296,12 +1268,12 @@ func (o *Orchestrator) PreRestoreExecution(ex *Execution) {
 
 	emit("restore_step", map[string]interface{}{"step": "restoring", "done": false, "message": "Restoring session files"})
 
-	if err := restoreSession(ctx, ex, containerName, o.cfg.DataRoot); err != nil {
+	if err := o.manager.RestoreSession(ctx, ex, containerName, o.cfg.DataRoot); err != nil {
 		o.manager.StopContainer(containerName)
 		fail("Failed to restore session", err)
 		return
 	}
-	if err := o.setupContainerEnvironment(ctx, containerName); err != nil {
+	if err := o.manager.SetupEnvironment(ctx, containerName); err != nil {
 		o.manager.StopContainer(containerName)
 		fail("Failed to configure environment", err)
 		return
@@ -1318,10 +1290,9 @@ func (o *Orchestrator) PreRestoreExecution(ex *Execution) {
 
 	emit("restore_step", map[string]interface{}{"step": "starting", "done": false, "message": "Starting AI runtime"})
 
-	startCmd := exec.CommandContext(ctx, "docker", "exec", "-d", containerName, "/home/agent/.opencode/bin/opencode", "web")
-	if out, err := startCmd.CombinedOutput(); err != nil {
+	if err := o.manager.StartAgent(ctx, containerName); err != nil {
 		o.manager.StopContainer(containerName)
-		fail("Failed to start AI runtime", fmt.Errorf("%s: %w", strings.TrimSpace(string(out)), err))
+		fail("Failed to start AI runtime", err)
 		return
 	}
 
@@ -1409,7 +1380,7 @@ func (o *Orchestrator) continueWithPending(ctx context.Context, ex *Execution, m
 				Payload: map[string]interface{}{},
 			})
 		}
-		if err := preserveSession(bgCtx, ex, containerName, o.cfg.DataRoot); err != nil {
+		if err := o.manager.PreserveSession(bgCtx, ex, containerName, o.cfg.DataRoot); err != nil {
 			log.Printf("pending-continue %s: re-preserve: %v", ex.ID[:8], err)
 		} else if ex.SessionPath != "" {
 			if err := o.store.UpdateSessionPath(ex.ID, ex.SessionPath); err != nil {
@@ -1483,15 +1454,14 @@ func (o *Orchestrator) continueWithReplay(ctx context.Context, ex *Execution, me
 	}
 	_ = containerID
 
-	if err := o.setupContainerEnvironment(ctx, containerName); err != nil {
+	if err := o.manager.SetupEnvironment(ctx, containerName); err != nil {
 		o.manager.StopContainer(containerName)
 		return "", "", "", fmt.Errorf("setup env: %w", err)
 	}
 
-	startCmd := exec.CommandContext(ctx, "docker", "exec", "-d", containerName, "/home/agent/.opencode/bin/opencode", "web")
-	if out, err := startCmd.CombinedOutput(); err != nil {
+	if err := o.manager.StartAgent(ctx, containerName); err != nil {
 		o.manager.StopContainer(containerName)
-		return "", "", "", fmt.Errorf("start opencode: %s: %w", strings.TrimSpace(string(out)), err)
+		return "", "", "", err
 	}
 
 	oc := o.newAgent(sandboxPassword)

@@ -236,6 +236,15 @@ func (s *Store) createTables() error {
 		}
 	}
 
+	for _, col := range []string{"continuations", "continuation_cap"} {
+		s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('executions') WHERE name=?", col).Scan(&count)
+		if count == 0 {
+			if _, err := s.db.Exec("ALTER TABLE executions ADD COLUMN " + col + " INTEGER NOT NULL DEFAULT 0"); err != nil {
+				return fmt.Errorf("add %s column: %w", col, err)
+			}
+		}
+	}
+
 	return nil
 }
 

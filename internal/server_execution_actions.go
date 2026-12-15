@@ -87,7 +87,7 @@ func (s *Server) deliverAndComplete(w http.ResponseWriter, r *http.Request, ex *
 
 	containerName := "sb-" + ex.ID
 	if ex.PoolPS == nil {
-		if err := preserveSession(context.Background(), ex, containerName, s.orchestrator.cfg.DataRoot); err != nil {
+		if err := s.orchestrator.manager.PreserveSession(context.Background(), ex, containerName, s.orchestrator.cfg.DataRoot); err != nil {
 			log.Printf("approve %s: preserve session: %v", ex.ID, err)
 		}
 	}

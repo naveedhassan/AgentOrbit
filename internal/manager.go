@@ -2,6 +2,7 @@ package internal
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -299,4 +300,83 @@ func (m *Manager) BuildImage(tag, dockerfileDir string) error {
 		return fmt.Errorf("docker build: %s: %w", strings.TrimSpace(buf.String()), err)
 	}
 	return nil
+}
+
+// SetupEnvironment writes the OpenCode config inside a freshly created container.
+func (m *Manager) SetupEnvironment(ctx context.Context, containerName string) error {
+	script := `
+set -e
+mkdir -p /home/agent/.config/opencode /home/agent/output /home/agent/.local/state /home/agent/.local/share
+
+SKILLS_PATH="/home/agent/.templates/${TEMPLATE_ID:-explorer}"
+
+cat > /tmp/opencode-base.json << CONFIG
+{
+  "\$schema": "https://opencode.ai/config.json",
+  "model": "OPENROUTER_MODEL_PLACEHOLDER",
+  "permission": {
+    "edit": "allow",
+    "write": "allow",
+    "bash": { "*": "allow" },
+    "read": { "/home/agent/**": "allow", "*": "deny" },
+    "glob": { "/home/agent/**": "allow", "*": "deny" },
+    "grep": { "/home/agent/**": "allow", "*": "deny" },
+    "external_directory": { "/home/agent/**": "allow", "*": "deny" },
+    "webfetch": "allow",
+    "websearch": "allow"
+  },
+  "provider": {
+    "openrouter": {
+      "options": {
+        "apiKey": "OPENROUTER_API_KEY_PLACEHOLDER",
+        "baseURL": "OPENROUTER_BASE_URL_PLACEHOLDER",
+        "maxTokens": 3000
+      }
+    }
+  },
+  "skills": {
+    "paths": ["${SKILLS_PATH}"]
+  }
+}
+CONFIG
+
+TEMPLATE_OVERRIDE="${SKILLS_PATH}/opencode.json"
+if [ -f "$TEMPLATE_OVERRIDE" ] && [ "$(stat -c%s "$TEMPLATE_OVERRIDE" 2>/dev/null || stat -f%z "$TEMPLATE_OVERRIDE" 2>/dev/null)" -gt 2 ]; then
+  jq -s ".[0] * .[1]" /tmp/opencode-base.json "$TEMPLATE_OVERRIDE" > /home/agent/.config/opencode/opencode.json
+else
+  cp /tmp/opencode-base.json /home/agent/.config/opencode/opencode.json
+fi
+
+if [ -n "$LLM_PROXY_BASE_URL" ]; then
+  sed -i "s|OPENROUTER_BASE_URL_PLACEHOLDER|${LLM_PROXY_BASE_URL}|g" /home/agent/.config/opencode/opencode.json
+else
+  sed -i "s|OPENROUTER_BASE_URL_PLACEHOLDER|${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}|g" /home/agent/.config/opencode/opencode.json
+fi
+sed -i "s|OPENROUTER_API_KEY_PLACEHOLDER|${OPENROUTER_API_KEY:-sk-placeholder}|g" /home/agent/.config/opencode/opencode.json
+sed -i "s|OPENROUTER_MODEL_PLACEHOLDER|${OPENROUTER_MODEL:-openrouter/anthropic/claude-haiku-4.5}|g" /home/agent/.config/opencode/opencode.json
+`
+	cmd := exec.CommandContext(ctx, "docker", "exec", containerName, "bash", "-c", script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("setup container env: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// StartAgent launches the OpenCode web server inside the container.
+func (m *Manager) StartAgent(ctx context.Context, containerName string) error {
+	cmd := exec.CommandContext(ctx, "docker", "exec", "-d", containerName, "/home/agent/.opencode/bin/opencode", "web")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("start opencode: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// PreserveSession copies the OpenCode session store out of the container.
+func (m *Manager) PreserveSession(ctx context.Context, ex *Execution, containerName, dataRoot string) error {
+	return preserveSession(ctx, ex, containerName, dataRoot)
+}
+
+// RestoreSession copies a preserved session store into the container.
+func (m *Manager) RestoreSession(ctx context.Context, ex *Execution, containerName, dataRoot string) error {
+	return restoreSession(ctx, ex, containerName, dataRoot)
 }
