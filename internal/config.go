@@ -4,6 +4,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -43,6 +45,12 @@ type Config struct {
 	SessionRetention         string
 	PoolAcquireTimeout       time.Duration
 	OrchestratorInternalURL  string
+	EgressProxyAddr          string   // listen address of the CONNECT proxy; empty disables it
+	EgressProxyURL           string   // proxy URL as seen from inside a sandbox
+	EgressDefaultAllow       []string // domains allowed for every template
+	SandboxMemory            string
+	SandboxCPUs              string
+	SandboxPidsLimit         int
 }
 
 func (c *Config) SandboxURL(subdomain string) string {
@@ -90,6 +98,20 @@ func LoadConfig() (*Config, error) {
 		SessionRetention:         getEnv("SESSION_RETENTION", "720h"),
 		PoolAcquireTimeout:      5 * time.Second,
 		OrchestratorInternalURL: getEnv("ORCHESTRATOR_INTERNAL_URL", "http://orchestrator:8080"),
+		EgressProxyAddr:         getEnv("EGRESS_PROXY_ADDR", ":3128"),
+		EgressProxyURL:          getEnv("EGRESS_PROXY_URL", "http://orchestrator:3128"),
+		EgressDefaultAllow:      splitList(os.Getenv("EGRESS_DEFAULT_ALLOW")),
+		SandboxMemory:           getEnv("SANDBOX_MEMORY", DefaultSandboxLimits.Memory),
+		SandboxCPUs:             getEnv("SANDBOX_CPUS", DefaultSandboxLimits.CPUs),
+		SandboxPidsLimit:        DefaultSandboxLimits.PidsLimit,
+	}
+
+	if v := os.Getenv("SANDBOX_PIDS_LIMIT"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("SANDBOX_PIDS_LIMIT must be a positive integer")
+		}
+		cfg.SandboxPidsLimit = n
 	}
 
 	if cfg.BaseDomain == "" {
@@ -111,6 +133,16 @@ func LoadConfig() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func splitList(v string) []string {
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func getEnv(key, fallback string) string {

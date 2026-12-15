@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -39,8 +40,12 @@ func main() {
 	mgr := internal.NewManager(
 		cfg.SandboxImage, cfg.DockerNetwork, cfg.DataRoot, cfg.ArtifactsVolume,
 		cfg.TemplatesDir, cfg.SharedTemplatesDir, cfg.SharedTemplatesVolume,
-		cfg.LLMProviderBaseURL, cfg.OpenRouterBaseURL, cfg.OrchestratorInternalURL,
+		strings.TrimRight(cfg.OrchestratorInternalURL, "/")+"/llm-proxy/openrouter", cfg.OpenRouterBaseURL, cfg.OrchestratorInternalURL,
 	)
+	mgr.SetLimits(internal.SandboxLimits{Memory: cfg.SandboxMemory, CPUs: cfg.SandboxCPUs, PidsLimit: cfg.SandboxPidsLimit})
+	if cfg.EgressProxyAddr != "" {
+		mgr.SetEgressProxy(cfg.EgressProxyURL)
+	}
 
 	if cfg.SharedTemplatesDir != "" {
 		mgr.InitSharedTemplates()
@@ -95,6 +100,16 @@ func main() {
 	}
 
 	llmProxy := internal.NewLLMProxy(store, templates, cfg)
+
+	if cfg.EgressProxyAddr != "" {
+		egress := internal.NewEgressProxy(store, templates, cfg.EgressDefaultAllow)
+		go func() {
+			log.Printf("egress proxy listening on %s", cfg.EgressProxyAddr)
+			if err := (&http.Server{Addr: cfg.EgressProxyAddr, Handler: egress}).ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("egress proxy: %v", err)
+			}
+		}()
+	}
 
 	scheduler := internal.NewScheduler(orch, templates)
 	templates.RegisterOnReload(scheduler.Reload)

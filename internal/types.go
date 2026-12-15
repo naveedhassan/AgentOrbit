@@ -201,6 +201,7 @@ type AgentTemplate struct {
 	CronParams             json.RawMessage   `json:"cron_params,omitempty"`
 	LLMConfig              *LLMConfig        `json:"llm,omitempty"`
 	DefaultPrompt          string            `json:"default_prompt,omitempty"`
+	EgressAllow            []string          `json:"egress_allow,omitempty"`
 	Deleted                bool              `json:"-"` // runtime-only, not persisted
 }
 

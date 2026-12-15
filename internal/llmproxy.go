@@ -2,6 +2,7 @@ package internal
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -148,6 +149,13 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil || sb == nil {
 		log.Printf("llm proxy: resolve sandbox: %v", err)
 		writeJSONError(w, "sandbox resolution failed", http.StatusBadGateway)
+		return
+	}
+
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if subtle.ConstantTimeCompare([]byte(token), []byte(LLMProxyToken(sb.Password))) != 1 {
+		log.Printf("llm proxy: rejected request from sandbox %s: bad token", sb.ID)
+		writeJSONError(w, "invalid sandbox token", http.StatusUnauthorized)
 		return
 	}
 

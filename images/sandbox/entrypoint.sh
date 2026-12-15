@@ -53,7 +53,7 @@ if [ -n "$LLM_PROXY_BASE_URL" ]; then
 else
   sed -i "s|OPENROUTER_BASE_URL_PLACEHOLDER|${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}|g" "$CONFIG_FILE"
 fi
-sed -i "s|OPENROUTER_API_KEY_PLACEHOLDER|${OPENROUTER_API_KEY:-sk-placeholder}|g" "$CONFIG_FILE"
+sed -i "s|OPENROUTER_API_KEY_PLACEHOLDER|${LLM_PROXY_TOKEN:-${OPENROUTER_API_KEY:-sk-placeholder}}|g" "$CONFIG_FILE"
 sed -i "s|OPENROUTER_MODEL_PLACEHOLDER|${OPENROUTER_MODEL:-openrouter/minimax/minimax-m3}|g" "$CONFIG_FILE"
 
 # Rewrite remote MCP URLs to route through the orchestrator's credential-gated proxy.

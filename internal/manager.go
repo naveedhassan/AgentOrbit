@@ -3,11 +3,15 @@ package internal
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -19,7 +23,8 @@ type Manager struct {
 	templatesDir         string
 	sharedTemplatesDir   string
 	sharedTemplatesVol   string
-	apiKey               string
+	limits               SandboxLimits
+	egressProxyURL       string
 	llmProxyBaseURL      string
 	baseURL              string
 	orchestratorBaseURL  string
@@ -34,21 +39,58 @@ func NewManager(image, network, dataRoot, artifactsVol, templatesDir, sharedTemp
 		templatesDir:        templatesDir,
 		sharedTemplatesDir:  sharedTemplatesDir,
 		sharedTemplatesVol:  sharedTemplatesVol,
-		apiKey:              os.Getenv("OPENROUTER_API_KEY"),
+		limits:              DefaultSandboxLimits,
 		llmProxyBaseURL:     llmProxyBaseURL,
 		baseURL:             baseURL,
 		orchestratorBaseURL: orchestratorBaseURL,
 	}
 }
 
-func (m *Manager) CreateContainer(name, sandboxPassword, execID, templateID string, dataSources []string) (containerID string, containerIP string, err error) {
-	if m.ContainerExists(name) {
-		m.ForceRemoveContainer(name)
+// SandboxLimits are the per-container resource caps applied at docker run.
+type SandboxLimits struct {
+	Memory   string // docker --memory, e.g. "2g"
+	CPUs     string // docker --cpus, e.g. "2"
+	PidsLimit int   // docker --pids-limit
+}
+
+// DefaultSandboxLimits are applied when none are configured.
+var DefaultSandboxLimits = SandboxLimits{Memory: "2g", CPUs: "2", PidsLimit: 512}
+
+// SetLimits overrides the per-container resource caps. Empty or zero fields
+// keep the defaults.
+func (m *Manager) SetLimits(l SandboxLimits) {
+	if l.Memory != "" {
+		m.limits.Memory = l.Memory
 	}
+	if l.CPUs != "" {
+		m.limits.CPUs = l.CPUs
+	}
+	if l.PidsLimit > 0 {
+		m.limits.PidsLimit = l.PidsLimit
+	}
+}
+
+// SetEgressProxy sets the forward proxy URL sandboxes use for outbound web
+// access (HTTP_PROXY / HTTPS_PROXY). Empty disables the variables.
+func (m *Manager) SetEgressProxy(url string) { m.egressProxyURL = url }
+
+// LLMProxyToken is the credential a sandbox presents to /llm-proxy. It is
+// derived from the sandbox password, so the orchestrator can verify it
+// without storing anything extra and it survives orchestrator restarts.
+func LLMProxyToken(sandboxPassword string) string {
+	mac := hmac.New(sha256.New, []byte(sandboxPassword))
+	mac.Write([]byte("llm-proxy"))
+	return "sbx-" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// containerRunArgs builds the `docker run` arguments for a sandbox. It never
+// includes the real OpenRouter API key: the sandbox gets a per-sandbox token
+// for the LLM proxy and reaches the web only through the egress proxy.
+func (m *Manager) containerRunArgs(name, sandboxPassword, execID, templateID string, dataSources []string, suspended bool) []string {
 	env := []string{
-		"OPENROUTER_API_KEY=" + m.apiKey,
 		"OPENROUTER_BASE_URL=" + m.baseURL,
 		"OPENCODE_SERVER_PASSWORD=" + sandboxPassword,
+		"LLM_PROXY_TOKEN=" + LLMProxyToken(sandboxPassword),
 		"TEMPLATE_ID=" + templateID,
 	}
 	if m.llmProxyBaseURL != "" {
@@ -56,6 +98,13 @@ func (m *Manager) CreateContainer(name, sandboxPassword, execID, templateID stri
 	}
 	if m.orchestratorBaseURL != "" {
 		env = append(env, "ORCHESTRATOR_BASE_URL="+m.orchestratorBaseURL)
+	}
+	if m.egressProxyURL != "" {
+		noProxy := "localhost,127.0.0.1,orchestrator"
+		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+			env = append(env, k+"="+m.egressProxyURL)
+		}
+		env = append(env, "NO_PROXY="+noProxy, "no_proxy="+noProxy)
 	}
 	volumes := []string{}
 	for _, ds := range dataSources {
@@ -69,19 +118,35 @@ func (m *Manager) CreateContainer(name, sandboxPassword, execID, templateID stri
 	}
 
 	args := []string{"run", "-d", "--name", name, "--network", m.network, "--restart", "no"}
+	args = append(args,
+		"--memory", m.limits.Memory,
+		"--cpus", m.limits.CPUs,
+		"--pids-limit", strconv.Itoa(m.limits.PidsLimit),
+	)
 	for _, e := range env {
 		args = append(args, "-e", e)
 	}
 	for _, v := range volumes {
 		args = append(args, "-v", v)
 	}
+	args = append(args, "--mount",
+		fmt.Sprintf("type=volume,source=%s,target=/home/agent/output,volume-subpath=%s", m.artifactsVol, execID))
+	args = append(args, m.image)
+	if suspended {
+		args = append(args, "sleep", "infinity")
+	}
+	return args
+}
+
+func (m *Manager) runContainer(name, sandboxPassword, execID, templateID string, dataSources []string, suspended bool) (containerID string, containerIP string, err error) {
+	if m.ContainerExists(name) {
+		m.ForceRemoveContainer(name)
+	}
 	// Pre-create the per-execution subdirectory — volume-subpath requires it to exist.
 	if err := os.MkdirAll(filepath.Join(m.dataRoot, "artifacts", execID), 0755); err != nil {
 		return "", "", fmt.Errorf("create artifact dir: %w", err)
 	}
-	args = append(args, "--mount",
-		fmt.Sprintf("type=volume,source=%s,target=/home/agent/output,volume-subpath=%s", m.artifactsVol, execID))
-	args = append(args, m.image)
+	args := m.containerRunArgs(name, sandboxPassword, execID, templateID, dataSources, suspended)
 
 	out, err := exec.Command("docker", args...).CombinedOutput()
 	if err != nil {
@@ -95,6 +160,10 @@ func (m *Manager) CreateContainer(name, sandboxPassword, execID, templateID stri
 	}
 
 	return containerID, containerIP, nil
+}
+
+func (m *Manager) CreateContainer(name, sandboxPassword, execID, templateID string, dataSources []string) (containerID string, containerIP string, err error) {
+	return m.runContainer(name, sandboxPassword, execID, templateID, dataSources, false)
 }
 
 func (m *Manager) GetContainerIP(containerID string) (string, error) {
@@ -185,58 +254,7 @@ func (m *Manager) ContainerExists(id string) bool {
 }
 
 func (m *Manager) CreateContainerSuspended(name, sandboxPassword, execID, templateID string, dataSources []string) (containerID string, containerIP string, err error) {
-	if m.ContainerExists(name) {
-		m.ForceRemoveContainer(name)
-	}
-	env := []string{
-		"OPENROUTER_API_KEY=" + m.apiKey,
-		"OPENROUTER_BASE_URL=" + m.baseURL,
-		"OPENCODE_SERVER_PASSWORD=" + sandboxPassword,
-		"TEMPLATE_ID=" + templateID,
-	}
-	if m.llmProxyBaseURL != "" {
-		env = append(env, "LLM_PROXY_BASE_URL="+m.llmProxyBaseURL)
-	}
-	if m.orchestratorBaseURL != "" {
-		env = append(env, "ORCHESTRATOR_BASE_URL="+m.orchestratorBaseURL)
-	}
-	volumes := []string{}
-	for _, ds := range dataSources {
-		switch ds {
-		case "/home/agent/knowledge-base":
-			volumes = append(volumes, "kb:/home/agent/knowledge-base:ro")
-		}
-	}
-	if m.sharedTemplatesVol != "" {
-		volumes = append(volumes, m.sharedTemplatesVol+":/home/agent/.templates:ro")
-	}
-
-	args := []string{"run", "-d", "--name", name, "--network", m.network, "--restart", "no"}
-	for _, e := range env {
-		args = append(args, "-e", e)
-	}
-	for _, v := range volumes {
-		args = append(args, "-v", v)
-	}
-	if err := os.MkdirAll(filepath.Join(m.dataRoot, "artifacts", execID), 0755); err != nil {
-		return "", "", fmt.Errorf("create artifact dir: %w", err)
-	}
-	args = append(args, "--mount",
-		fmt.Sprintf("type=volume,source=%s,target=/home/agent/output,volume-subpath=%s", m.artifactsVol, execID))
-	args = append(args, m.image, "sleep", "infinity")
-
-	out, err := exec.Command("docker", args...).CombinedOutput()
-	if err != nil {
-		return "", "", fmt.Errorf("docker run: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	containerID = strings.TrimSpace(string(out))
-
-	ip, ipErr := m.GetContainerIP(containerID)
-	if ipErr == nil && ip != "" {
-		containerIP = ip
-	}
-
-	return containerID, containerIP, nil
+	return m.runContainer(name, sandboxPassword, execID, templateID, dataSources, true)
 }
 
 func (m *Manager) InitSharedTemplates() {
@@ -352,7 +370,7 @@ if [ -n "$LLM_PROXY_BASE_URL" ]; then
 else
   sed -i "s|OPENROUTER_BASE_URL_PLACEHOLDER|${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}|g" /home/agent/.config/opencode/opencode.json
 fi
-sed -i "s|OPENROUTER_API_KEY_PLACEHOLDER|${OPENROUTER_API_KEY:-sk-placeholder}|g" /home/agent/.config/opencode/opencode.json
+sed -i "s|OPENROUTER_API_KEY_PLACEHOLDER|${LLM_PROXY_TOKEN:-${OPENROUTER_API_KEY:-sk-placeholder}}|g" /home/agent/.config/opencode/opencode.json
 sed -i "s|OPENROUTER_MODEL_PLACEHOLDER|${OPENROUTER_MODEL:-openrouter/anthropic/claude-haiku-4.5}|g" /home/agent/.config/opencode/opencode.json
 `
 	cmd := exec.CommandContext(ctx, "docker", "exec", containerName, "bash", "-c", script)

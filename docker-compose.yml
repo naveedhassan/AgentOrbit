@@ -26,14 +26,20 @@ services:
       LISTEN_ADDR: ":8080"
       DB_PATH: /data/orchestrator.db
       SANDBOX_IMAGE: af-sandbox:latest
-      DOCKER_NETWORK: agentorbit_af-network
+      DOCKER_NETWORK: agentorbit_af-internal
       SHARED_TEMPLATES_DIR: /data/shared-templates
       SHARED_TEMPLATES_VOLUME: agentorbit_templates
       OPENROUTER_API_KEY: "${OPENROUTER_API_KEY}"
       OPENROUTER_BASE_URL: "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
       CREDENTIAL_MASTER_KEY: "${CREDENTIAL_MASTER_KEY}"
-    networks: [af-network]
+    networks: [af-network, af-internal]
 
 networks:
+  # External network: published ports and the orchestrator's route to the internet.
   af-network:
     driver: bridge
+  # Sandbox network: no route out. Sandboxes reach only the orchestrator
+  # (/llm-proxy, /mcp-proxy, egress proxy on :3128).
+  af-internal:
+    driver: bridge
+    internal: true
