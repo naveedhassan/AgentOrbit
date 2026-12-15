@@ -41,6 +41,7 @@ type WorkstreamManager struct {
 	clock     Clock
 	debounce  time.Duration
 	resumer   executionResumer
+	asker     executionAsker
 	wakeMu    sync.Mutex
 	scheduled map[string]bool // a wake is waiting out its debounce
 	leadBusy  map[string]bool // a resumed lead turn is running
@@ -78,6 +79,9 @@ func (w *WorkstreamManager) SetLauncher(l ExecutionLauncher, templates *Template
 	w.templates = templates
 	if r, ok := l.(executionResumer); ok {
 		w.resumer = r
+	}
+	if a, ok := l.(executionAsker); ok {
+		w.asker = a
 	}
 	if o, ok := l.(*Orchestrator); ok {
 		o.SetWorkstreamHooks(w.onExecutionTransition, w.onResumeDone)

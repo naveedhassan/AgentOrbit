@@ -58,6 +58,18 @@ func (s *Server) handleWorkstreams(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, tasks)
+	case len(parts) == 4 && r.Method == http.MethodGet && parts[3] == "waiting":
+		ws, ok := s.loadWorkstream(w, r, parts[2])
+		if !ok {
+			return
+		}
+		waiting, err := s.workstreams.Waiting(ws.ID)
+		if err != nil {
+			log.Printf("waiting %s: %v", ws.ID, err)
+			writeJSONError(w, "Internal error", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, waiting)
 	case len(parts) == 4 && r.Method == http.MethodGet && parts[3] == "events":
 		if ws, ok := s.loadWorkstream(w, r, parts[2]); ok {
 			s.handleWorkstreamEvents(w, r, ws)

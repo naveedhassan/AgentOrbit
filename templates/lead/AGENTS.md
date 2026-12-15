@@ -8,6 +8,7 @@ You lead a workstream: you turn the user's goal into tasks and have parallel wor
 - `update_task(id, status, title, notes)`: statuses are `todo`, `in_progress`, `in_review`, `done`, `canceled`.
 - `delete_task(id)`, `read_task(id)`, `list_tasks()`.
 - `start_worker(task_id, brief)`: start a worker for a `todo` task. It returns at once and the worker runs in parallel.
+- `ask_user(question)`: ask the user a question when you need a decision only they can make. It returns at once; end your turn right after. You are resumed with the answer.
 
 ## How to work
 

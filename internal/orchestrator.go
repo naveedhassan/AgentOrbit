@@ -50,6 +50,10 @@ type Orchestrator struct {
 	// committed state change, onResumeDone when a resumed turn has ended.
 	onTransition func(ex *Execution, to ExecutionState)
 	onResumeDone func(execID string)
+
+	// answerWaits: executions whose answered question is being resumed; the
+	// resume goroutine closes the channel when its turn ends (answer.go).
+	answerWaits sync.Map // execID -> *answerWait
 }
 
 // SetWorkstreamHooks lets the workstream manager follow execution state and
@@ -59,6 +63,7 @@ func (o *Orchestrator) SetWorkstreamHooks(onTransition func(ex *Execution, to Ex
 }
 
 func (o *Orchestrator) notifyResumeDone(execID string) {
+	o.signalAnswerDone(execID)
 	if o.onResumeDone != nil {
 		o.onResumeDone(execID)
 	}
@@ -412,6 +417,9 @@ func (o *Orchestrator) provisionAndExecute(ctx context.Context, ex *Execution) {
 	}
 	log.Printf("exec %s: send message OK (resp len=%d)", ex.ID[:8], len(resp))
 
+	if o.parkIfAsked(ctx, ex, oc, containerAddr, resp) {
+		return
+	}
 	o.completeExecution(ctx, ex, oc, containerAddr, resp)
 }
 
@@ -1080,6 +1088,9 @@ func (o *Orchestrator) ContinueAfterGate(ctx context.Context, ex *Execution) {
 		return
 	}
 
+	if o.parkIfAsked(ctx, ex, oc, containerAddr, resp) {
+		return
+	}
 	o.completeExecution(ctx, ex, oc, containerAddr, resp)
 }
 
@@ -1157,6 +1168,7 @@ func (o *Orchestrator) resume(ctx context.Context, ex *Execution, message string
 				}
 				if _, err := oc.SendMessage(context.Background(), addr, ex.SessionID, message); err != nil {
 					log.Printf("steer %s: send message: %v", ex.ID[:8], err)
+					o.noteResumeErr(ex.ID, err)
 					if o.chatRelay != nil {
 						o.chatRelay.SendToBrowser(ex.ID, ChatClientEvent{
 							Type:    "execution_error",
@@ -1276,6 +1288,7 @@ func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, m
 		resp, err := oc.SendMessage(bgCtx, containerAddr, sessionID, fullPrompt)
 		if err != nil {
 			log.Printf("continue %s: send message: %v", ex.ID[:8], err)
+			o.noteResumeErr(ex.ID, err)
 			o.manager.StopContainer(containerName)
 			if o.chatRelay != nil {
 				o.chatRelay.SendToBrowser(ex.ID, ChatClientEvent{
@@ -1447,6 +1460,7 @@ func (o *Orchestrator) continueWithPending(ctx context.Context, ex *Execution, m
 		resp, err := oc.SendMessage(bgCtx, containerAddr, sessionID, fullPrompt)
 		if err != nil {
 			log.Printf("pending-continue %s: send message: %v", ex.ID[:8], err)
+			o.noteResumeErr(ex.ID, err)
 			o.manager.StopContainer(containerName)
 			if o.chatRelay != nil {
 				o.chatRelay.SendToBrowser(ex.ID, ChatClientEvent{
@@ -1609,6 +1623,7 @@ func (o *Orchestrator) continueWithReplay(ctx context.Context, ex *Execution, me
 		resp, err := oc.SendMessage(bgCtx, containerAddr, sessionID, fullPrompt)
 		if err != nil {
 			log.Printf("replay %s: send message: %v", ex.ID[:8], err)
+			o.noteResumeErr(ex.ID, err)
 			o.manager.StopContainer(containerName)
 			if o.chatRelay != nil {
 				o.chatRelay.SendToBrowser(ex.ID, ChatClientEvent{

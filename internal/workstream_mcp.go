@@ -34,6 +34,8 @@ func (m *WorkstreamMCP) Tools() []ToolSpec {
 		{"list_tasks", "List all tasks in this workstream.", schema(`{}`), leadWorker},
 		{"start_worker", "Start a worker agent for a todo task. Returns at once; the worker runs in parallel (at most the workstream's worker cap run at a time, the rest wait queued). End your turn after starting workers.",
 			schema(`{"task_id":{"type":"string"},"brief":{"type":"string","description":"What the worker must do; workers do not see your conversation"},"template":{"type":"string"}}`, "task_id", "brief"), leadOnly},
+		{"ask_user", "Ask the user a question and wait for the answer. Use it when you need a decision or information only the user has. Returns at once; end your turn right after calling it. You are resumed with the answer.",
+			schema(`{"question":{"type":"string"}}`, "question"), leadWorker},
 		{"report_status", "Tell the lead how your task is going: kind is progress, blocked or done. Report done once, when the work is finished and any PR is open; then end your turn.",
 			schema(`{"kind":{"type":"string","enum":["progress","blocked","done"]},"summary":{"type":"string"}}`, "kind", "summary"), workerOnly},
 	}
@@ -74,6 +76,7 @@ type taskArgs struct {
 	Template string  `json:"template"`
 	Kind     string  `json:"kind"`
 	Summary  string  `json:"summary"`
+	Question string  `json:"question"`
 }
 
 func (m *WorkstreamMCP) Call(ctx context.Context, sb *Sandbox, tool string, raw json.RawMessage) (any, error) {
@@ -131,6 +134,11 @@ func (m *WorkstreamMCP) Call(ctx context.Context, sb *Sandbox, tool string, raw 
 		return m.ws.GetTask(wsID, a.ID)
 	case "list_tasks":
 		return m.ws.ListTasks(wsID)
+	case "ask_user":
+		if err := m.ws.AskUser(wsID, execID, a.Question); err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": "waiting_for_user", "note": "Your question was sent to the user. End your turn now; you will be resumed with the answer."}, nil
 	case "report_status":
 		if err := m.ws.ReportStatus(wsID, execID, taskID, a.Kind, a.Summary); err != nil {
 			return nil, err

@@ -31,6 +31,12 @@ type executionResumer interface {
 	resumeExecution(ctx context.Context, ex *Execution, message string) (ResumeTarget, error)
 }
 
+// executionAsker parks an execution on a question for the user.
+// *Orchestrator implements it.
+type executionAsker interface {
+	askUser(execID, question string) error
+}
+
 // eventPayload is the JSON stored in events.payload.
 type eventPayload struct {
 	ExecutionID string `json:"execution_id,omitempty"`
@@ -69,6 +75,19 @@ func (w *WorkstreamManager) ReportStatus(wsID, execID, taskID, kind, summary str
 		}
 	}
 	return w.onEvent(wsID, kind, eventPayload{ExecutionID: execID, TaskID: taskID, Summary: summary})
+}
+
+// AskUser is the ask_user tool: the asker's execution moves to
+// awaiting_approval with the question pending, which "Waiting on you" lists.
+func (w *WorkstreamManager) AskUser(wsID, execID, question string) error {
+	if w.asker == nil {
+		return ErrNoLauncher
+	}
+	if err := w.asker.askUser(execID, question); err != nil {
+		return err
+	}
+	w.publish(wsID, WorkstreamChange{Kind: "waiting", ID: execID})
+	return nil
 }
 
 // scheduleWake resumes the lead after the debounce unless a wake is already
@@ -221,6 +240,10 @@ func (w *WorkstreamManager) onExecutionTransition(ex *Execution, to ExecutionSta
 	if wsID == "" {
 		return
 	}
+	switch to {
+	case StateAwaitingApproval, StateExecuting, StateRejected, StateDeadLetter, StateCompleted:
+		w.publish(wsID, WorkstreamChange{Kind: "waiting", ID: ex.ID})
+	}
 	switch role {
 	case RoleLead:
 		if to == StateCompleted {
@@ -252,4 +275,62 @@ func (w *WorkstreamManager) RecoverWakes() {
 	for _, id := range ids {
 		w.scheduleWake(id)
 	}
+}
+
+// WaitingItem is an execution of the workstream that is waiting on the user:
+// an ask_user question, a tool gate, or a confidence review.
+type WaitingItem struct {
+	ExecutionID string     `json:"execution_id"`
+	Role        string     `json:"role"`
+	TaskID      string     `json:"task_id,omitempty"`
+	Kind        string     `json:"kind"` // question, tool_gate, review
+	Title       string     `json:"title,omitempty"`
+	Question    string     `json:"question,omitempty"`
+	Tool        string     `json:"tool,omitempty"`
+	GatedAt     time.Time  `json:"gated_at"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+}
+
+// WaitingOnYou is the "Waiting on you" list of a workstream.
+type WaitingOnYou struct {
+	Approvals []WaitingItem `json:"approvals"`
+	InReview  []*Task       `json:"in_review"`
+}
+
+// Waiting lists the workstream's executions in awaiting_approval and its
+// tasks in in_review.
+func (w *WorkstreamManager) Waiting(wsID string) (*WaitingOnYou, error) {
+	execs, err := w.store.GetByState(StateAwaitingApproval, "workstream_id = ?", wsID)
+	if err != nil {
+		return nil, err
+	}
+	out := &WaitingOnYou{Approvals: []WaitingItem{}, InReview: []*Task{}}
+	for _, ex := range execs {
+		role, _ := w.store.ExecutionRoleWorkstream(ex.ID)
+		item := WaitingItem{ExecutionID: ex.ID, Role: role, TaskID: w.store.ExecutionTaskID(ex.ID), Kind: "review", GatedAt: ex.UpdatedAt}
+		if pa := ex.PendingAction; pa != nil {
+			item.Title, item.Tool, item.GatedAt = pa.Title, pa.Tool, pa.GatedAt
+			if !pa.ExpiresAt.IsZero() {
+				e := pa.ExpiresAt
+				item.ExpiresAt = &e
+			}
+			switch {
+			case pa.Kind == PendingKindQuestion:
+				item.Kind, item.Question = "question", pa.Question
+			case pa.PermissionID != "":
+				item.Kind = "tool_gate"
+			}
+		}
+		out.Approvals = append(out.Approvals, item)
+	}
+	tasks, err := w.store.ListTasks(wsID)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range tasks {
+		if t.Status == TaskInReview {
+			out.InReview = append(out.InReview, t)
+		}
+	}
+	return out, nil
 }

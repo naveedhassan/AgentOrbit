@@ -3,10 +3,12 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -27,6 +29,11 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, execID st
 
 	if ex.PendingAction == nil {
 		writeJSONError(w, "No pending gate", http.StatusBadRequest)
+		return
+	}
+
+	if ex.PendingAction.Kind == PendingKindQuestion {
+		writeJSONError(w, "This is a question; answer it with /answer", http.StatusBadRequest)
 		return
 	}
 
@@ -57,6 +64,48 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, execID st
 	})
 
 	go s.orchestrator.ContinueAfterGate(context.Background(), ex)
+}
+
+// handleAnswer answers a question (or a tool gate) the execution is waiting
+// on. Body: {"answer": "...", "approved": true}; approved matters for tool
+// gates only (default true).
+func (s *Server) handleAnswer(w http.ResponseWriter, r *http.Request, execID string) {
+	if r.Method != "POST" {
+		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Answer   string `json:"answer"`
+		Approved *bool  `json:"approved"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
+		return
+	}
+	if ex.State != StateAwaitingApproval || ex.PendingAction == nil {
+		writeJSONError(w, fmt.Sprintf("Execution is in state %s, not awaiting an answer", ex.State), http.StatusConflict)
+		return
+	}
+	if ex.PendingAction.Kind == PendingKindQuestion && strings.TrimSpace(req.Answer) == "" {
+		writeJSONError(w, "answer is required", http.StatusBadRequest)
+		return
+	}
+	approved := req.Approved == nil || *req.Approved
+	switch err := s.orchestrator.AnswerExecution(context.Background(), ex, req.Answer, approved); {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]interface{}{"execution_id": execID, "state": StateExecuting})
+	case errors.Is(err, ErrStateConflict), errors.Is(err, ErrNotAnswerable):
+		writeJSONError(w, "Already answered or no longer waiting", http.StatusConflict)
+	case errors.Is(err, ErrAnswerExpired):
+		writeJSONError(w, "The question expired", http.StatusGone)
+	default:
+		log.Printf("answer %s: %v", execID, err)
+		writeJSONError(w, "Could not resume the execution: "+err.Error(), http.StatusInternalServerError)
+	}
 }
 
 func (s *Server) deliverAndComplete(w http.ResponseWriter, r *http.Request, ex *Execution) {

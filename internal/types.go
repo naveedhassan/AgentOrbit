@@ -107,7 +107,14 @@ type PendingAction struct {
 	ExpiresAt     time.Time       `json:"expires_at"`
 	PermissionID  string          `json:"permission_id,omitempty"`
 	Title         string          `json:"title,omitempty"`
+	// Kind is PendingKindQuestion for an ask_user question; empty for tool
+	// gates and confidence reviews.
+	Kind     string `json:"kind,omitempty"`
+	Question string `json:"question,omitempty"`
 }
+
+// PendingKindQuestion marks a PendingAction created by the ask_user tool.
+const PendingKindQuestion = "question"
 
 type TriggerConfig struct {
 	Source           string            `json:"source"`

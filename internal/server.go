@@ -328,6 +328,9 @@ func (s *Server) handleExecutions(w http.ResponseWriter, r *http.Request) {
 		case "approve":
 			s.handleApprove(w, r, id)
 			return
+		case "answer":
+			s.handleAnswer(w, r, id)
+			return
 		case "approve-with-edit":
 			s.handleApproveWithEdit(w, r, id)
 			return
