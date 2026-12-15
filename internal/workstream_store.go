@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -68,7 +69,7 @@ type Task struct {
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 
-// WorkstreamEvent is a row of the lead's inbox (filled from phase 8).
+// WorkstreamEvent is a row of the lead's inbox.
 type WorkstreamEvent struct {
 	ID           int64      `json:"id"`
 	WorkstreamID string     `json:"workstream_id"`
@@ -344,7 +345,21 @@ func (s *Store) ExecutionWorkstreamRole(sandboxID string) (execID, wsID, role, t
 		 WHERE sandbox_id = ? AND workstream_id IS NOT NULL AND workstream_id != ''
 		   AND state NOT IN ('completed', 'failed', 'rejected', 'dead_letter')
 		 ORDER BY created_at DESC LIMIT 1`, sandboxID).Scan(&execID, &ws, &r, &t)
-	if err != nil {
+	if err == nil {
+		return execID, ws.String, r.String, t.String
+	}
+	// A resumed execution (its turn after a wake-up) runs in a continuation
+	// container named sc-<execution id>, while the execution row is already
+	// completed. Match it through the sandbox's container name.
+	var container sql.NullString
+	s.db.QueryRow(`SELECT container_id FROM sandboxes WHERE id = ? AND status = 'running'`, sandboxID).Scan(&container)
+	id := strings.TrimPrefix(container.String, "sc-")
+	if id == container.String || id == "" {
+		return "", "", "", ""
+	}
+	if err := s.db.QueryRow(
+		`SELECT id, workstream_id, role, task_id FROM executions
+		 WHERE id = ? AND workstream_id IS NOT NULL AND workstream_id != ''`, id).Scan(&execID, &ws, &r, &t); err != nil {
 		return "", "", "", ""
 	}
 	return execID, ws.String, r.String, t.String

@@ -20,6 +20,7 @@ func NewWorkstreamMCP(ws *WorkstreamManager) *WorkstreamMCP { return &Workstream
 var (
 	leadOnly   = []string{RoleLead}
 	leadWorker = []string{RoleLead, RoleWorker}
+	workerOnly = []string{RoleWorker}
 )
 
 func (m *WorkstreamMCP) Tools() []ToolSpec {
@@ -33,6 +34,8 @@ func (m *WorkstreamMCP) Tools() []ToolSpec {
 		{"list_tasks", "List all tasks in this workstream.", schema(`{}`), leadWorker},
 		{"start_worker", "Start a worker agent for a todo task. Returns at once; the worker runs in parallel (at most the workstream's worker cap run at a time, the rest wait queued). End your turn after starting workers.",
 			schema(`{"task_id":{"type":"string"},"brief":{"type":"string","description":"What the worker must do; workers do not see your conversation"},"template":{"type":"string"}}`, "task_id", "brief"), leadOnly},
+		{"report_status", "Tell the lead how your task is going: kind is progress, blocked or done. Report done once, when the work is finished and any PR is open; then end your turn.",
+			schema(`{"kind":{"type":"string","enum":["progress","blocked","done"]},"summary":{"type":"string"}}`, "kind", "summary"), workerOnly},
 	}
 }
 
@@ -69,10 +72,12 @@ type taskArgs struct {
 	TaskID   string  `json:"task_id"`
 	Brief    string  `json:"brief"`
 	Template string  `json:"template"`
+	Kind     string  `json:"kind"`
+	Summary  string  `json:"summary"`
 }
 
 func (m *WorkstreamMCP) Call(ctx context.Context, sb *Sandbox, tool string, raw json.RawMessage) (any, error) {
-	_, wsID, role, _ := m.ws.store.ExecutionWorkstreamRole(sb.ID)
+	execID, wsID, role, taskID := m.ws.store.ExecutionWorkstreamRole(sb.ID)
 	if wsID == "" {
 		return nil, errors.New("this sandbox is not part of a workstream")
 	}
@@ -126,6 +131,11 @@ func (m *WorkstreamMCP) Call(ctx context.Context, sb *Sandbox, tool string, raw 
 		return m.ws.GetTask(wsID, a.ID)
 	case "list_tasks":
 		return m.ws.ListTasks(wsID)
+	case "report_status":
+		if err := m.ws.ReportStatus(wsID, execID, taskID, a.Kind, a.Summary); err != nil {
+			return nil, err
+		}
+		return map[string]any{"reported": a.Kind, "task_id": taskID}, nil
 	case "start_worker":
 		if a.TaskID == "" {
 			return nil, errors.New("task_id is required")

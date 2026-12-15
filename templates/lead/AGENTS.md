@@ -14,7 +14,7 @@ You lead a workstream: you turn the user's goal into tasks and have parallel wor
 1. Split the goal into small tasks that can run independently. Create each with `create_task`.
 2. Start a worker for each task with `start_worker`. Write a complete brief: workers do not see your conversation or the user's goal, only the brief and the task.
 3. At most 4 workers run at a time; extra workers wait their turn on their own. Do not retry them.
-4. After starting workers, end your turn. You are woken when workers report back.
+4. After starting workers, end your turn. You are woken once with a list of updates whenever workers report (`progress`, `blocked`, `done`) or end without reporting. Then review `in_review` tasks, mark them `done` or send follow-up work, and end your turn again.
 
 ## Shared folder
 

@@ -45,6 +45,23 @@ type Orchestrator struct {
 
 	newAgent AgentClientFactory
 	clock    Clock
+
+	// Workstream hooks (nil outside workstreams): onTransition runs after every
+	// committed state change, onResumeDone when a resumed turn has ended.
+	onTransition func(ex *Execution, to ExecutionState)
+	onResumeDone func(execID string)
+}
+
+// SetWorkstreamHooks lets the workstream manager follow execution state and
+// resumed-turn ends.
+func (o *Orchestrator) SetWorkstreamHooks(onTransition func(ex *Execution, to ExecutionState), onResumeDone func(execID string)) {
+	o.onTransition, o.onResumeDone = onTransition, onResumeDone
+}
+
+func (o *Orchestrator) notifyResumeDone(execID string) {
+	if o.onResumeDone != nil {
+		o.onResumeDone(execID)
+	}
 }
 
 func NewOrchestrator(store *Store, manager ContainerRuntime, opencode *OpenCodeClient, templates *TemplateRegistry, cfg *Config, broker *SSEBroker, pool *PoolManager, deliveryAdapters map[string]DeliveryAdapter, chatRelay *ChatRelay) *Orchestrator {
@@ -75,8 +92,17 @@ func (o *Orchestrator) now() time.Time {
 
 func (o *Orchestrator) transition(ex *Execution, to ExecutionState, reason string, opts *Execution) error {
 	from := ex.State
+	prevUpdated := ex.UpdatedAt
 	ex.State = to
 	ex.UpdatedAt = o.now()
+	// Time parked in awaiting_approval does not count toward the ceiling:
+	// push the start forward by the wait.
+	if from == StateAwaitingApproval && to == StateExecuting && ex.StartedAt != nil && !prevUpdated.IsZero() {
+		if wait := ex.UpdatedAt.Sub(prevUpdated); wait > 0 {
+			shifted := ex.StartedAt.Add(wait)
+			ex.StartedAt = &shifted
+		}
+	}
 	if to.IsTerminal() {
 		t := o.now()
 		ex.CompletedAt = &t
@@ -168,6 +194,14 @@ func (o *Orchestrator) transition(ex *Execution, to ExecutionState, reason strin
 		return ErrStateConflict
 	}
 
+	if to == StateExecuting {
+		// Silence is measured from the moment the run starts or resumes.
+		if _, err := tx.Exec(`UPDATE executions SET last_activity_at = ? WHERE id = ?`,
+			ex.UpdatedAt.Format(timeFormat), ex.ID); err != nil {
+			return fmt.Errorf("touch activity: %w", err)
+		}
+	}
+
 	if _, err := tx.Exec(
 		`INSERT INTO state_log (execution_id, from_state, to_state, reason, timestamp)
 		 VALUES (?, ?, ?, ?, ?)`,
@@ -182,6 +216,9 @@ func (o *Orchestrator) transition(ex *Execution, to ExecutionState, reason strin
 
 	if o.broker != nil {
 		o.broker.Publish(ex.ID, to)
+	}
+	if o.onTransition != nil {
+		o.onTransition(ex, to)
 	}
 	return nil
 }
@@ -714,11 +751,43 @@ func (e *GateError) Error() string {
 	return fmt.Sprintf("permission gate: %s (%s)", e.Gate.ToolType, e.Gate.ID)
 }
 
+// activityToucher returns a hook that records agent activity for the
+// execution, writing at most once a second.
+func (o *Orchestrator) activityToucher(execID string) func() {
+	var mu sync.Mutex
+	var last time.Time
+	return func() {
+		t := o.now()
+		mu.Lock()
+		if !last.IsZero() && t.Sub(last) < time.Second {
+			mu.Unlock()
+			return
+		}
+		last = t
+		mu.Unlock()
+		if err := o.store.TouchActivity(execID, t); err != nil {
+			log.Printf("exec %s: touch activity: %v", execID, err)
+		}
+	}
+}
+
+// assistantResponse builds a SendMessage-shaped response from the session's
+// last assistant message; ok is false while there is none.
+func assistantResponse(msgs []SessionMessagesResponse) (json.RawMessage, bool) {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Info.Role == "assistant" {
+			b, err := json.Marshal(map[string]any{"info": msgs[i].Info, "parts": msgs[i].Parts})
+			return b, err == nil
+		}
+	}
+	return nil, false
+}
+
 func (o *Orchestrator) runAgentWithGates(ctx context.Context, oc AgentClient, addr, sessionID, prompt string, ex *Execution) (json.RawMessage, error) {
 	gateCh := make(chan *PermissionEvent, 1)
 	idleCh := make(chan struct{}, 1)
 
-	subCtx, subCancel := context.WithCancel(ctx)
+	subCtx, subCancel := context.WithCancel(withActivityHook(ctx, o.activityToucher(ex.ID)))
 	defer subCancel()
 
 	// SubscribeEvents blocks on client.Do until the server sends its first SSE byte,
@@ -730,7 +799,20 @@ func (o *Orchestrator) runAgentWithGates(ctx context.Context, oc AgentClient, ad
 		}
 	}()
 
-	_ = idleCh // reserved for future idle-based completion detection
+	// Workstream roles send the prompt without holding a request open (which
+	// is capped at 5 minutes) and wait for session.idle. When the server has
+	// no prompt_async endpoint the blocking send below is used instead.
+	async := false
+	if o.store.ExecutionWorkstreamID(ex.ID) != "" {
+		switch err := oc.PromptAsync(ctx, addr, sessionID, prompt); {
+		case err == nil:
+			async = true
+		case errors.Is(err, ErrPromptAsyncUnsupported):
+			log.Printf("exec %s: prompt_async unsupported, using blocking send", ex.ID[:8])
+		default:
+			return nil, err
+		}
+	}
 
 	type sendResult struct {
 		resp json.RawMessage
@@ -738,10 +820,12 @@ func (o *Orchestrator) runAgentWithGates(ctx context.Context, oc AgentClient, ad
 	}
 	resultCh := make(chan sendResult, 1)
 
-	go func() {
-		resp, err := oc.SendMessage(ctx, addr, sessionID, prompt)
-		resultCh <- sendResult{resp, err}
-	}()
+	if !async {
+		go func() {
+			resp, err := oc.SendMessage(ctx, addr, sessionID, prompt)
+			resultCh <- sendResult{resp, err}
+		}()
+	}
 
 	for {
 		select {
@@ -752,6 +836,18 @@ func (o *Orchestrator) runAgentWithGates(ctx context.Context, oc AgentClient, ad
 				return nil, result.err
 			}
 			return result.resp, nil
+		case <-idleCh:
+			if !async {
+				continue
+			}
+			msgs, err := oc.GetMessages(ctx, addr, sessionID)
+			if err != nil {
+				log.Printf("exec %s: read messages after idle: %v", ex.ID[:8], err)
+				continue
+			}
+			if resp, ok := assistantResponse(msgs); ok {
+				return resp, nil
+			}
 		case gate := <-gateCh:
 			if o.shouldAutoApprove(ex, gate) {
 				if err := oc.RespondPermission(ctx, addr, sessionID, gate.ID, "once"); err != nil {
@@ -1055,6 +1151,7 @@ func (o *Orchestrator) resume(ctx context.Context, ex *Execution, message string
 			oc := o.newAgent(sb.Password)
 			addr := fmt.Sprintf("%s:4096", containerName)
 			go func() {
+				defer o.notifyResumeDone(ex.ID)
 				if relayReady != nil {
 					<-relayReady
 				}
@@ -1171,6 +1268,7 @@ func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, m
 	fullPrompt := buildContinuationPrompt(ex, message)
 
 	go func() {
+		defer o.notifyResumeDone(ex.ID)
 		if relayReady != nil {
 			<-relayReady
 		}
@@ -1341,6 +1439,7 @@ func (o *Orchestrator) continueWithPending(ctx context.Context, ex *Execution, m
 	fullPrompt := buildContinuationPrompt(ex, message)
 
 	go func() {
+		defer o.notifyResumeDone(ex.ID)
 		if relayReady != nil {
 			<-relayReady
 		}
@@ -1502,6 +1601,7 @@ func (o *Orchestrator) continueWithReplay(ctx context.Context, ex *Execution, me
 	o.store.CreateSandbox(sb)
 
 	go func() {
+		defer o.notifyResumeDone(ex.ID)
 		if relayReady != nil {
 			<-relayReady
 		}

@@ -206,6 +206,12 @@ type fakeAgent struct {
 	messages   []SessionMessagesResponse
 	messagesFn func() ([]SessionMessagesResponse, error)
 	gate       *PermissionEvent // emitted once from SubscribeEvents, if set
+	// PromptAsync: nil asyncFn means "unsupported"; asyncFn runs on accept.
+	asyncFn    func(ctx context.Context) error
+	asyncErr   error
+	asyncCalls int
+	idleOnSub  bool // SubscribeEvents sends session.idle once and an activity event
+	activity   int  // activity hook calls made by SubscribeEvents
 
 	passwords []string // passwords the factory was called with
 	sent      []sentMessage
@@ -247,6 +253,22 @@ func (a *fakeAgent) SendMessage(ctx context.Context, addr, sessionID, prompt str
 	return json.RawMessage(`{"ok":true}`), nil
 }
 
+func (a *fakeAgent) PromptAsync(ctx context.Context, addr, sessionID, prompt string) error {
+	a.mu.Lock()
+	a.sent = append(a.sent, sentMessage{addr, sessionID, prompt})
+	a.asyncCalls++
+	fn := a.asyncFn
+	err := a.asyncErr
+	a.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if fn != nil {
+		return fn(ctx)
+	}
+	return ErrPromptAsyncUnsupported
+}
+
 func (a *fakeAgent) GetMessages(ctx context.Context, addr, sessionID string) ([]SessionMessagesResponse, error) {
 	a.mu.Lock()
 	fn := a.messagesFn
@@ -265,6 +287,21 @@ func (a *fakeAgent) SubscribeEvents(ctx context.Context, addr string, gateCh cha
 	a.mu.Unlock()
 	if g != nil {
 		gateCh <- g
+	}
+	if hook := activityHookFrom(ctx); hook != nil {
+		hook()
+		a.mu.Lock()
+		a.activity++
+		a.mu.Unlock()
+	}
+	a.mu.Lock()
+	idle := a.idleOnSub
+	a.mu.Unlock()
+	if idle {
+		select {
+		case idleCh <- struct{}{}:
+		default:
+		}
 	}
 	<-ctx.Done()
 	return ctx.Err()

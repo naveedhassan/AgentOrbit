@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 )
 
@@ -29,10 +30,31 @@ type AgentClient interface {
 	WaitForReady(ctx context.Context, addr string, timeout time.Duration) error
 	CreateSession(ctx context.Context, addr string, title string) (string, error)
 	SendMessage(ctx context.Context, addr, sessionID, prompt string) (json.RawMessage, error)
+	// PromptAsync queues a prompt and returns at once (POST /session/{id}/prompt_async);
+	// the caller waits for the session.idle event. It returns ErrPromptAsyncUnsupported
+	// when the server has no such endpoint.
+	PromptAsync(ctx context.Context, addr, sessionID, prompt string) error
 	GetMessages(ctx context.Context, addr, sessionID string) ([]SessionMessagesResponse, error)
 	SubscribeEvents(ctx context.Context, addr string, gateCh chan<- *PermissionEvent, idleCh chan<- struct{}) error
 	WaitForAssistantReply(ctx context.Context, addr, sessionID string, timeout time.Duration) ([]SessionMessagesResponse, error)
 	RespondPermission(ctx context.Context, addr, sessionID, permissionID, response string) error
+}
+
+// ErrPromptAsyncUnsupported means the sandbox's OpenCode answered 404 or 405 to
+// prompt_async; callers fall back to the blocking SendMessage.
+var ErrPromptAsyncUnsupported = errors.New("prompt_async is not supported by this OpenCode server")
+
+type activityHookKey struct{}
+
+// withActivityHook returns a context whose SSE subscription calls fn for every
+// OpenCode event; the executor uses it to track last_activity_at.
+func withActivityHook(ctx context.Context, fn func()) context.Context {
+	return context.WithValue(ctx, activityHookKey{}, fn)
+}
+
+func activityHookFrom(ctx context.Context) func() {
+	fn, _ := ctx.Value(activityHookKey{}).(func())
+	return fn
 }
 
 // AgentClientFactory builds an AgentClient for a sandbox with the given password.

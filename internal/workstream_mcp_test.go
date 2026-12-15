@@ -178,8 +178,8 @@ func TestBuiltinMCPWorkerCannotCreateTask(t *testing.T) {
 	if _, err := w.call(t, worker, "list_tasks", ``); err != nil {
 		t.Errorf("list_tasks: %v", err)
 	}
-	if n := len(w.mcp.ToolsFor(worker)); n != 2 {
-		t.Errorf("worker tools = %d, want 2", n)
+	if n := len(w.mcp.ToolsFor(worker)); n != 3 {
+		t.Errorf("worker tools = %d, want 3 (read_task, list_tasks, report_status)", n)
 	}
 	if n := len(w.mcp.ToolsFor(lead)); n != 6 {
 		t.Errorf("lead tools = %d, want 6", n)
@@ -388,7 +388,7 @@ func TestBuiltinMCPProxyServesJSONRPCByRole(t *testing.T) {
 	}
 
 	p.store.SetExecutionWorkstream(execID, w.ID, RoleWorker, "TASK-1")
-	if got := toolNames(); len(got) != 2 {
+	if got := toolNames(); len(got) != 3 {
 		t.Errorf("worker tools = %v", got)
 	}
 	denied := rpc(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_task","arguments":{"title":"x"}}}`)["result"].(map[string]any)

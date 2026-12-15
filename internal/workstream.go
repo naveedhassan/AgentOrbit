@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -35,6 +36,14 @@ type WorkstreamManager struct {
 	mu   sync.Mutex // serializes task writes with their mirror
 	subM sync.Mutex
 	subs map[string]map[chan WorkstreamChange]struct{}
+
+	// lead wake-ups (workstream_wake.go)
+	clock     Clock
+	debounce  time.Duration
+	resumer   executionResumer
+	wakeMu    sync.Mutex
+	scheduled map[string]bool // a wake is waiting out its debounce
+	leadBusy  map[string]bool // a resumed lead turn is running
 }
 
 func NewWorkstreamManager(store *Store, cfg *Config) *WorkstreamManager {
@@ -48,6 +57,10 @@ func NewWorkstreamManager(store *Store, cfg *Config) *WorkstreamManager {
 		workerCap:  wc,
 		maxAttempt: cfg.MaxAttempts,
 		subs:       map[string]map[chan WorkstreamChange]struct{}{},
+		clock:      realClock{},
+		debounce:   DefaultWakeDebounce,
+		scheduled:  map[string]bool{},
+		leadBusy:   map[string]bool{},
 	}
 }
 
@@ -63,6 +76,12 @@ type ExecutionLauncher interface {
 func (w *WorkstreamManager) SetLauncher(l ExecutionLauncher, templates *TemplateRegistry) {
 	w.launcher = l
 	w.templates = templates
+	if r, ok := l.(executionResumer); ok {
+		w.resumer = r
+	}
+	if o, ok := l.(*Orchestrator); ok {
+		o.SetWorkstreamHooks(w.onExecutionTransition, w.onResumeDone)
+	}
 }
 
 // SubmitWorkstreamExecution stores ex linked to its workstream, role and

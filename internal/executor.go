@@ -220,17 +220,38 @@ func (e *Executor) processAwaitingApprovalExpiry(ctx context.Context) {
 	}
 }
 
+// processTimedOut times out executing runs on silence (activity timeout) or
+// on wall-clock age (ceiling), with per-role defaults from timeoutsFor. Time
+// spent in awaiting_approval is not counted: transition shifts started_at and
+// resets last_activity_at when a run resumes.
 func (e *Executor) processTimedOut(ctx context.Context) {
-	cutoff := e.orchestrator.now().Add(-e.cfg.ExecutionTimeout)
-	execs, err := e.store.GetByState(StateExecuting, "COALESCE(NULLIF(started_at,''), updated_at) <= ?", cutoff.Format(timeFormat))
+	execs, err := e.store.GetByState(StateExecuting, "")
 	if err != nil {
 		log.Printf("list executing: %v", err)
 		return
 	}
+	now := e.orchestrator.now()
 	for _, ex := range execs {
-		e.orchestrator.transition(ex, StateTimedOut, "execution timeout", &Execution{
-			Error: "execution timed out after " + e.cfg.ExecutionTimeout.String(),
-		})
+		start := ex.UpdatedAt
+		if ex.StartedAt != nil && !ex.StartedAt.IsZero() {
+			start = *ex.StartedAt
+		}
+		role, last := e.store.ExecutionTimeoutInfo(ex.ID)
+		if last.IsZero() || last.Before(start) {
+			last = start
+		}
+		activity, ceiling := timeoutsFor(e.cfg, e.templates.Get(ex.TemplateID), role)
+
+		var reason string
+		switch {
+		case now.Sub(start) >= ceiling:
+			reason = "execution timed out after " + ceiling.String()
+		case now.Sub(last) >= activity:
+			reason = "execution timed out: no agent activity for " + activity.String()
+		default:
+			continue
+		}
+		e.orchestrator.transition(ex, StateTimedOut, "execution timeout", &Execution{Error: reason})
 		e.orchestrator.cleanupContainer(ex)
 
 		if ex.Attempt < ex.MaxAttempts {
@@ -240,12 +261,10 @@ func (e *Executor) processTimedOut(ctx context.Context) {
 			e.orchestrator.transition(ex, StateRetrying, "timeout: retrying", &Execution{
 				Attempt:     nextAttempt,
 				NextRetryAt: &nextRetry,
-				Error:       "execution timed out after " + e.cfg.ExecutionTimeout.String(),
+				Error:       reason,
 			})
 		} else {
-			e.orchestrator.transition(ex, StateDeadLetter, "timeout: max attempts", &Execution{
-				Error: "execution timed out after " + e.cfg.ExecutionTimeout.String(),
-			})
+			e.orchestrator.transition(ex, StateDeadLetter, "timeout: max attempts", &Execution{Error: reason})
 		}
 	}
 }

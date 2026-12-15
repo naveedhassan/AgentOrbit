@@ -202,6 +202,8 @@ type AgentTemplate struct {
 	LLMConfig              *LLMConfig        `json:"llm,omitempty"`
 	DefaultPrompt          string            `json:"default_prompt,omitempty"`
 	EgressAllow            []string          `json:"egress_allow,omitempty"`
+	ActivityTimeout        string            `json:"activity_timeout,omitempty"` // e.g. "30m"; overrides the role default
+	CeilingTimeout         string            `json:"ceiling_timeout,omitempty"`  // e.g. "4h"; wall-clock limit
 	Deleted                bool              `json:"-"` // runtime-only, not persisted
 }
 

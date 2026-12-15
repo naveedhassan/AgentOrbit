@@ -101,6 +101,7 @@ func main() {
 	}
 
 	workstreams.SetLauncher(orch, templates)
+	workstreams.RecoverWakes()
 
 	var mcpProxy *internal.MCPProxy
 	if credStore != nil {

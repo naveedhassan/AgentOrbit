@@ -157,6 +157,28 @@ func (c *OpenCodeClient) SendMessage(ctx context.Context, addr, sessionID, promp
 	return json.RawMessage(data), nil
 }
 
+// PromptAsync posts the prompt to /session/{id}/prompt_async, which accepts it
+// (204) and returns without waiting for the agent.
+func (c *OpenCodeClient) PromptAsync(ctx context.Context, addr, sessionID, prompt string) error {
+	url := fmt.Sprintf("http://%s/session/%s/prompt_async", addr, sessionID)
+	body, _ := json.Marshal(SendMessageRequest{
+		Parts: []MessagePart{{Type: "text", Text: prompt}},
+	})
+	resp, err := c.doRequest(ctx, "POST", url, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("prompt async: %w", err)
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed:
+		return ErrPromptAsyncUnsupported
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		return nil
+	}
+	data, _ := io.ReadAll(resp.Body)
+	return fmt.Errorf("prompt async: status %d: %s", resp.StatusCode, string(data))
+}
+
 type SessionMessagesResponse struct {
 	Info  MessageInfo     `json:"info"`
 	Parts []MessagePart   `json:"parts"`
@@ -215,11 +237,11 @@ func (c *OpenCodeClient) SubscribeEvents(ctx context.Context, addr string, gateC
 		return fmt.Errorf("sse: status %d", resp.StatusCode)
 	}
 
-	go c.readSSEEvents(ctx, resp.Body, gateCh, idleCh)
+	go c.readSSEEvents(ctx, resp.Body, gateCh, idleCh, activityHookFrom(ctx))
 	return nil
 }
 
-func (c *OpenCodeClient) readSSEEvents(ctx context.Context, body io.ReadCloser, gateCh chan<- *PermissionEvent, idleCh chan<- struct{}) {
+func (c *OpenCodeClient) readSSEEvents(ctx context.Context, body io.ReadCloser, gateCh chan<- *PermissionEvent, idleCh chan<- struct{}, onActivity func()) {
 	defer body.Close()
 
 	scanner := bufio.NewScanner(body)
@@ -241,6 +263,9 @@ func (c *OpenCodeClient) readSSEEvents(ctx context.Context, body io.ReadCloser, 
 		} else if strings.HasPrefix(line, "data: ") {
 			dataBuf.WriteString(strings.TrimPrefix(line, "data: "))
 		} else if line == "" {
+			if onActivity != nil && (eventType != "" || dataBuf.Len() > 0) {
+				onActivity()
+			}
 			switch eventType {
 			case "permission.updated", "permission.replied":
 				var event PermissionEvent
