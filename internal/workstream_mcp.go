@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // WorkstreamMCP is the built-in `orchestrator` MCP service: the tools a lead
@@ -12,8 +13,12 @@ import (
 // comes from the execution running in the calling sandbox, never from the
 // request.
 type WorkstreamMCP struct {
-	ws *WorkstreamManager
+	ws  *WorkstreamManager
+	prs PROpener // nil: open_pr reports that GitHub is not configured
 }
+
+// SetPROpener enables the open_pr tool.
+func (m *WorkstreamMCP) SetPROpener(p PROpener) { m.prs = p }
 
 func NewWorkstreamMCP(ws *WorkstreamManager) *WorkstreamMCP { return &WorkstreamMCP{ws: ws} }
 
@@ -38,6 +43,8 @@ func (m *WorkstreamMCP) Tools() []ToolSpec {
 			schema(`{"question":{"type":"string"}}`, "question"), leadWorker},
 		{"report_status", "Tell the lead how your task is going: kind is progress, blocked or done. Report done once, when the work is finished and any PR is open; then end your turn.",
 			schema(`{"kind":{"type":"string","enum":["progress","blocked","done"]},"summary":{"type":"string"}}`, "kind", "summary"), workerOnly},
+		{"open_pr", "Open a pull request for your task from the branch you pushed through the git proxy (ws-<workstream id>/<task id>). The orchestrator holds the GitHub token. Returns the PR url and stores it on the task.",
+			schema(`{"task_id":{"type":"string","description":"Your task id; defaults to your own task"},"title":{"type":"string"},"body":{"type":"string"}}`, "title"), workerOnly},
 	}
 }
 
@@ -144,6 +151,8 @@ func (m *WorkstreamMCP) Call(ctx context.Context, sb *Sandbox, tool string, raw 
 			return nil, err
 		}
 		return map[string]any{"reported": a.Kind, "task_id": taskID}, nil
+	case "open_pr":
+		return m.openPR(ctx, wsID, execID, taskID, raw)
 	case "start_worker":
 		if a.TaskID == "" {
 			return nil, errors.New("task_id is required")
@@ -155,4 +164,57 @@ func (m *WorkstreamMCP) Call(ctx context.Context, sb *Sandbox, tool string, raw 
 		return map[string]any{"execution_id": ex.ID, "task_id": a.TaskID, "template": ex.TemplateID, "state": StateQueued}, nil
 	}
 	return nil, fmt.Errorf("unknown tool %q", tool)
+}
+
+// openPR opens a PR from the worker's own task branch and stores its URL on the
+// task. The branch name is derived from the workstream and the worker's task,
+// never taken from the arguments, so a worker cannot open a PR from another
+// branch. A task that already has a PR returns it.
+func (m *WorkstreamMCP) openPR(ctx context.Context, wsID, execID, ownTask string, raw json.RawMessage) (any, error) {
+	var a struct {
+		TaskID string `json:"task_id"`
+		Title  string `json:"title"`
+		Body   string `json:"body"`
+	}
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+	if ownTask == "" {
+		return nil, errors.New("this worker has no task")
+	}
+	if a.TaskID != "" && a.TaskID != ownTask {
+		return nil, fmt.Errorf("open_pr is only for your own task %s", ownTask)
+	}
+	if strings.TrimSpace(a.Title) == "" {
+		return nil, errors.New("title is required")
+	}
+	if m.prs == nil {
+		return nil, errors.New("GitHub is not configured")
+	}
+	t, err := m.ws.GetTask(wsID, ownTask)
+	if err != nil {
+		return nil, err
+	}
+	if t.PRURL != "" {
+		return map[string]any{"task_id": ownTask, "pr_url": t.PRURL, "existing": true}, nil
+	}
+	ws, err := m.ws.store.GetWorkstream(wsID)
+	if err != nil || ws == nil {
+		return nil, ErrWorkstreamNotFound
+	}
+	repo, err := ParseGitRepo(ws.RepoURL)
+	if err != nil {
+		return nil, err
+	}
+	head := TaskBranch(wsID, ownTask)
+	prURL, err := m.prs.OpenPR(ctx, repo, head, a.Title, a.Body)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := m.ws.UpdateTask(wsID, ownTask, TaskUpdate{PRURL: &prURL}); err != nil {
+		return nil, err
+	}
+	return map[string]any{"task_id": ownTask, "pr_url": prURL, "branch": head}, nil
 }

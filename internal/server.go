@@ -78,6 +78,7 @@ type Server struct {
 	manager        *Manager
 	broker         *SSEBroker
 	mcpProxy       *MCPProxy
+	gitProxy       *GitProxy
 	llmProxy       *LLMProxy
 	redactEngine   *RedactionEngine
 	pool           *PoolManager
@@ -106,6 +107,12 @@ func NewServer(cfg *Config, store *Store, orch *Orchestrator, tmpls *TemplateReg
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetGitProxy enables /git-proxy/; call before the first request.
+func (s *Server) SetGitProxy(p *GitProxy) {
+	s.gitProxy = p
+	s.mux.Handle("/git-proxy/", p)
 }
 
 func (s *Server) registerRoutes() {
@@ -169,6 +176,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// of the Host header (sandboxes call http://orchestrator:8080/...).
 	if strings.HasPrefix(r.URL.Path, "/mcp-proxy/") ||
 		strings.HasPrefix(r.URL.Path, "/llm-proxy/") ||
+		strings.HasPrefix(r.URL.Path, "/git-proxy/") ||
 		strings.HasPrefix(r.URL.Path, "/hooks/") {
 		s.mux.ServeHTTP(w, r)
 		return

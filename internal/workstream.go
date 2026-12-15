@@ -29,6 +29,7 @@ type WorkstreamManager struct {
 	dataRoot   string
 	workerCap  int
 	maxAttempt int
+	gitBase    string // orchestrator URL as seen from a sandbox; the git proxy lives under it
 
 	launcher  ExecutionLauncher // nil until SetLauncher: no lead or worker is started
 	templates *TemplateRegistry
@@ -57,6 +58,7 @@ func NewWorkstreamManager(store *Store, cfg *Config) *WorkstreamManager {
 		dataRoot:   cfg.DataRoot,
 		workerCap:  wc,
 		maxAttempt: cfg.MaxAttempts,
+		gitBase:    strings.TrimRight(cfg.OrchestratorInternalURL, "/"),
 		subs:       map[string]map[chan WorkstreamChange]struct{}{},
 		clock:      realClock{},
 		debounce:   DefaultWakeDebounce,
@@ -509,6 +511,17 @@ func leadPrompt(ws *Workstream) string {
 	return b.String()
 }
 
+// gitInstructions tells a worker how to reach the repo: only through the git
+// proxy, pushing only its own branch.
+func (w *WorkstreamManager) gitInstructions(ws *Workstream, t *Task) string {
+	repo, err := ParseGitRepo(ws.RepoURL)
+	if err != nil || w.gitBase == "" {
+		return ""
+	}
+	return fmt.Sprintf("\n\nGit: clone %s/git-proxy/%s/%s/%s (no credentials needed), work on a branch named %s, push it with `git push origin %s`, then call open_pr. Pushes to any other branch are refused.",
+		w.gitBase, ws.ID, repo.Owner, repo.Name, TaskBranch(ws.ID, t.ID), TaskBranch(ws.ID, t.ID))
+}
+
 func workerPrompt(ws *Workstream, t *Task, brief string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are the worker for %s: %s\n\nBrief from the lead:\n%s\n", t.ID, t.Title, strings.TrimSpace(brief))
@@ -566,7 +579,7 @@ func (w *WorkstreamManager) StartWorker(wsID, taskID, brief, templateID string) 
 	if t.Status != TaskTodo {
 		return nil, fmt.Errorf("%s is %s; only a todo task can get a worker", t.ID, t.Status)
 	}
-	ex, err := w.newExecution(ws, templateID, workerPrompt(ws, t, brief))
+	ex, err := w.newExecution(ws, templateID, workerPrompt(ws, t, brief)+w.gitInstructions(ws, t))
 	if err != nil {
 		return nil, err
 	}

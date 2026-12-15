@@ -106,7 +106,9 @@ func main() {
 	var mcpProxy *internal.MCPProxy
 	if credStore != nil {
 		mcpProxy = internal.NewMCPProxy(credStore, store, redactEngine, cfg)
-		mcpProxy.RegisterBuiltin("orchestrator", internal.NewWorkstreamMCP(workstreams))
+		orchMCP := internal.NewWorkstreamMCP(workstreams)
+		orchMCP.SetPROpener(internal.NewGitHubClient(credStore, cfg.GitHubAPIURL))
+		mcpProxy.RegisterBuiltin("orchestrator", orchMCP)
 	} else {
 		log.Printf("workstreams: CREDENTIAL_MASTER_KEY unset, the orchestrator MCP service is unavailable")
 	}
@@ -161,6 +163,9 @@ func main() {
 
 	srv := internal.NewServer(cfg, store, orch, templates, mgr, broker, mcpProxy, llmProxy, redactEngine, poolManager, webhookHandler, chatRelay)
 	srv.SetWorkstreams(workstreams)
+	if credStore != nil {
+		srv.SetGitProxy(internal.NewGitProxy(store, credStore, cfg.GitHubBaseURL))
+	}
 
 	httpServer := &http.Server{
 		Addr:    cfg.ListenAddr,

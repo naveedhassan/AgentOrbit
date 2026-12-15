@@ -47,6 +47,8 @@ type Config struct {
 	SessionRetention         string
 	PoolAcquireTimeout       time.Duration
 	OrchestratorInternalURL  string
+	GitHubBaseURL            string   // git host the git proxy forwards to
+	GitHubAPIURL             string   // GitHub REST API base used by open_pr
 	EgressProxyAddr          string   // listen address of the CONNECT proxy; empty disables it
 	EgressProxyURL           string   // proxy URL as seen from inside a sandbox
 	EgressDefaultAllow       []string // domains allowed for every template
@@ -101,6 +103,8 @@ func LoadConfig() (*Config, error) {
 		SessionRetention:         getEnv("SESSION_RETENTION", "720h"),
 		PoolAcquireTimeout:      5 * time.Second,
 		OrchestratorInternalURL: getEnv("ORCHESTRATOR_INTERNAL_URL", "http://orchestrator:8080"),
+		GitHubBaseURL:          getEnv("GITHUB_BASE_URL", "https://github.com"),
+		GitHubAPIURL:           getEnv("GITHUB_API_URL", "https://api.github.com"),
 		EgressProxyAddr:         getEnv("EGRESS_PROXY_ADDR", ":3128"),
 		EgressProxyURL:          getEnv("EGRESS_PROXY_URL", "http://orchestrator:3128"),
 		EgressDefaultAllow:      splitList(os.Getenv("EGRESS_DEFAULT_ALLOW")),
