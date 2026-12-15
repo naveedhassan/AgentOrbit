@@ -120,9 +120,9 @@ func TestHandlePermissionGateParksExecutionFor24h(t *testing.T) {
 	}
 }
 
-func TestProvisionGateParksThenApproveResendsWholePrompt(t *testing.T) {
-	// KNOWN BUG (base fix 2): after approval the orchestrator re-sends the
-	// original prompt instead of a short "approved" message. Phase 3 changes this.
+func TestApproveSendsShortApprovedMessageNotWholePrompt(t *testing.T) {
+	// Regression (base fix 2): after approval the agent gets a short
+	// "approved" message, not the original prompt again.
 	e := newTestEnv(t)
 	e.agent.gate = gateEvent("perm-3", "bash")
 	block := make(chan struct{})
@@ -155,8 +155,11 @@ func TestProvisionGateParksThenApproveResendsWholePrompt(t *testing.T) {
 	e.o.ContinueAfterGate(context.Background(), parked)
 
 	prompts := e.agent.sentPrompts()
-	if len(prompts) != 2 || prompts[1] != "do the thing" {
-		t.Errorf("prompts = %v; characterization expects the original prompt re-sent", prompts)
+	if len(prompts) != 2 || prompts[1] != approvedResumeMessage {
+		t.Errorf("prompts = %v; want the short approved message as the second prompt", prompts)
+	}
+	if strings.Contains(prompts[1], "do the thing") {
+		t.Errorf("approve message must not repeat the original prompt: %q", prompts[1])
 	}
 	if got := e.get(t, ex.ID).State; got != StateCompleted {
 		t.Errorf("state after approve = %s", got)

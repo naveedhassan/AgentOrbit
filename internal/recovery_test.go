@@ -45,19 +45,21 @@ func TestRecoverExecutionByState(t *testing.T) {
 			want: StateQueued,
 		},
 		{
-			// KNOWN BUG: recoverProvisioning deletes the sandbox row, then the requeue
-			// transition rewrites sandbox_id with the deleted id (opts cannot clear it),
-			// which violates the foreign key. The error is dropped, so the execution
-			// stays in executing until the 15 minute timeout sweeps it.
-			name: "executing whose container is gone is NOT requeued (FK bug)", state: StateExecuting,
+			// Regression: recoverProvisioning deletes the sandbox row, so the requeue
+			// must clear sandbox_id instead of rewriting the deleted id (FK violation).
+			name: "executing whose container is gone is requeued without the dead sandbox", state: StateExecuting,
 			setup: func(t *testing.T, e *testEnv, ex *Execution) {
 				sb := e.newSandbox(t, ex, "10.9.0.1")
 				e.setState(t, ex, StateExecuting, map[string]any{"sandbox_id": sb.ID, "session_id": "ses-1"})
 			},
-			want: StateExecuting,
+			want: StateQueued,
 			check: func(t *testing.T, e *testEnv, ex *Execution) {
 				if sbs, _ := e.store.ListSandboxes(); len(sbs) != 0 {
 					t.Errorf("sandbox row should have been deleted, got %d", len(sbs))
+				}
+				got := e.get(t, ex.ID)
+				if got.SandboxID != "" || got.SessionID != "" {
+					t.Errorf("sandbox_id=%q session_id=%q, want both cleared", got.SandboxID, got.SessionID)
 				}
 			},
 		},

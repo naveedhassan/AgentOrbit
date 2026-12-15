@@ -79,10 +79,13 @@ func (o *Orchestrator) recoverProvisioning(ctx context.Context, ex *Execution) {
 			o.store.DeleteSandbox(sb.ID)
 		}
 	}
-	o.transition(ex, StateQueued, "recovery: re-provision", &Execution{
-		SandboxID: "",
-		SessionID: "",
-	})
+	// transition ignores empty opts, so clear the in-memory ids here: the row
+	// they pointed at is gone and writing them back violates the foreign key.
+	ex.SandboxID = ""
+	ex.SessionID = ""
+	if err := o.transition(ex, StateQueued, "recovery: re-provision", nil); err != nil {
+		log.Printf("recovery: exec %s requeue: %v", ex.ID, err)
+	}
 }
 
 func (o *Orchestrator) recoverExecuting(ctx context.Context, ex *Execution) {
@@ -189,7 +192,7 @@ func (o *Orchestrator) resumePolling(ctx context.Context, ex *Execution, oc Agen
 				raw, _ := json.Marshal(output)
 				chatLog, _ := json.Marshal(normalizeChatLog(msgs))
 
-				artifacts := o.collectArtifacts(ex.SandboxID)
+				artifacts := o.collectArtifacts(ex.ID)
 
 				o.transition(ex, StateCollecting, "recovery: agent finished", &Execution{
 					Output:  raw,
@@ -207,7 +210,7 @@ func (o *Orchestrator) resumePolling(ctx context.Context, ex *Execution, oc Agen
 }
 
 func (o *Orchestrator) recoverCollecting(ctx context.Context, ex *Execution) {
-	artifacts := o.collectArtifacts(ex.SandboxID)
+	artifacts := o.collectArtifacts(ex.ID)
 	o.transition(ex, StateDelivering, "recovery: collect artifacts", &Execution{
 		Artifacts: artifacts,
 	})

@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -68,7 +69,9 @@ type WebhookHandler struct {
 	store     *Store
 	orch      *Orchestrator
 	registry  *TemplateRegistry
+	mu        sync.RWMutex
 	verifiers map[string]Verifier
+	secretKey []byte
 }
 
 func NewWebhookHandler(store *Store, orch *Orchestrator, registry *TemplateRegistry) *WebhookHandler {
@@ -81,7 +84,66 @@ func NewWebhookHandler(store *Store, orch *Orchestrator, registry *TemplateRegis
 }
 
 func (h *WebhookHandler) RegisterVerifier(source string, v Verifier) {
+	h.mu.Lock()
 	h.verifiers[source] = v
+	h.mu.Unlock()
+}
+
+// SetSecretKey sets the key (the credential master key) that encrypts webhook
+// secrets at rest.
+func (h *WebhookHandler) SetSecretKey(key []byte) {
+	h.mu.Lock()
+	h.secretKey = key
+	h.mu.Unlock()
+}
+
+// SealSecret encrypts a webhook secret for storage in triggers.webhook_secret.
+func (h *WebhookHandler) SealSecret(secret []byte) ([]byte, error) {
+	h.mu.RLock()
+	key := h.secretKey
+	h.mu.RUnlock()
+	if len(key) == 0 {
+		return nil, fmt.Errorf("CREDENTIAL_MASTER_KEY is not configured; webhook secrets cannot be stored")
+	}
+	return EncryptToken(secret, key)
+}
+
+// LoadSecrets re-registers an HMAC verifier for every stored trigger secret.
+// Sources whose secret cannot be decrypted get no verifier and are refused by
+// verifySignature.
+func (h *WebhookHandler) LoadSecrets() error {
+	h.mu.RLock()
+	key := h.secretKey
+	h.mu.RUnlock()
+	triggers, err := h.store.ListTriggers()
+	if err != nil {
+		return err
+	}
+	// ListTriggers is newest first; the newest secret per source wins, as it
+	// did when registered at creation time.
+	secrets := make(map[string][]byte)
+	for _, t := range triggers {
+		if len(t.WebhookSecret) == 0 {
+			continue
+		}
+		if _, done := secrets[t.Source]; done {
+			continue
+		}
+		plain, err := DecryptToken(t.WebhookSecret, key)
+		if err != nil {
+			log.Printf("webhook: trigger %s secret cannot be decrypted, source %q will refuse requests: %v", t.ID, t.Source, err)
+			secrets[t.Source] = nil
+			continue
+		}
+		secrets[t.Source] = plain
+	}
+	for source, secret := range secrets {
+		if secret == nil {
+			continue
+		}
+		h.RegisterVerifier(source, NewHMACVerifier(map[string][]byte{source: secret}))
+	}
+	return nil
 }
 
 func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -164,8 +226,21 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *WebhookHandler) verifySignature(source string, body []byte, r *http.Request) error {
+	h.mu.RLock()
 	verifier, ok := h.verifiers[source]
+	h.mu.RUnlock()
 	if !ok {
+		// No verifier is only acceptable if no trigger for this source has a
+		// secret; otherwise a lost verifier would silently open the endpoint.
+		triggers, err := h.store.ListTriggersBySource(source)
+		if err != nil {
+			return fmt.Errorf("check source secrets: %w", err)
+		}
+		for _, t := range triggers {
+			if len(t.WebhookSecret) > 0 {
+				return fmt.Errorf("source %s has a secret but no verifier", source)
+			}
+		}
 		return nil
 	}
 

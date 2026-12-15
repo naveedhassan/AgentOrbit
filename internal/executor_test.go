@@ -157,9 +157,9 @@ func TestProvisionInvokeWithNoParamsParksAsChat(t *testing.T) {
 	}
 }
 
-func TestProvisionArtifactPathMismatchBug(t *testing.T) {
-	// KNOWN BUG (research 1.5): files are mounted/written under artifacts/<exec id>
-	// but collectArtifacts looks under artifacts/<sandbox id>. Phase 3 flips this.
+func TestProvisionCollectsArtifactsFromExecutionDir(t *testing.T) {
+	// Regression (research 1.5): files are mounted/written under artifacts/<exec id>,
+	// so collectArtifacts must look there and not under artifacts/<sandbox id>.
 	e := newTestEnv(t)
 	e.agent.messages = []SessionMessagesResponse{userMsg("x"), assistantReply("done")}
 	ex := e.newExec(t, "auto", StateQueued)
@@ -178,11 +178,9 @@ func TestProvisionArtifactPathMismatchBug(t *testing.T) {
 	if got.State != StateCompleted {
 		t.Fatalf("state = %s", got.State)
 	}
-	if len(got.Artifacts) != 0 {
-		t.Errorf("artifacts = %v; characterization expects none because of the path mismatch", got.Artifacts)
-	}
-	if arts := e.o.collectArtifacts(ex.ID); len(arts) != 1 {
-		t.Errorf("collectArtifacts(execID) = %v, want the file", arts)
+	want := filepath.Join(dir, "report.txt")
+	if len(got.Artifacts) != 1 || got.Artifacts[0] != want {
+		t.Errorf("artifacts = %v, want [%s]", got.Artifacts, want)
 	}
 }
 

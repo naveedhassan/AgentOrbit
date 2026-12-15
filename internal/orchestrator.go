@@ -474,14 +474,16 @@ func (o *Orchestrator) buildPrompt(ex *Execution) string {
 	return "Execute the task."
 }
 
-func (o *Orchestrator) collectArtifacts(sandboxID string) []string {
-	entries, err := os.ReadDir(o.cfg.DataRoot + "/artifacts/" + sandboxID)
+// collectArtifacts lists the files under artifacts/<execution id>, the directory
+// the container's /home/agent/output is mounted from.
+func (o *Orchestrator) collectArtifacts(execID string) []string {
+	entries, err := os.ReadDir(o.cfg.DataRoot + "/artifacts/" + execID)
 	if err != nil {
 		return nil
 	}
 	var result []string
 	for _, e := range entries {
-		result = append(result, filepath.Join(o.cfg.DataRoot, "artifacts", sandboxID, e.Name()))
+		result = append(result, filepath.Join(o.cfg.DataRoot, "artifacts", execID, e.Name()))
 	}
 	return result
 }
@@ -830,7 +832,7 @@ func (o *Orchestrator) completeExecution(ctx context.Context, ex *Execution, oc 
 		return
 	}
 
-	artifacts := o.collectArtifacts(ex.SandboxID)
+	artifacts := o.collectArtifacts(ex.ID)
 	output, chatLog := o.collectOutput(ctx, oc, addr, ex.SessionID, resp, ex)
 
 	confidence, classification := ExtractConfidence(output)
@@ -951,6 +953,10 @@ func (o *Orchestrator) completeExecution(ctx context.Context, ex *Execution, oc 
 	o.cleanupContainer(ex)
 }
 
+// approvedResumeMessage is sent to the agent after the operator approves a gate.
+// The session already holds the original prompt.
+const approvedResumeMessage = "The operator approved the pending tool request. Continue the task from where you stopped."
+
 func (o *Orchestrator) ContinueAfterGate(ctx context.Context, ex *Execution) {
 	sb, err := o.store.GetSandbox(ex.SandboxID)
 	if err != nil || sb == nil {
@@ -966,8 +972,7 @@ func (o *Orchestrator) ContinueAfterGate(ctx context.Context, ex *Execution) {
 		return
 	}
 
-	prompt := o.buildPrompt(ex)
-	resp, err := o.runAgentWithGates(ctx, oc, containerAddr, ex.SessionID, prompt, ex)
+	resp, err := o.runAgentWithGates(ctx, oc, containerAddr, ex.SessionID, approvedResumeMessage, ex)
 	if err != nil {
 		var gateErr *GateError
 		if errors.As(err, &gateErr) {

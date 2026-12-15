@@ -67,9 +67,11 @@ func main() {
 	orch := internal.NewOrchestrator(store, mgr, oc, templates, cfg, broker, poolManager, deliveryAdapters, chatRelay)
 
 	var credStore internal.CredentialStore
+	var credKey []byte
 	if rawKey := cfg.CredentialMasterKey; rawKey != "" {
 		key, err := hex.DecodeString(rawKey)
 		if err == nil {
+			credKey = key
 			credStore = internal.NewSQLiteCredentialStore(store.DB(), key)
 		}
 	}
@@ -109,6 +111,12 @@ func main() {
 	defer watcher.Stop()
 
 	webhookHandler := internal.NewWebhookHandler(store, orch, templates)
+	if credKey != nil {
+		webhookHandler.SetSecretKey(credKey)
+	}
+	if err := webhookHandler.LoadSecrets(); err != nil {
+		log.Printf("webhook: load secrets: %v", err)
+	}
 
 	ctx := context.Background()
 	go func() {

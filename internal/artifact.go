@@ -24,6 +24,20 @@ func pathTraversalSafe(base, requested string) bool {
 	return strings.HasPrefix(absPath, absBase)
 }
 
+// sandboxArtifactDir maps a sandbox to the artifacts/<execution id> directory
+// its container's output mount points at. With no execution it returns a path
+// that cannot exist.
+func (s *Server) sandboxArtifactDir(sandboxID string) string {
+	var execID string
+	err := s.store.DB().QueryRow(
+		`SELECT id FROM executions WHERE sandbox_id = ? ORDER BY created_at DESC LIMIT 1`, sandboxID,
+	).Scan(&execID)
+	if err != nil {
+		execID = "_no_execution_for_" + sandboxID
+	}
+	return s.cfg.DataRoot + "/artifacts/" + execID
+}
+
 func (s *Server) handleArtifactList(w http.ResponseWriter, r *http.Request, sandboxID string) {
 	if r.Method != "GET" {
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -40,7 +54,7 @@ func (s *Server) handleArtifactList(w http.ResponseWriter, r *http.Request, sand
 		return
 	}
 
-	artifactDir := s.cfg.DataRoot + "/artifacts/" + sandboxID
+	artifactDir := s.sandboxArtifactDir(sandboxID)
 	entries, err := os.ReadDir(artifactDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -91,7 +105,7 @@ func (s *Server) handleArtifactDownload(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	artifactDir := s.cfg.DataRoot + "/artifacts/" + sandboxID
+	artifactDir := s.sandboxArtifactDir(sandboxID)
 	if !pathTraversalSafe(artifactDir, fileName) {
 		writeJSONError(w, "Forbidden", http.StatusForbidden)
 		return
@@ -132,10 +146,12 @@ func (s *Server) handleArtifactDownload(w http.ResponseWriter, r *http.Request, 
 
 func processArtifactGC(store *Store, cfg *Config, templates *TemplateRegistry) {
 	cleanupSessionDirectories(store, cfg)
+	// Sandbox rows are deleted when an execution ends, so expiry is judged on the
+	// execution, whose ID names the artifacts directory.
 	rows, err := store.DB().Query(
-		`SELECT s.id, s.template_id, s.last_active
-		 FROM sandboxes s
-		 WHERE s.status IN ('running', 'idle', 'stopped')`,
+		`SELECT id, template_id, updated_at
+		 FROM executions
+		 WHERE state IN ('completed', 'failed', 'rejected', 'dead_letter')`,
 	)
 	if err != nil {
 		log.Printf("artifact gc: query: %v", err)
@@ -144,13 +160,13 @@ func processArtifactGC(store *Store, cfg *Config, templates *TemplateRegistry) {
 	defer rows.Close()
 
 	for rows.Next() {
-		var id, templateID, lastActive string
-		if err := rows.Scan(&id, &templateID, &lastActive); err != nil {
+		var id, templateID, updatedAt string
+		if err := rows.Scan(&id, &templateID, &updatedAt); err != nil {
 			log.Printf("artifact gc: scan: %v", err)
 			continue
 		}
 
-		lastActiveTime, err := time.Parse(time.RFC3339, lastActive)
+		updatedTime, err := time.Parse(time.RFC3339, updatedAt)
 		if err != nil {
 			continue
 		}
@@ -169,20 +185,23 @@ func processArtifactGC(store *Store, cfg *Config, templates *TemplateRegistry) {
 
 		retention, err := time.ParseDuration(retentionStr)
 		if err != nil {
-			log.Printf("artifact gc: invalid retention %q for sandbox %s: %v", retentionStr, id, err)
+			log.Printf("artifact gc: invalid retention %q for execution %s: %v", retentionStr, id, err)
 			continue
 		}
 
-		if now().Sub(lastActiveTime) < retention {
+		if now().Sub(updatedTime) < retention {
 			continue
 		}
 
 		artifactDir := cfg.DataRoot + "/artifacts/" + id
+		if _, err := os.Stat(artifactDir); err != nil {
+			continue
+		}
 		if err := os.RemoveAll(artifactDir); err != nil {
 			log.Printf("artifact gc: remove %s: %v", artifactDir, err)
 			continue
 		}
-		log.Printf("artifact gc: removed expired artifacts for sandbox %s (retention=%s)", id, retentionStr)
+		log.Printf("artifact gc: removed expired artifacts for execution %s (retention=%s)", id, retentionStr)
 	}
 }
 

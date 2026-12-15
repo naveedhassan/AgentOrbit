@@ -51,7 +51,12 @@ func (s *Server) handleCreateTrigger(w http.ResponseWriter, r *http.Request) {
 
 	var secretBytes []byte
 	if req.Secret != "" {
-		secretBytes = []byte(req.Secret)
+		sealed, err := s.webhookHandler.SealSecret([]byte(req.Secret))
+		if err != nil {
+			writeJSONError(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		secretBytes = sealed
 	}
 
 	now := now()
@@ -177,7 +182,12 @@ func (s *Server) handleUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 		existing.EventFilter = string(b)
 	}
 	if req.Secret != "" {
-		existing.WebhookSecret = []byte(req.Secret)
+		sealed, err := s.webhookHandler.SealSecret([]byte(req.Secret))
+		if err != nil {
+			writeJSONError(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		existing.WebhookSecret = sealed
 	}
 	if req.ParamExtractors != nil {
 		b, _ := json.Marshal(req.ParamExtractors)
