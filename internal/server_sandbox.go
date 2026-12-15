@@ -13,7 +13,7 @@ func (s *Server) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sandboxes, err := s.store.ListSandboxes()
+	sandboxes, err := s.store.ListSandboxes(userFrom(r))
 	if err != nil {
 		log.Printf("list sandboxes: %v", err)
 		writeJSONError(w, "Internal error", http.StatusInternalServerError)
@@ -60,14 +60,8 @@ func (s *Server) handleDestroySandbox(w http.ResponseWriter, r *http.Request, sa
 		return
 	}
 
-	sb, err := s.store.GetSandbox(sandboxID)
-	if err != nil {
-		log.Printf("get sandbox %s: %v", sandboxID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if sb == nil {
-		writeJSONError(w, "Sandbox not found", http.StatusNotFound)
+	sb, ok := s.loadSandbox(w, r, sandboxID)
+	if !ok {
 		return
 	}
 
@@ -98,6 +92,10 @@ func (s *Server) handleDestroyContainerByName(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if u := userFrom(r); u == nil || !u.IsAdmin {
+		writeJSONError(w, "Forbidden", http.StatusForbidden)
+		return
+	}
 	if err := s.manager.ForceRemoveContainer(containerName); err != nil {
 		log.Printf("destroy container %s: %v", containerName, err)
 		writeJSONError(w, fmt.Sprintf("Failed to destroy container: %v", err), http.StatusInternalServerError)
@@ -112,14 +110,8 @@ func (s *Server) handlePauseSandbox(w http.ResponseWriter, r *http.Request, sand
 		return
 	}
 
-	sb, err := s.store.GetSandbox(sandboxID)
-	if err != nil {
-		log.Printf("get sandbox %s: %v", sandboxID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if sb == nil {
-		writeJSONError(w, "Sandbox not found", http.StatusNotFound)
+	sb, ok := s.loadSandbox(w, r, sandboxID)
+	if !ok {
 		return
 	}
 	if sb.ContainerID == "" {
@@ -149,14 +141,8 @@ func (s *Server) handleResumeSandbox(w http.ResponseWriter, r *http.Request, san
 		return
 	}
 
-	sb, err := s.store.GetSandbox(sandboxID)
-	if err != nil {
-		log.Printf("get sandbox %s: %v", sandboxID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if sb == nil {
-		writeJSONError(w, "Sandbox not found", http.StatusNotFound)
+	sb, ok := s.loadSandbox(w, r, sandboxID)
+	if !ok {
 		return
 	}
 	if sb.ContainerID == "" {

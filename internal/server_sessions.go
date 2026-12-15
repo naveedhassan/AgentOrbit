@@ -34,7 +34,7 @@ func (s *Server) handleExploreSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sandboxURL, password, sessionID, err := s.orchestrator.CreateSandboxSession(req.TemplateID, "explore-"+req.TemplateID, req.Params)
+	sandboxURL, password, sessionID, err := s.orchestrator.CreateSandboxSession(userFrom(r).ID, req.TemplateID, "explore-"+req.TemplateID, req.Params)
 	if err != nil {
 		log.Printf("explore session: %v", err)
 		writeJSONError(w, "Failed to create session", http.StatusInternalServerError)
@@ -114,7 +114,7 @@ func (s *Server) handleAssistSession(w http.ResponseWriter, r *http.Request) {
 
 	if poolFallback {
 		var err error
-		sandboxURL, password, sessionID, err = s.orchestrator.CreateSandboxSession(req.TemplateID, "assist-"+req.TemplateID, req.CaseContext)
+		sandboxURL, password, sessionID, err = s.orchestrator.CreateSandboxSession(userFrom(r).ID, req.TemplateID, "assist-"+req.TemplateID, req.CaseContext)
 		if err != nil {
 			log.Printf("assist session (fallback): %v", err)
 			writeJSONError(w, "Failed to create session", http.StatusInternalServerError)
@@ -140,14 +140,8 @@ func (s *Server) handleTakeover(w http.ResponseWriter, r *http.Request, execID s
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("takeover %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 

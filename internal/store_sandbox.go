@@ -112,10 +112,12 @@ func (s *Store) DeleteSandbox(id string) error {
 	return err
 }
 
-func (s *Store) ListSandboxes() ([]*Sandbox, error) {
+// ListSandboxes returns the sandboxes visible to u (all when u is nil).
+func (s *Store) ListSandboxes(u *User) ([]*Sandbox, error) {
+	where, args := ownerClause(u, "user_id")
 	rows, err := s.db.Query(
 		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at
-		 FROM sandboxes ORDER BY created_at DESC`,
+		 FROM sandboxes WHERE `+where+` ORDER BY created_at DESC`, args...,
 	)
 	return s.listSandboxRows(rows, err)
 }
@@ -133,4 +135,21 @@ func (s *Store) ResolveSandboxFromRequest(r *http.Request) (*Sandbox, error) {
 		return nil, fmt.Errorf("extract remote addr: %w", err)
 	}
 	return s.GetSandboxByContainerIP(host)
+}
+
+// UserCanAccessSandbox allows the owner, and for ownerless sandboxes (pool
+// containers) any user who has an execution on that sandbox, or an admin.
+func (s *Store) UserCanAccessSandbox(u *User, sb *Sandbox) bool {
+	if u == nil || sb == nil {
+		return false
+	}
+	if sb.UserID != "" {
+		return sb.UserID == u.ID
+	}
+	if u.IsAdmin {
+		return true
+	}
+	var n int
+	s.db.QueryRow(`SELECT COUNT(*) FROM executions WHERE sandbox_id = ? AND user_id = ?`, sb.ID, u.ID).Scan(&n)
+	return n > 0
 }

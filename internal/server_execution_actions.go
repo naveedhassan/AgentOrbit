@@ -16,14 +16,8 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, execID st
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("get execution %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateAwaitingApproval {
@@ -113,14 +107,8 @@ func (s *Server) handleApproveWithEdit(w http.ResponseWriter, r *http.Request, e
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("get execution %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateAwaitingApproval {
@@ -179,14 +167,8 @@ func (s *Server) handleReject(w http.ResponseWriter, r *http.Request, execID str
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("get execution %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateAwaitingApproval {
@@ -219,14 +201,8 @@ func (s *Server) handleReinvestigate(w http.ResponseWriter, r *http.Request, exe
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("get execution %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateAwaitingApproval {
@@ -252,14 +228,8 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request, execID strin
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("stop %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateExecuting {
@@ -295,14 +265,8 @@ func (s *Server) handleSteer(w http.ResponseWriter, r *http.Request, execID stri
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("steer %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateExecuting {
@@ -341,7 +305,7 @@ func (s *Server) handlePendingExecutions(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	execs, err := s.store.GetByState(StateAwaitingApproval, "")
+	execs, err := s.store.GetByStateFor(userFrom(r), StateAwaitingApproval, "")
 	if err != nil {
 		log.Printf("list pending: %v", err)
 		writeJSONError(w, "Internal error", http.StatusInternalServerError)
@@ -384,7 +348,7 @@ func (s *Server) handleDeadLetters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	execs, err := s.store.GetByState(StateDeadLetter, "")
+	execs, err := s.store.GetByStateFor(userFrom(r), StateDeadLetter, "")
 	if err != nil {
 		log.Printf("list dead letters: %v", err)
 		writeJSONError(w, "Internal error", http.StatusInternalServerError)
@@ -446,14 +410,8 @@ func (s *Server) handleRetryDeadLetter(w http.ResponseWriter, r *http.Request, e
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("retry dead letter %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateDeadLetter {
@@ -494,14 +452,8 @@ func (s *Server) handleReassignDeadLetter(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("reassign dead letter %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateDeadLetter {

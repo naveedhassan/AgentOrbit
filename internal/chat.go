@@ -87,13 +87,8 @@ func (s *Server) handleChatHistory(w http.ResponseWriter, r *http.Request, execI
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 
@@ -113,6 +108,10 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request, execID
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming not supported", http.StatusInternalServerError)
+		return
+	}
+
+	if _, ok := s.loadExecution(w, r, execID); !ok {
 		return
 	}
 
@@ -138,13 +137,8 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request, execID s
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 
@@ -172,13 +166,8 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request, execID st
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.SessionPath == "" {
@@ -257,7 +246,7 @@ func (s *Server) handleExecutionFile(w http.ResponseWriter, r *http.Request, exe
 		return
 	}
 	ex, err := s.store.GetExecution(execID)
-	if err != nil || ex == nil {
+	if err != nil || ex == nil || !userFrom(r).CanAccess(ex.UserID) {
 		http.NotFound(w, r)
 		return
 	}

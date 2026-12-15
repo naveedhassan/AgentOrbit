@@ -286,7 +286,7 @@ func (o *Orchestrator) provisionAndExecute(ctx context.Context, ex *Execution) {
 
 		sb := &Sandbox{
 			ID:          sandboxID,
-			UserID:      "",
+			UserID:      ex.UserID,
 			Subdomain:   "sx-" + ex.ID[:8],
 			ContainerID: containerName,
 			ContainerIP: containerIP,
@@ -535,7 +535,7 @@ func (o *Orchestrator) collectOutput(ctx context.Context, oc AgentClient, contai
 	return postResp, nil
 }
 
-func (o *Orchestrator) CreateSandboxSession(templateID, title string, params json.RawMessage) (sandboxURL, password, sessionID string, err error) {
+func (o *Orchestrator) CreateSandboxSession(userID, templateID, title string, params json.RawMessage) (sandboxURL, password, sessionID string, err error) {
 	tmpl := o.templates.Get(templateID)
 	if tmpl == nil {
 		return "", "", "", fmt.Errorf("template not found: %s", templateID)
@@ -555,6 +555,7 @@ func (o *Orchestrator) CreateSandboxSession(templateID, title string, params jso
 
 	sb := &Sandbox{
 		ID:          sandboxID,
+		UserID:      userID,
 		Subdomain:   "sx-" + sandboxID,
 		ContainerID: containerName,
 		ContainerIP: containerIP,
@@ -1155,6 +1156,7 @@ func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, m
 	sandboxID := uuid.New().String()[:8]
 	sb := &Sandbox{
 		ID:          sandboxID,
+		UserID:      ex.UserID,
 		Subdomain:   "scx-" + ex.ID[:8],
 		ContainerID: containerName,
 		ContainerIP: containerIP,
@@ -1487,6 +1489,7 @@ func (o *Orchestrator) continueWithReplay(ctx context.Context, ex *Execution, me
 	sandboxID := uuid.New().String()[:8]
 	sb := &Sandbox{
 		ID:          sandboxID,
+		UserID:      ex.UserID,
 		Subdomain:   "scx-" + ex.ID[:8],
 		ContainerID: containerName,
 		ContainerIP: containerIP,

@@ -35,7 +35,7 @@ func TestRecoverExecutionByState(t *testing.T) {
 				}
 				// Known gap: recovery only deletes the sandbox row through
 				// ex.SandboxID, which is unset here, so the row leaks.
-				if sbs, _ := e.store.ListSandboxes(); len(sbs) != 1 {
+				if sbs, _ := e.store.ListSandboxes(nil); len(sbs) != 1 {
 					t.Errorf("sandboxes = %d, characterization expects the orphan row to remain", len(sbs))
 				}
 			},
@@ -54,7 +54,7 @@ func TestRecoverExecutionByState(t *testing.T) {
 			},
 			want: StateQueued,
 			check: func(t *testing.T, e *testEnv, ex *Execution) {
-				if sbs, _ := e.store.ListSandboxes(); len(sbs) != 0 {
+				if sbs, _ := e.store.ListSandboxes(nil); len(sbs) != 0 {
 					t.Errorf("sandbox row should have been deleted, got %d", len(sbs))
 				}
 				got := e.get(t, ex.ID)

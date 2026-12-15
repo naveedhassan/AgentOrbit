@@ -21,7 +21,8 @@ services:
       BASE_DOMAIN: lvh.me
       SCHEME: http
       EXTERNAL_PORT: "9091"
-      SHARED_PASSWORD: dev
+      ADMIN_USERNAME: admin
+      ADMIN_PASSWORD: dev-password
       LISTEN_ADDR: ":8080"
       DB_PATH: /data/orchestrator.db
       SANDBOX_IMAGE: af-sandbox:latest

@@ -27,6 +27,10 @@ func main() {
 	}
 	defer store.Close()
 
+	if err := internal.EnsureBootstrapAdmin(store, cfg); err != nil {
+		log.Fatalf("auth: %v", err)
+	}
+
 	templates := internal.NewTemplateRegistry()
 	if err := templates.LoadTemplates(cfg.TemplatesDir); err != nil {
 		log.Printf("templates: %v (continuing)", err)

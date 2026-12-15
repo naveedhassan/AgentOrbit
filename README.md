@@ -64,7 +64,7 @@ make up
 open http://localhost:9091
 ```
 
-Default login password: `dev` (set by `SHARED_PASSWORD` in `docker-compose.yml`).
+Default login: `admin` / `dev-password` (set by `ADMIN_USERNAME` and `ADMIN_PASSWORD` in `docker-compose.yml`). The admin account is created on first start; an admin adds other users with `POST /api/users` (`{"username", "password", "is_admin"}`).
 
 ---
 
@@ -76,7 +76,8 @@ All configuration is via environment variables. The `docker-compose.yml` covers 
 |---|---|---|
 | `OPENROUTER_API_KEY` | — | **Required.** OpenRouter API key. |
 | `CREDENTIAL_MASTER_KEY` | — | 64-char hex key for encrypting stored credentials. |
-| `SHARED_PASSWORD` | — | Password for the dashboard login. |
+| `ADMIN_USERNAME` | `admin` | Username of the first (admin) account, created on first start. |
+| `ADMIN_PASSWORD` | — | **Required.** Password for the first account (min 8 characters). `SHARED_PASSWORD` is accepted as a fallback. |
 | `BASE_DOMAIN` | `lvh.me` | Wildcard domain for sandbox reverse proxy subdomains. |
 | `SCHEME` | `http` | `http` or `https`. |
 | `EXTERNAL_PORT` | `9091` | External port (used in proxy URLs). |

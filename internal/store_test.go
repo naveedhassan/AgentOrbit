@@ -172,7 +172,7 @@ func TestListIdleSandboxes(t *testing.T) {
 	s := newTestStore(t)
 
 	userID := uuid.New().String()
-	if err := s.CreateUser(userID, "token-1"); err != nil {
+	if err := s.CreateAccount(userID, "user-1", "hash", false); err != nil {
 		t.Fatalf("create user: %v", err)
 	}
 
@@ -233,7 +233,7 @@ func TestListIdleSandboxWithNonTerminalExecution(t *testing.T) {
 	s := newTestStore(t)
 
 	userID := uuid.New().String()
-	if err := s.CreateUser(userID, "token-2"); err != nil {
+	if err := s.CreateAccount(userID, "user-2", "hash", false); err != nil {
 		t.Fatalf("create user: %v", err)
 	}
 

@@ -3,6 +3,7 @@ package internal
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -66,6 +67,15 @@ func (s *Store) createTables() error {
 		session_token TEXT NOT NULL UNIQUE,
 		created_at    TEXT NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS sessions (
+		token      TEXT PRIMARY KEY,
+		user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		created_at TEXT NOT NULL,
+		expires_at TEXT NOT NULL
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
 	CREATE TABLE IF NOT EXISTS sandboxes (
 		id            TEXT PRIMARY KEY,
@@ -243,6 +253,32 @@ func (s *Store) createTables() error {
 				return fmt.Errorf("add %s column: %w", col, err)
 			}
 		}
+	}
+
+	// Local accounts (phase 4). Legacy anonymous user rows keep NULL username.
+	for _, col := range []string{"username TEXT", "password_hash TEXT", "is_admin INTEGER NOT NULL DEFAULT 0"} {
+		name := strings.Fields(col)[0]
+		s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('users') WHERE name=?", name).Scan(&count)
+		if count == 0 {
+			if _, err := s.db.Exec("ALTER TABLE users ADD COLUMN " + col); err != nil {
+				return fmt.Errorf("add users.%s column: %w", name, err)
+			}
+		}
+	}
+	if _, err := s.db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username)"); err != nil {
+		return fmt.Errorf("users username index: %w", err)
+	}
+
+	// Per-user ownership of executions. Empty/NULL means system-owned
+	// (webhook, cron).
+	s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('executions') WHERE name='user_id'").Scan(&count)
+	if count == 0 {
+		if _, err := s.db.Exec("ALTER TABLE executions ADD COLUMN user_id TEXT REFERENCES users(id)"); err != nil {
+			return fmt.Errorf("add executions.user_id column: %w", err)
+		}
+	}
+	if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_exec_user ON executions(user_id)"); err != nil {
+		return fmt.Errorf("executions user index: %w", err)
 	}
 
 	return nil

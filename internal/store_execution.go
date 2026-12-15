@@ -22,18 +22,22 @@ func (s *Store) CreateExecution(ex *Execution) error {
 	if ex.NextRetryAt != nil {
 		nextRetryAt = ex.NextRetryAt.Format(timeFormat)
 	}
+	var userID any
+	if ex.UserID != "" {
+		userID = ex.UserID
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO executions (
 			id, event_id, trigger_type, trigger_source, template_id,
 			state, attempt, max_attempts,
 			sandbox_id, params, raw_event,
-			created_at, updated_at, next_retry_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			created_at, updated_at, next_retry_at, user_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		ex.ID, ex.EventID, ex.TriggerType, ex.TriggerSource, ex.TemplateID,
 		ex.State, ex.Attempt, ex.MaxAttempts,
 		sandboxID, string(ex.Params), string(ex.RawEvent),
 		ex.CreatedAt.Format(timeFormat), ex.UpdatedAt.Format(timeFormat),
-		nextRetryAt,
+		nextRetryAt, userID,
 	)
 	if err != nil {
 		var sqlErr *sqlite.Error
@@ -56,7 +60,8 @@ func (s *Store) GetExecution(id string) (*Execution, error) {
 		        COALESCE(error,''),
 		        created_at, updated_at,
 		        COALESCE(started_at,''), COALESCE(completed_at,''), COALESCE(next_retry_at,''),
-		        COALESCE(session_path,''), COALESCE(conversation,'')
+		        COALESCE(session_path,''), COALESCE(conversation,''),
+		        COALESCE(user_id,'')
 		 FROM executions WHERE id = ?`, id,
 	))
 }
@@ -71,7 +76,8 @@ func (s *Store) GetByState(state ExecutionState, extra string, args ...any) ([]*
 	             COALESCE(error,''),
 	             created_at, updated_at,
 	             COALESCE(started_at,''), COALESCE(completed_at,''), COALESCE(next_retry_at,''),
-	             COALESCE(session_path,''), COALESCE(conversation,'')
+	             COALESCE(session_path,''), COALESCE(conversation,''),
+		        COALESCE(user_id,'')
 	      	     FROM executions WHERE state = ?`
 	if extra != "" {
 		q += " AND " + extra
@@ -95,7 +101,18 @@ func (s *Store) GetByState(state ExecutionState, extra string, args ...any) ([]*
 	return result, rows.Err()
 }
 
-func (s *Store) ListExecutions(limit int) ([]*Execution, error) {
+// GetByStateFor is GetByState limited to executions visible to u.
+func (s *Store) GetByStateFor(u *User, state ExecutionState, extra string, args ...any) ([]*Execution, error) {
+	where, oargs := ownerClause(u, "user_id")
+	if extra != "" {
+		where = "(" + extra + ") AND " + where
+	}
+	return s.GetByState(state, where, append(args, oargs...)...)
+}
+
+// ListExecutions returns the newest executions visible to u (all when u is nil).
+func (s *Store) ListExecutions(u *User, limit int) ([]*Execution, error) {
+	where, args := ownerClause(u, "user_id")
 	rows, err := s.db.Query(
 		`SELECT id, event_id, trigger_type, trigger_source, template_id,
 		        state, attempt, max_attempts,
@@ -106,8 +123,9 @@ func (s *Store) ListExecutions(limit int) ([]*Execution, error) {
 		        COALESCE(error,''),
 		        created_at, updated_at,
 		        COALESCE(started_at,''), COALESCE(completed_at,''), COALESCE(next_retry_at,''),
-		        COALESCE(session_path,''), COALESCE(conversation,'')
-		 FROM executions ORDER BY created_at DESC LIMIT ?`, limit,
+		        COALESCE(session_path,''), COALESCE(conversation,''),
+		        COALESCE(user_id,'')
+		 FROM executions WHERE `+where+` ORDER BY created_at DESC LIMIT ?`, append(args, limit)...,
 	)
 	if err != nil {
 		return nil, err
@@ -136,7 +154,8 @@ func (s *Store) GetNonTerminal() ([]*Execution, error) {
 		        COALESCE(error,''),
 		        created_at, updated_at,
 		        COALESCE(started_at,''), COALESCE(completed_at,''), COALESCE(next_retry_at,''),
-		        COALESCE(session_path,''), COALESCE(conversation,'')
+		        COALESCE(session_path,''), COALESCE(conversation,''),
+		        COALESCE(user_id,'')
 		 FROM executions
 		 WHERE state NOT IN ('completed', 'failed', 'rejected', 'dead_letter')`,
 	)
@@ -200,7 +219,7 @@ func scanExecution(row scannable) (*Execution, error) {
 		&params, &rawEvent, &pendingAction, &ex.ReviewDecision,
 		&ex.Confidence, &output, &chatLog, &artifacts, &errStr,
 		&createdAt, &updatedAt, &startedAt, &completedAt, &nextRetryAt,
-		&sessionPath, &conversation,
+		&sessionPath, &conversation, &ex.UserID,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil

@@ -11,7 +11,8 @@ type Config struct {
 	BaseDomain              string
 	Scheme                  string
 	ExternalPort            string
-	SharedPassword          string
+	AdminUsername           string
+	AdminPassword           string
 	ListenAddr              string
 	DBPath                  string
 	SandboxImage            string
@@ -57,7 +58,8 @@ func LoadConfig() (*Config, error) {
 		BaseDomain:              os.Getenv("BASE_DOMAIN"),
 		Scheme:                  getEnv("SCHEME", "http"),
 		ExternalPort:            getEnv("EXTERNAL_PORT", "8080"),
-		SharedPassword:          os.Getenv("SHARED_PASSWORD"),
+		AdminUsername:           getEnv("ADMIN_USERNAME", "admin"),
+		AdminPassword:           getEnv("ADMIN_PASSWORD", os.Getenv("SHARED_PASSWORD")),
 		ListenAddr:              getEnv("LISTEN_ADDR", ":8080"),
 		DBPath:                  getEnv("DB_PATH", "/data/orchestrator.db"),
 		SandboxImage:            getEnv("SANDBOX_IMAGE", "af-sandbox:latest"),
@@ -93,8 +95,11 @@ func LoadConfig() (*Config, error) {
 	if cfg.BaseDomain == "" {
 		return nil, fmt.Errorf("BASE_DOMAIN is required")
 	}
-	if cfg.SharedPassword == "" {
-		return nil, fmt.Errorf("SHARED_PASSWORD is required")
+	if cfg.AdminPassword == "" {
+		return nil, fmt.Errorf("ADMIN_PASSWORD is required (SHARED_PASSWORD is accepted as a fallback)")
+	}
+	if len(cfg.AdminPassword) < minPasswordLen {
+		return nil, fmt.Errorf("ADMIN_PASSWORD must be at least %d characters", minPasswordLen)
 	}
 	if cfg.CredentialMasterKey != "" {
 		if len(cfg.CredentialMasterKey) != 64 {

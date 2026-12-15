@@ -36,9 +36,10 @@ func (s ExecutionState) IsTerminal() bool {
 }
 
 type User struct {
-	ID           string    `json:"id"`
-	SessionToken string    `json:"session_token"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID        string    `json:"id"`
+	Username  string    `json:"username"`
+	IsAdmin   bool      `json:"is_admin"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type Sandbox struct {
@@ -56,6 +57,7 @@ type Sandbox struct {
 
 type Execution struct {
 	ID             string          `json:"id"`
+	UserID         string          `json:"user_id,omitempty"`
 	EventID        string          `json:"event_id"`
 	TriggerType    string          `json:"trigger_type"`
 	TriggerSource  string          `json:"trigger_source"`

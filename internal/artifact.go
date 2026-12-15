@@ -44,13 +44,7 @@ func (s *Server) handleArtifactList(w http.ResponseWriter, r *http.Request, sand
 		return
 	}
 
-	sb, err := s.store.GetSandbox(sandboxID)
-	if err != nil {
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if sb == nil {
-		writeJSONError(w, "Sandbox not found", http.StatusNotFound)
+	if _, ok := s.loadSandbox(w, r, sandboxID); !ok {
 		return
 	}
 
@@ -95,13 +89,7 @@ func (s *Server) handleArtifactDownload(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	sb, err := s.store.GetSandbox(sandboxID)
-	if err != nil {
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if sb == nil {
-		writeJSONError(w, "Sandbox not found", http.StatusNotFound)
+	if _, ok := s.loadSandbox(w, r, sandboxID); !ok {
 		return
 	}
 

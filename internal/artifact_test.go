@@ -76,19 +76,23 @@ func TestArtifactHandlersResolveSandboxToExecutionDir(t *testing.T) {
 	e := newTestEnv(t)
 	ex := e.newExec(t, "auto", StateExecuting)
 	sb := e.newSandbox(t, ex, "10.9.0.1")
-	e.setState(t, ex, StateExecuting, map[string]any{"sandbox_id": sb.ID})
+	owner := newTestAccount(t, e.store, "artifact-owner", "tok-art", false)
+	e.setState(t, ex, StateExecuting, map[string]any{"sandbox_id": sb.ID, "user_id": owner.ID})
 	writeArtifact(t, e.dataDir, ex.ID, "report.txt")
 	e.cfg.ArtifactMaxDownloadSize = 1 << 20
 	s := &Server{store: e.store, cfg: e.cfg}
+	withUser := func(r *http.Request) *http.Request {
+		return r.WithContext(context.WithValue(r.Context(), userCtxKey, owner))
+	}
 
 	rec := httptest.NewRecorder()
-	s.handleArtifactList(rec, httptest.NewRequest("GET", "/api/sandbox/"+sb.ID+"/artifacts", nil), sb.ID)
+	s.handleArtifactList(rec, withUser(httptest.NewRequest("GET", "/api/sandbox/"+sb.ID+"/artifacts", nil)), sb.ID)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "report.txt") {
 		t.Errorf("list = %d %s", rec.Code, rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()
-	s.handleArtifactDownload(rec, httptest.NewRequest("GET", "/x", nil), sb.ID, "report.txt")
+	s.handleArtifactDownload(rec, withUser(httptest.NewRequest("GET", "/x", nil)), sb.ID, "report.txt")
 	if rec.Code != http.StatusOK || rec.Body.String() != "data" {
 		t.Errorf("download = %d %q", rec.Code, rec.Body.String())
 	}

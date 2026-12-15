@@ -6,8 +6,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/google/uuid"
 )
 
 func newTestServer(t *testing.T) *Server {
@@ -15,10 +13,7 @@ func newTestServer(t *testing.T) *Server {
 
 	store := newTestStore(t)
 
-	userID := uuid.New().String()
-	if err := store.CreateUser(userID, "test-token"); err != nil {
-		t.Fatalf("create user: %v", err)
-	}
+	newTestAccount(t, store, "tester", "test-token", false)
 
 	templates := NewTemplateRegistry()
 	templates.templates["kb-assistant"] = &AgentTemplate{
@@ -41,11 +36,11 @@ func newTestServer(t *testing.T) *Server {
 func TestHandleTakeover_Success(t *testing.T) {
 	s := newTestServer(t)
 
-	userID := uuid.New().String()
-	s.store.CreateUser(userID, "test-token")
+	user, _ := s.store.GetUserBySession("test-token")
 
 	sb := &Sandbox{
 		ID:          "sb-1",
+		UserID:      user.ID,
 		Subdomain:   "sx-test",
 		ContainerID: "sx-test",
 		Password:    "pw123",
@@ -56,6 +51,7 @@ func TestHandleTakeover_Success(t *testing.T) {
 	}
 
 	ex := testExecution()
+	ex.UserID = user.ID
 	ex.State = StateExecuting
 	ex.SandboxID = sb.ID
 	if err := s.store.CreateExecution(ex); err != nil {
@@ -98,7 +94,9 @@ func TestHandleTakeover_Success(t *testing.T) {
 func TestHandleTakeover_WrongState(t *testing.T) {
 	s := newTestServer(t)
 
+	user, _ := s.store.GetUserBySession("test-token")
 	ex := testExecution()
+	ex.UserID = user.ID
 	ex.State = StateCompleted
 	if err := s.store.CreateExecution(ex); err != nil {
 		t.Fatalf("create execution: %v", err)
