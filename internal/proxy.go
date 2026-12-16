@@ -22,15 +22,15 @@ type sseSession struct {
 }
 
 type MCPProxy struct {
-	credStore      CredentialStore
-	store          *Store
-	redact         *RedactionEngine
-	cfg            *Config
-	sseSessionsMu  sync.RWMutex
-	sseSessions    map[string]*sseSession // keyed by sandbox ID
-	mcpSessionsMu  sync.RWMutex
-	mcpSessions    map[string]string // sandbox ID → MCP-Session-Id from upstream
-	builtins       map[string]BuiltinMCP
+	credStore     CredentialStore
+	store         *Store
+	redact        *RedactionEngine
+	cfg           *Config
+	sseSessionsMu sync.RWMutex
+	sseSessions   map[string]*sseSession // keyed by sandbox ID
+	mcpSessionsMu sync.RWMutex
+	mcpSessions   map[string]string // sandbox ID → MCP-Session-Id from upstream
+	builtins      map[string]BuiltinMCP
 }
 
 func NewMCPProxy(credStore CredentialStore, store *Store, redact *RedactionEngine, cfg *Config) *MCPProxy {

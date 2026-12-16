@@ -10,35 +10,35 @@ import (
 )
 
 type Config struct {
-	BaseDomain              string
-	Scheme                  string
-	ExternalPort            string
-	AdminUsername           string
-	AdminPassword           string
-	ListenAddr              string
-	DBPath                  string
-	SandboxImage            string
-	DockerNetwork           string
-	OpenRouterAPIKey        string
-	OpenRouterBaseURL       string
-	TemplatesDir            string
-	SharedTemplatesDir      string
-	SharedTemplatesVolume   string
-	DataRoot                string
-	ExecutionTimeout        time.Duration
-	IdleTimeout             time.Duration
-	GCInterval              time.Duration
-	MaxConcurrentProvisions int
-	MaxAttempts             int
-	InitialBackoff          time.Duration
-	MaxBackoff              time.Duration
-	BackoffMultiplier       float64
-	CredentialMasterKey     string
-	SSEEnabled              bool
-	PoolDefaultSize         int
-	RedactStripFields       string
-	RedactPatterns          string
-	LLMProviderBaseURL      string
+	BaseDomain               string
+	Scheme                   string
+	ExternalPort             string
+	AdminUsername            string
+	AdminPassword            string
+	ListenAddr               string
+	DBPath                   string
+	SandboxImage             string
+	DockerNetwork            string
+	OpenRouterAPIKey         string
+	OpenRouterBaseURL        string
+	TemplatesDir             string
+	SharedTemplatesDir       string
+	SharedTemplatesVolume    string
+	DataRoot                 string
+	ExecutionTimeout         time.Duration
+	IdleTimeout              time.Duration
+	GCInterval               time.Duration
+	MaxConcurrentProvisions  int
+	MaxAttempts              int
+	InitialBackoff           time.Duration
+	MaxBackoff               time.Duration
+	BackoffMultiplier        float64
+	CredentialMasterKey      string
+	SSEEnabled               bool
+	PoolDefaultSize          int
+	RedactStripFields        string
+	RedactPatterns           string
+	LLMProviderBaseURL       string
 	ArtifactsVolume          string
 	WorkerCap                int    // default parallel workers per workstream
 	WorkstreamsVolume        string // docker volume holding per-workstream shared folders (mounted at DataRoot/workstreams)
@@ -67,50 +67,50 @@ func (c *Config) SandboxURL(subdomain string) string {
 
 func LoadConfig() (*Config, error) {
 	cfg := &Config{
-		BaseDomain:              os.Getenv("BASE_DOMAIN"),
-		Scheme:                  getEnv("SCHEME", "http"),
-		ExternalPort:            getEnv("EXTERNAL_PORT", "8080"),
-		AdminUsername:           getEnv("ADMIN_USERNAME", "admin"),
-		AdminPassword:           getEnv("ADMIN_PASSWORD", os.Getenv("SHARED_PASSWORD")),
-		ListenAddr:              getEnv("LISTEN_ADDR", ":8080"),
-		DBPath:                  getEnv("DB_PATH", "/data/orchestrator.db"),
-		SandboxImage:            getEnv("SANDBOX_IMAGE", "af-sandbox:latest"),
-		DockerNetwork:           getEnv("DOCKER_NETWORK", "af-network"),
-		OpenRouterAPIKey:        os.Getenv("OPENROUTER_API_KEY"),
-		OpenRouterBaseURL:       getEnv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-		TemplatesDir:            getEnv("TEMPLATES_DIR", "/data/templates"),
-		SharedTemplatesDir:      getEnv("SHARED_TEMPLATES_DIR", ""),
-		SharedTemplatesVolume:   getEnv("SHARED_TEMPLATES_VOLUME", ""),
-		DataRoot:                getEnv("DATA_ROOT", "/data"),
-		ExecutionTimeout:        15 * time.Minute,
-		IdleTimeout:             30 * time.Minute,
-		GCInterval:              60 * time.Second,
-		MaxConcurrentProvisions: 5,
-		MaxAttempts:             3,
-		InitialBackoff:          5 * time.Second,
-		MaxBackoff:              5 * time.Minute,
-		BackoffMultiplier:       3.0,
-		CredentialMasterKey:     os.Getenv("CREDENTIAL_MASTER_KEY"),
-		SSEEnabled:              getEnv("SSE_ENABLED", "true") == "true",
-		PoolDefaultSize:         0,
-		RedactStripFields:       getEnv("REDACT_STRIP_FIELDS", ""),
-		RedactPatterns:          getEnv("REDACT_PATTERNS", ""),
-		LLMProviderBaseURL:      getEnv("LLM_PROVIDER_BASE_URL", "https://openrouter.ai/api/v1"),
-		ArtifactsVolume:         getEnv("ARTIFACTS_VOLUME", "agentorbit_artifacts"),
-		WorkstreamsVolume:       getEnv("WORKSTREAMS_VOLUME", "agentorbit_workstreams"),
-		ArtifactMaxDownloadSize: 50 * 1024 * 1024,
+		BaseDomain:               os.Getenv("BASE_DOMAIN"),
+		Scheme:                   getEnv("SCHEME", "http"),
+		ExternalPort:             getEnv("EXTERNAL_PORT", "8080"),
+		AdminUsername:            getEnv("ADMIN_USERNAME", "admin"),
+		AdminPassword:            getEnv("ADMIN_PASSWORD", os.Getenv("SHARED_PASSWORD")),
+		ListenAddr:               getEnv("LISTEN_ADDR", ":8080"),
+		DBPath:                   getEnv("DB_PATH", "/data/orchestrator.db"),
+		SandboxImage:             getEnv("SANDBOX_IMAGE", "af-sandbox:latest"),
+		DockerNetwork:            getEnv("DOCKER_NETWORK", "af-network"),
+		OpenRouterAPIKey:         os.Getenv("OPENROUTER_API_KEY"),
+		OpenRouterBaseURL:        getEnv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+		TemplatesDir:             getEnv("TEMPLATES_DIR", "/data/templates"),
+		SharedTemplatesDir:       getEnv("SHARED_TEMPLATES_DIR", ""),
+		SharedTemplatesVolume:    getEnv("SHARED_TEMPLATES_VOLUME", ""),
+		DataRoot:                 getEnv("DATA_ROOT", "/data"),
+		ExecutionTimeout:         15 * time.Minute,
+		IdleTimeout:              30 * time.Minute,
+		GCInterval:               60 * time.Second,
+		MaxConcurrentProvisions:  5,
+		MaxAttempts:              3,
+		InitialBackoff:           5 * time.Second,
+		MaxBackoff:               5 * time.Minute,
+		BackoffMultiplier:        3.0,
+		CredentialMasterKey:      os.Getenv("CREDENTIAL_MASTER_KEY"),
+		SSEEnabled:               getEnv("SSE_ENABLED", "true") == "true",
+		PoolDefaultSize:          0,
+		RedactStripFields:        getEnv("REDACT_STRIP_FIELDS", ""),
+		RedactPatterns:           getEnv("REDACT_PATTERNS", ""),
+		LLMProviderBaseURL:       getEnv("LLM_PROVIDER_BASE_URL", "https://openrouter.ai/api/v1"),
+		ArtifactsVolume:          getEnv("ARTIFACTS_VOLUME", "agentorbit_artifacts"),
+		WorkstreamsVolume:        getEnv("WORKSTREAMS_VOLUME", "agentorbit_workstreams"),
+		ArtifactMaxDownloadSize:  50 * 1024 * 1024,
 		ArtifactRetentionDefault: getEnv("ARTIFACT_RETENTION_DEFAULT", "720h"),
 		SessionRetention:         getEnv("SESSION_RETENTION", "720h"),
-		PoolAcquireTimeout:      5 * time.Second,
-		OrchestratorInternalURL: getEnv("ORCHESTRATOR_INTERNAL_URL", "http://orchestrator:8080"),
-		GitHubBaseURL:          getEnv("GITHUB_BASE_URL", "https://github.com"),
-		GitHubAPIURL:           getEnv("GITHUB_API_URL", "https://api.github.com"),
-		EgressProxyAddr:         getEnv("EGRESS_PROXY_ADDR", ":3128"),
-		EgressProxyURL:          getEnv("EGRESS_PROXY_URL", "http://orchestrator:3128"),
-		EgressDefaultAllow:      append([]string{"models.opencode.ai", "registry.npmjs.org"}, splitList(os.Getenv("EGRESS_DEFAULT_ALLOW"))...), // OpenCode needs its model catalogue and installs its provider package at first use
-		SandboxMemory:           getEnv("SANDBOX_MEMORY", DefaultSandboxLimits.Memory),
-		SandboxCPUs:             getEnv("SANDBOX_CPUS", DefaultSandboxLimits.CPUs),
-		SandboxPidsLimit:        DefaultSandboxLimits.PidsLimit,
+		PoolAcquireTimeout:       5 * time.Second,
+		OrchestratorInternalURL:  getEnv("ORCHESTRATOR_INTERNAL_URL", "http://orchestrator:8080"),
+		GitHubBaseURL:            getEnv("GITHUB_BASE_URL", "https://github.com"),
+		GitHubAPIURL:             getEnv("GITHUB_API_URL", "https://api.github.com"),
+		EgressProxyAddr:          getEnv("EGRESS_PROXY_ADDR", ":3128"),
+		EgressProxyURL:           getEnv("EGRESS_PROXY_URL", "http://orchestrator:3128"),
+		EgressDefaultAllow:       append([]string{"models.opencode.ai", "registry.npmjs.org"}, splitList(os.Getenv("EGRESS_DEFAULT_ALLOW"))...), // OpenCode needs its model catalogue and installs its provider package at first use
+		SandboxMemory:            getEnv("SANDBOX_MEMORY", DefaultSandboxLimits.Memory),
+		SandboxCPUs:              getEnv("SANDBOX_CPUS", DefaultSandboxLimits.CPUs),
+		SandboxPidsLimit:         DefaultSandboxLimits.PidsLimit,
 	}
 
 	if v := os.Getenv("SANDBOX_PIDS_LIMIT"); v != "" {

@@ -16,18 +16,18 @@ import (
 )
 
 type Manager struct {
-	image                string
-	network              string
-	dataRoot             string
-	artifactsVol         string
-	templatesDir         string
-	sharedTemplatesDir   string
-	sharedTemplatesVol   string
-	limits               SandboxLimits
-	egressProxyURL       string
-	llmProxyBaseURL      string
-	baseURL              string
-	orchestratorBaseURL  string
+	image               string
+	network             string
+	dataRoot            string
+	artifactsVol        string
+	templatesDir        string
+	sharedTemplatesDir  string
+	sharedTemplatesVol  string
+	limits              SandboxLimits
+	egressProxyURL      string
+	llmProxyBaseURL     string
+	baseURL             string
+	orchestratorBaseURL string
 
 	workstreamsVol string
 	workstreamFor  func(execID string) string
@@ -51,9 +51,9 @@ func NewManager(image, network, dataRoot, artifactsVol, templatesDir, sharedTemp
 
 // SandboxLimits are the per-container resource caps applied at docker run.
 type SandboxLimits struct {
-	Memory   string // docker --memory, e.g. "2g"
-	CPUs     string // docker --cpus, e.g. "2"
-	PidsLimit int   // docker --pids-limit
+	Memory    string // docker --memory, e.g. "2g"
+	CPUs      string // docker --cpus, e.g. "2"
+	PidsLimit int    // docker --pids-limit
 }
 
 // DefaultSandboxLimits are applied when none are configured.

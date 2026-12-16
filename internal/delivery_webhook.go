@@ -37,14 +37,14 @@ func (a *WebhookAdapter) Deliver(ctx context.Context, ex *Execution, output json
 	}
 
 	payload := map[string]interface{}{
-		"execution_id":     ex.ID,
-		"template_id":      ex.TemplateID,
-		"state":            ex.State,
-		"output":           string(output),
-		"confidence":       ex.Confidence,
-		"classification":   ex.Classification,
-		"created_at":       ex.CreatedAt.Format(time.RFC3339),
-		"completed_at":     formatTimePtr(ex.CompletedAt),
+		"execution_id":   ex.ID,
+		"template_id":    ex.TemplateID,
+		"state":          ex.State,
+		"output":         string(output),
+		"confidence":     ex.Confidence,
+		"classification": ex.Classification,
+		"created_at":     ex.CreatedAt.Format(time.RFC3339),
+		"completed_at":   formatTimePtr(ex.CompletedAt),
 	}
 
 	if len(ex.Artifacts) > 0 {

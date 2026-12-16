@@ -182,7 +182,7 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request, execID s
 	close(relayReady) // relay is set up — unblock SendMessage goroutine
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"ok":      true,
+		"ok":       true,
 		"restored": true,
 	})
 }

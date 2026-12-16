@@ -502,11 +502,11 @@ func (s *Server) handleTemplateDetail(w http.ResponseWriter, r *http.Request, te
 	var triggerList []map[string]interface{}
 	for _, t := range triggers {
 		triggerList = append(triggerList, map[string]interface{}{
-			"id":         t.ID,
-			"source":     t.Source,
+			"id":           t.ID,
+			"source":       t.Source,
 			"event_filter": t.EventFilter,
-			"cron_expr":  t.CronExpr,
-			"enabled":    t.Enabled,
+			"cron_expr":    t.CronExpr,
+			"enabled":      t.Enabled,
 		})
 	}
 	if triggerList == nil {
@@ -522,14 +522,14 @@ func (s *Server) handleTemplateDetail(w http.ResponseWriter, r *http.Request, te
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"template":        tmpl,
+		"template": tmpl,
 		"execution_counts": map[string]int{
 			"pending":     pendingCount,
 			"dead_letter": deadLetterCount,
 		},
 		"credentials": credentialInfo,
-		"triggers":   triggerList,
-		"pool":       poolInfo,
+		"triggers":    triggerList,
+		"pool":        poolInfo,
 	})
 }
 
@@ -700,7 +700,7 @@ func (s *Server) handleSandboxPage(w http.ResponseWriter, r *http.Request) {
 	// Convert to value slice for template.
 	type sbVal struct {
 		ID, Name, Subdomain, TemplateID, Status, LastActive string
-		Tracked                                              bool
+		Tracked                                             bool
 	}
 	var vals []sbVal
 	for _, v := range sbList {

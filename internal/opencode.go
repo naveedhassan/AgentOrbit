@@ -255,8 +255,8 @@ func (c *OpenCodeClient) PromptAsync(ctx context.Context, addr, sessionID, promp
 }
 
 type SessionMessagesResponse struct {
-	Info  MessageInfo     `json:"info"`
-	Parts []MessagePart   `json:"parts"`
+	Info  MessageInfo   `json:"info"`
+	Parts []MessagePart `json:"parts"`
 }
 
 func (c *OpenCodeClient) GetMessages(ctx context.Context, addr, sessionID string) ([]SessionMessagesResponse, error) {

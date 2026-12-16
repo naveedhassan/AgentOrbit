@@ -260,9 +260,9 @@ func (s *Server) handleReinvestigate(w http.ResponseWriter, r *http.Request, exe
 	}
 
 	s.orchestrator.transition(ex, StateQueued, "re-investigate", &Execution{
-		Attempt:    ex.Attempt + 1,
-		SandboxID:  "",
-		SessionID:  "",
+		Attempt:   ex.Attempt + 1,
+		SandboxID: "",
+		SessionID: "",
 	})
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{

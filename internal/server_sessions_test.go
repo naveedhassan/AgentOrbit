@@ -24,12 +24,12 @@ func newTestServer(t *testing.T) *Server {
 	return NewServer(
 		&Config{Scheme: "http", ListenAddr: ":0", BaseDomain: "example.com"},
 		store,
-		nil,  // orchestrator
+		nil, // orchestrator
 		templates,
 		nil, nil, nil, nil, nil,
-		nil,  // pool
-		nil,  // webhookHandler
-		nil,  // chatRelay
+		nil, // pool
+		nil, // webhookHandler
+		nil, // chatRelay
 	)
 }
 

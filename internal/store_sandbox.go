@@ -3,8 +3,8 @@ package internal
 import (
 	"database/sql"
 	"fmt"
-	"net"
 	"log"
+	"net"
 	"net/http"
 	"time"
 )

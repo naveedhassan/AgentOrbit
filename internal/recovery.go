@@ -237,10 +237,10 @@ func (o *Orchestrator) resumePolling(ctx context.Context, ex *Execution, oc Agen
 				log.Printf("recovery: exec %s get messages: %v", ex.ID, err)
 				errStr := err.Error()
 				if strings.Contains(errStr, "404") || strings.Contains(errStr, "not found") || strings.Contains(errStr, "NotFound") ||
-				strings.Contains(errStr, "no such host") || strings.Contains(errStr, "connection refused") || strings.Contains(errStr, "dial tcp") {
-				o.handleExecutionError(ex, fmt.Errorf("recovery: session lost: %w", err))
-				return err
-			}
+					strings.Contains(errStr, "no such host") || strings.Contains(errStr, "connection refused") || strings.Contains(errStr, "dial tcp") {
+					o.handleExecutionError(ex, fmt.Errorf("recovery: session lost: %w", err))
+					return err
+				}
 				continue
 			}
 			last, finished, turnErr := finishedAssistantTurn(msgs)
