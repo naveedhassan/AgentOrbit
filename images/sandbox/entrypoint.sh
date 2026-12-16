@@ -56,6 +56,19 @@ fi
 sed -i "s|OPENROUTER_API_KEY_PLACEHOLDER|${LLM_PROXY_TOKEN:-${OPENROUTER_API_KEY:-sk-placeholder}}|g" "$CONFIG_FILE"
 sed -i "s|OPENROUTER_MODEL_PLACEHOLDER|${OPENROUTER_MODEL:-openrouter/minimax/minimax-m3}|g" "$CONFIG_FILE"
 
+# Per-agent overrides (names only, validated by the orchestrator against the
+# workstream allow-list). Applied after the template merge so they win over the
+# template's own model; the apiKey is still the per-sandbox LLM proxy token.
+if [ -n "$AGENT_MODEL_OVERRIDE" ]; then
+  jq --arg m "$AGENT_MODEL_OVERRIDE" '.model = $m' "$CONFIG_FILE" > /tmp/oc-model.json && mv /tmp/oc-model.json "$CONFIG_FILE"
+fi
+if [ -n "$AGENT_SKILLS_OVERRIDE" ]; then
+  jq --arg s "$AGENT_SKILLS_OVERRIDE" '.skills.paths = ((.skills.paths // []) + ($s | split(",") | map(select(length > 0) | "/home/agent/.templates/" + .)))' "$CONFIG_FILE" > /tmp/oc-skills.json && mv /tmp/oc-skills.json "$CONFIG_FILE"
+fi
+if [ -n "$AGENT_MCP_OVERRIDE" ]; then
+  jq --arg s "$AGENT_MCP_OVERRIDE" --arg base "${ORCHESTRATOR_BASE_URL:-http://orchestrator:8080}" '.mcp = ((.mcp // {}) + ($s | split(",") | map(select(length > 0)) | map({key: ., value: {type: "remote", url: ($base + "/mcp-proxy/" + . + "/sse")}}) | from_entries))' "$CONFIG_FILE" > /tmp/oc-mcp.json && mv /tmp/oc-mcp.json "$CONFIG_FILE"
+fi
+
 # Rewrite remote MCP URLs to route through the orchestrator's credential-gated proxy.
 # This must happen after the base+template merge so the full config is preserved.
 if [ -n "$ORCHESTRATOR_BASE_URL" ]; then
@@ -68,6 +81,22 @@ if [ -n "$ORCHESTRATOR_BASE_URL" ]; then
       )
     else . end
   ' "$CONFIG_FILE" > /tmp/mcp-config.json && mv /tmp/mcp-config.json "$CONFIG_FILE"
+fi
+
+# Sandboxes on remote hosts cannot be told apart by source address, so the
+# orchestrator hands them an identity token. Send it with every LLM and MCP
+# request. Local sandboxes get no token and are identified by address as before.
+if [ -n "$SANDBOX_IDENTITY_TOKEN" ]; then
+  jq --arg h "${SANDBOX_IDENTITY_HEADER:-X-Sandbox-Token}" --arg t "$SANDBOX_IDENTITY_TOKEN" '
+    .provider.openrouter.options.headers = ((.provider.openrouter.options.headers // {}) + {($h): $t})
+    | if .mcp then
+        .mcp |= with_entries(
+          if .value.type == "remote" then
+            .value.headers = ((.value.headers // {}) + {($h): $t})
+          else . end
+        )
+      else . end
+  ' "$CONFIG_FILE" > /tmp/oc-identity.json && mv /tmp/oc-identity.json "$CONFIG_FILE"
 fi
 
 opencode web --hostname 0.0.0.0 --port 4096
