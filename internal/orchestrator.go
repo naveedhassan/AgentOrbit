@@ -356,7 +356,7 @@ func (o *Orchestrator) provisionAndExecute(ctx context.Context, ex *Execution) {
 	oc := o.newAgent(sandboxPassword)
 	containerAddr := fmt.Sprintf("%s:4096", containerName)
 
-	if err := oc.WaitForReady(ctx, containerAddr, 30*time.Second); err != nil {
+	if err := oc.WaitForReady(ctx, containerAddr, 90*time.Second); err != nil {
 		o.handleExecutionError(ex, fmt.Errorf("opencode ready: %w", err))
 		return
 	}

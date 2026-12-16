@@ -107,7 +107,7 @@ func LoadConfig() (*Config, error) {
 		GitHubAPIURL:           getEnv("GITHUB_API_URL", "https://api.github.com"),
 		EgressProxyAddr:         getEnv("EGRESS_PROXY_ADDR", ":3128"),
 		EgressProxyURL:          getEnv("EGRESS_PROXY_URL", "http://orchestrator:3128"),
-		EgressDefaultAllow:      splitList(os.Getenv("EGRESS_DEFAULT_ALLOW")),
+		EgressDefaultAllow:      append([]string{"models.opencode.ai", "registry.npmjs.org"}, splitList(os.Getenv("EGRESS_DEFAULT_ALLOW"))...), // OpenCode needs its model catalogue and installs its provider package at first use
 		SandboxMemory:           getEnv("SANDBOX_MEMORY", DefaultSandboxLimits.Memory),
 		SandboxCPUs:             getEnv("SANDBOX_CPUS", DefaultSandboxLimits.CPUs),
 		SandboxPidsLimit:        DefaultSandboxLimits.PidsLimit,

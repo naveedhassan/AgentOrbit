@@ -44,19 +44,30 @@ func (c *OpenCodeClient) WaitForReady(ctx context.Context, addr string, timeout 
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
+	var last string
 	for {
 		select {
 		case <-ctx.Done():
+			if last != "" {
+				return fmt.Errorf("%w (last health check: %s)", ctx.Err(), last)
+			}
 			return ctx.Err()
 		case <-ticker.C:
-			resp, err := c.doRequest(ctx, "GET", healthURL, nil)
+			// OpenCode accepts connections before it answers: give each try its
+			// own short deadline so one hung request cannot use up the whole wait.
+			tryCtx, tryCancel := context.WithTimeout(ctx, 3*time.Second)
+			resp, err := c.doRequest(tryCtx, "GET", healthURL, nil)
 			if err != nil {
+				tryCancel()
+				last = err.Error()
 				continue
 			}
 			resp.Body.Close()
+			tryCancel()
 			if resp.StatusCode == http.StatusOK {
 				return nil
 			}
+			last = fmt.Sprintf("status %d", resp.StatusCode)
 		}
 	}
 }
