@@ -477,16 +477,34 @@ func (c *OpenCodeClient) WaitForIdle(ctx context.Context, addr string, timeout t
 	}
 }
 
+// permissionReplyTimeout bounds a permission reply. OpenCode can take 15s or
+// more to answer one after the session has been parked for a while, which is
+// longer than the client's default 30s.
+const permissionReplyTimeout = 2 * time.Minute
+
 func (c *OpenCodeClient) RespondPermission(ctx context.Context, addr, sessionID, permissionID, response string) error {
 	url := fmt.Sprintf("http://%s/session/%s/permissions/%s", addr, sessionID, permissionID)
 	body, _ := json.Marshal(map[string]string{"response": response})
-	resp, err := c.doRequest(ctx, "POST", url, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(ctx, permissionReplyTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("respond permission: %w", err)
+	}
+	req.SetBasicAuth("opencode", c.password)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{}).Do(req)
 	if err != nil {
 		return fmt.Errorf("respond permission: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(resp.Body)
+		// A repeated reply, or one retried after a timeout, finds the request
+		// already answered. That is the state the caller wanted.
+		if resp.StatusCode == http.StatusNotFound && strings.Contains(string(data), "PermissionNotFoundError") {
+			return nil
+		}
 		return fmt.Errorf("respond permission: status %d: %s", resp.StatusCode, string(data))
 	}
 	return nil
@@ -537,12 +555,29 @@ func unwrapSSEPayload(data string) (string, string) {
 // decodePermissionAliases fills PermissionEvent fields that newer servers
 // spell in camelCase (sessionID, messageID).
 func decodePermissionAliases(data string, ev *PermissionEvent) {
+	// OpenCode 1.19 names the tool in "permission" and lists "patterns";
+	// the command being asked about is in metadata.command.
 	var alt struct {
-		SessionID string `json:"sessionID"`
-		MessageID string `json:"messageID"`
+		SessionID  string   `json:"sessionID"`
+		MessageID  string   `json:"messageID"`
+		Permission string   `json:"permission"`
+		Patterns   []string `json:"patterns"`
 	}
 	if json.Unmarshal([]byte(data), &alt) != nil {
 		return
+	}
+	if ev.ToolType == "" {
+		ev.ToolType = alt.Permission
+	}
+	if ev.Pattern == "" {
+		ev.Pattern = strings.Join(alt.Patterns, " ")
+	}
+	if ev.Title == "" {
+		if cmd, ok := ev.Metadata["command"].(string); ok && cmd != "" {
+			ev.Title = cmd
+		} else {
+			ev.Title = ev.Pattern
+		}
 	}
 	if ev.SessionID == "" {
 		ev.SessionID = alt.SessionID

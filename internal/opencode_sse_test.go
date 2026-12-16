@@ -53,3 +53,18 @@ func TestSSEUnknownJSONIgnored(t *testing.T) {
 		t.Error("unrelated events must not fire gate or idle")
 	}
 }
+
+// Shape of a permission.asked event from OpenCode 1.19.6, captured from a
+// sandbox: the tool is "permission", the command is in metadata.
+func TestPermissionAskedFromOpenCode119FillsToolAndTitle(t *testing.T) {
+	data := `{"payload":{"type":"permission.asked","properties":{"id":"per_1","sessionID":"ses_1","permission":"bash","patterns":["echo hi > /tmp/x"],"metadata":{"command":"echo hi > /tmp/x"},"always":["echo *"],"tool":{"messageID":"msg_1","callID":"c1"}}}}`
+	gate, _ := runSSE(t, "data: "+data+"\n\n")
+	select {
+	case ev := <-gate:
+		if ev.ToolType != "bash" || ev.Title != "echo hi > /tmp/x" || ev.SessionID != "ses_1" {
+			t.Errorf("gate = %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no gate event")
+	}
+}
