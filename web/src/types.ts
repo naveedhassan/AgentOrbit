@@ -45,3 +45,17 @@ export interface WorkstreamChange {
   kind: string
   id?: string
 }
+
+export interface FileEntry {
+  path: string
+  dir: boolean
+  size: number
+}
+
+export interface FileContent {
+  path: string
+  size: number
+  content: string
+  truncated: boolean
+  binary: boolean
+}

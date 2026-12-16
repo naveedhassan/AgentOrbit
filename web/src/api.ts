@@ -1,4 +1,4 @@
-import type { Task, Waiting, Workstream } from './types'
+import type { FileContent, FileEntry, Task, Waiting, Workstream } from './types'
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -49,6 +49,9 @@ export const api = {
   createWorkstream: (b: { title: string; repo_url: string; goal: string }) =>
     request<Workstream>('/api/workstreams', json(b)),
   tasks: (id: string) => request<Task[]>(`/api/workstreams/${id}/tasks`),
+  files: (id: string) => request<FileEntry[]>(`/api/workstreams/${id}/files`),
+  file: (id: string, path: string) =>
+    request<FileContent>(`/api/workstreams/${id}/files/${path.split('/').map(encodeURIComponent).join('/')}`),
   waiting: (id: string) => request<Waiting>(`/api/workstreams/${id}/waiting`),
   answer: (execId: string, answer: string, approved = true) =>
     request<{ execution_id: string }>(`/api/executions/${execId}/answer`, json({ answer, approved })),

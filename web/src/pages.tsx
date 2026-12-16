@@ -3,6 +3,7 @@ import { Link, Navigate, useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from './api'
 import { useTasks, useWorkstream, useWorkstreamEvents, useWorkstreams } from './hooks'
+import { FilesTab } from './FilesTab'
 import { WaitingList } from './WaitingList'
 
 export function LoginPage({ onLoggedIn }: { onLoggedIn: () => void }) {
@@ -188,7 +189,7 @@ export function WorkstreamPage() {
               {!list.some((t) => t.pr_url) && <li className="muted">No pull requests yet.</li>}
             </ul>
           )}
-          {tab === 'Files' && <p className="muted">The shared folder is not exposed over the API yet.</p>}
+          {tab === 'Files' && <FilesTab wsId={id} />}
         </section>
       </div>
       <aside className="card">

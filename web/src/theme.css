@@ -47,3 +47,8 @@ ul.plain li { padding: 8px 0; border-bottom: 1px solid var(--border-light); }
 .waiting-item { background: var(--amber-tint); border-radius: var(--radius-sm); padding: 10px; margin-bottom: 8px; border: 1px solid var(--border-light) !important; }
 .waiting-head { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
 .row { display: flex; gap: 8px; margin-top: 8px; }
+.files { display: grid; grid-template-columns: minmax(180px, 1fr) 2fr; gap: 16px; }
+.file-list { max-height: 420px; overflow: auto; }
+.file-view pre { background: var(--surface-muted); border: 1px solid var(--border-light); border-radius: var(--radius-sm); padding: 10px; max-height: 420px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
+.link-btn { background: none; border: 0; padding: 0; font: inherit; color: var(--blue); cursor: pointer; }
+.link-btn.active { color: var(--amber); font-weight: 600; }

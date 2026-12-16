@@ -47,6 +47,21 @@ func (s *Server) handleWorkstreams(w http.ResponseWriter, r *http.Request) {
 		if ws, ok := s.loadWorkstream(w, r, parts[2]); ok {
 			writeJSON(w, http.StatusOK, ws)
 		}
+	case len(parts) == 3 && r.Method == http.MethodDelete:
+		err := s.workstreams.Delete(userFrom(r), parts[2])
+		switch {
+		case errors.Is(err, ErrWorkstreamNotFound):
+			writeJSONError(w, "Workstream not found", http.StatusNotFound)
+		case errors.Is(err, ErrWorkstreamBusy):
+			writeJSONError(w, "workstream has running agents: stop them or wait for them to finish before deleting", http.StatusConflict)
+		case err != nil:
+			log.Printf("delete workstream %s: %v", parts[2], err)
+			writeJSONError(w, "Internal error", http.StatusInternalServerError)
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"deleted": parts[2]})
+		}
+	case len(parts) >= 4 && r.Method == http.MethodGet && parts[3] == "files":
+		s.handleWorkstreamFiles(w, r, parts[2], strings.Join(parts[4:], "/"))
 	case len(parts) == 4 && r.Method == http.MethodGet && parts[3] == "tasks":
 		ws, ok := s.loadWorkstream(w, r, parts[2])
 		if !ok {
@@ -75,7 +90,7 @@ func (s *Server) handleWorkstreams(w http.ResponseWriter, r *http.Request) {
 		if ws, ok := s.loadWorkstream(w, r, parts[2]); ok {
 			s.handleWorkstreamEvents(w, r, ws)
 		}
-	case len(parts) >= 2 && len(parts) <= 4:
+	case len(parts) >= 2:
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
 	default:
 		http.NotFound(w, r)
@@ -143,4 +158,33 @@ func (s *Server) handleWorkstreamEvents(w http.ResponseWriter, r *http.Request, 
 			flusher.Flush()
 		}
 	}
+}
+
+// handleWorkstreamFiles lists the shared folder (rel == "") or returns one file.
+func (s *Server) handleWorkstreamFiles(w http.ResponseWriter, r *http.Request, id, rel string) {
+	ws, ok := s.loadWorkstream(w, r, id)
+	if !ok {
+		return
+	}
+	if rel == "" {
+		list, err := s.workstreams.ListFiles(ws.ID)
+		if err != nil {
+			log.Printf("list files %s: %v", ws.ID, err)
+			writeJSONError(w, "Internal error", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+		return
+	}
+	fc, err := s.workstreams.ReadFile(ws.ID, rel)
+	if errors.Is(err, ErrFileNotFound) {
+		writeJSONError(w, "File not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		log.Printf("read file %s/%s: %v", ws.ID, rel, err)
+		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, fc)
 }

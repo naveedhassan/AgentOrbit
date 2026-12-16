@@ -161,6 +161,29 @@ func (w *WorkstreamManager) Get(u *User, id string) (*Workstream, error) {
 	return ws, nil
 }
 
+// ErrWorkstreamBusy is returned when a workstream still has running agents.
+var ErrWorkstreamBusy = errors.New("workstream has running agents")
+
+// Delete removes a workstream the user may access, with its tasks, events and
+// shared folder. Executions are kept as history (their chat pages stay
+// readable). It refuses while any agent is still running.
+func (w *WorkstreamManager) Delete(u *User, id string) error {
+	ws, err := w.Get(u, id)
+	if err != nil {
+		return err
+	}
+	if w.store.WorkstreamHasLiveAgents(ws.ID) {
+		return ErrWorkstreamBusy
+	}
+	if err := w.store.DeleteWorkstream(ws.ID); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(w.SharedDir(ws.ID)); err != nil {
+		log.Printf("workstream %s: remove shared folder: %v", ws.ID, err)
+	}
+	return nil
+}
+
 // List returns the workstreams u may see (never nil).
 func (w *WorkstreamManager) List(u *User) ([]*Workstream, error) {
 	list, err := w.store.ListWorkstreams(u)

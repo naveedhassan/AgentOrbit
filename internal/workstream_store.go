@@ -441,6 +441,24 @@ func (s *Store) ResumeMessage(execID string) string {
 	return m.String
 }
 
+// WorkstreamHasLiveAgents reports whether any lead or worker of the workstream
+// is in a non-terminal state. A lead between turns is completed, so it counts
+// as finished here.
+func (s *Store) WorkstreamHasLiveAgents(wsID string) bool {
+	q := `SELECT COUNT(*) FROM executions WHERE workstream_id = ? AND state NOT IN (`
+	args := []any{wsID}
+	for st := range TerminalStates {
+		if len(args) > 1 {
+			q += ","
+		}
+		q += "?"
+		args = append(args, string(st))
+	}
+	var n int
+	s.db.QueryRow(q+")", args...).Scan(&n)
+	return n > 0
+}
+
 // WorkstreamHasLiveWorkers reports whether any worker of the workstream is
 // still in a non-terminal state (running, retrying, or waiting on the user).
 func (s *Store) WorkstreamHasLiveWorkers(wsID string) bool {
