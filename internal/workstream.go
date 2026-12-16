@@ -290,6 +290,34 @@ func (w *WorkstreamManager) UpdateTask(wsID, id string, u TaskUpdate) (*Task, er
 	return t, nil
 }
 
+// CheckLeadMayClose is the lead's guard on update_task: it may not send a task
+// to review or mark it done while that task's worker is still running, and may
+// not mark it done when the worker ended without reporting done (failed,
+// blocked, rejected). The lead can still cancel the task, or take the work
+// over and move it to in_review first. A task nobody was assigned to is the
+// lead's own work and is not limited. The operator's REST route does not use
+// this check.
+func (w *WorkstreamManager) CheckLeadMayClose(wsID, taskID, status string) error {
+	if status != TaskDone && status != TaskInReview {
+		return nil
+	}
+	t, err := w.store.GetTask(wsID, taskID)
+	if err != nil || t == nil || t.OwnerExecutionID == "" {
+		return nil
+	}
+	owner, err := w.store.GetExecution(t.OwnerExecutionID)
+	if err != nil || owner == nil {
+		return nil
+	}
+	if !owner.State.IsTerminal() {
+		return fmt.Errorf("%s's worker is still running (%s); wait for its report, which wakes you, or cancel the task to stop waiting", taskID, owner.State)
+	}
+	if status == TaskDone && t.Status != TaskInReview {
+		return fmt.Errorf("%s's worker ended (%s) but did not report done, and the task is %s. If the work is not finished, start a new worker; if you finished it yourself, set the status to in_review first, then done", taskID, owner.State, t.Status)
+	}
+	return nil
+}
+
 // settleCompletion marks the workstream completed once its work is over: it
 // has tasks, every one is done or canceled, no worker is still running, the
 // lead is idle between turns, and the lead has no events left to read. It only

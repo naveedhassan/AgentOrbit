@@ -32,7 +32,7 @@ func (m *WorkstreamMCP) Tools() []ToolSpec {
 	return []ToolSpec{
 		{"create_task", "Create a task in this workstream. Returns the task with its TASK-n id.",
 			schema(`{"title":{"type":"string"},"notes":{"type":"string"}}`, "title"), leadOnly},
-		{"update_task", "Change a task's status (todo, in_progress, in_review, done, canceled), title or notes.",
+		{"update_task", "Change a task's status (todo, in_progress, in_review, done, canceled), title or notes. A task with a worker can only be marked done after that worker reports done; you cannot close it while the worker is still running.",
 			schema(`{"id":{"type":"string"},"status":{"type":"string"},"title":{"type":"string"},"notes":{"type":"string"}}`, "id"), leadOnly},
 		{"delete_task", "Delete a task.", schema(`{"id":{"type":"string"}}`, "id"), leadOnly},
 		{"read_task", "Read one task.", schema(`{"id":{"type":"string"}}`, "id"), leadWorker},
@@ -124,6 +124,11 @@ func (m *WorkstreamMCP) Call(ctx context.Context, sb *Sandbox, tool string, raw 
 	case "update_task":
 		if a.ID == "" {
 			return nil, errors.New("id is required")
+		}
+		if a.Status != nil {
+			if err := m.ws.CheckLeadMayClose(wsID, a.ID, *a.Status); err != nil {
+				return nil, err
+			}
 		}
 		return m.ws.UpdateTask(wsID, a.ID, TaskUpdate{Title: a.Title, Notes: a.Notes, Status: a.Status})
 	case "delete_task":
