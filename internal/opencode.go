@@ -277,10 +277,18 @@ func (c *OpenCodeClient) readSSEEvents(ctx context.Context, body io.ReadCloser, 
 			if onActivity != nil && (eventType != "" || dataBuf.Len() > 0) {
 				onActivity()
 			}
+			data := dataBuf.String()
+			if eventType == "" && data != "" {
+				// Newer OpenCode servers put the type inside the JSON
+				// ({"payload":{"type":...,"properties":{...}}}) and send no
+				// "event:" line.
+				eventType, data = unwrapSSEPayload(data)
+			}
 			switch eventType {
-			case "permission.updated", "permission.replied":
+			case "permission.updated", "permission.replied", "permission.asked":
 				var event PermissionEvent
-				if err := json.Unmarshal([]byte(dataBuf.String()), &event); err == nil {
+				if err := json.Unmarshal([]byte(data), &event); err == nil {
+					decodePermissionAliases(data, &event)
 					event.Type = eventType
 					select {
 					case gateCh <- &event:
@@ -432,4 +440,50 @@ func (c *OpenCodeClient) DeleteSession(ctx context.Context, addr, sessionID stri
 		return fmt.Errorf("delete session: status %d: %s", resp.StatusCode, string(data))
 	}
 	return nil
+}
+
+// unwrapSSEPayload extracts the event type and its properties from a JSON-only
+// SSE data line. It accepts both the global form {"payload":{...}} and the bare
+// {"type":...,"properties":{...}} form. Unrecognised data returns ("", data).
+func unwrapSSEPayload(data string) (string, string) {
+	var env struct {
+		Payload *struct {
+			Type       string          `json:"type"`
+			Properties json.RawMessage `json:"properties"`
+		} `json:"payload"`
+		Type       string          `json:"type"`
+		Properties json.RawMessage `json:"properties"`
+	}
+	if err := json.Unmarshal([]byte(data), &env); err != nil {
+		return "", data
+	}
+	typ, props := env.Type, env.Properties
+	if env.Payload != nil {
+		typ, props = env.Payload.Type, env.Payload.Properties
+	}
+	if typ == "" {
+		return "", data
+	}
+	if len(props) == 0 {
+		props = json.RawMessage("{}")
+	}
+	return typ, string(props)
+}
+
+// decodePermissionAliases fills PermissionEvent fields that newer servers
+// spell in camelCase (sessionID, messageID).
+func decodePermissionAliases(data string, ev *PermissionEvent) {
+	var alt struct {
+		SessionID string `json:"sessionID"`
+		MessageID string `json:"messageID"`
+	}
+	if json.Unmarshal([]byte(data), &alt) != nil {
+		return
+	}
+	if ev.SessionID == "" {
+		ev.SessionID = alt.SessionID
+	}
+	if ev.MessageID == "" {
+		ev.MessageID = alt.MessageID
+	}
 }
