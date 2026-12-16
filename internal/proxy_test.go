@@ -123,7 +123,7 @@ func TestMCPProxyUnknownSandboxIP(t *testing.T) {
 
 	p.proxy.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "sandbox resolution failed") {
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "unknown sandbox") {
 		t.Errorf("%d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -134,7 +134,7 @@ func TestMCPProxyBadRemoteAddr(t *testing.T) {
 	req := httptest.NewRequest("GET", "/mcp-proxy/svc/tools", nil)
 	req.RemoteAddr = "not-an-addr"
 	p.proxy.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadGateway {
+	if rec.Code != http.StatusInternalServerError {
 		t.Errorf("code = %d", rec.Code)
 	}
 }

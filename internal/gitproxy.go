@@ -118,9 +118,9 @@ func (p *GitProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sb, err := p.store.ResolveSandboxFromRequest(r)
-	if err != nil || sb == nil {
-		http.Error(w, "sandbox resolution failed", http.StatusBadGateway)
+	sb, status, msg := p.store.proxySandbox(r)
+	if sb == nil {
+		http.Error(w, msg, status)
 		return
 	}
 	_, sbWS, _, _ := p.store.ExecutionWorkstreamRole(sb.ID)
@@ -142,7 +142,9 @@ func (p *GitProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	token, err := githubToken(p.creds)
 	if err != nil {
 		log.Printf("git proxy: %v", err)
-		http.Error(w, "git credential unavailable", http.StatusBadGateway)
+		// 503, not 502: nothing upstream failed, the orchestrator is not set
+		// up for git. Say so, for whoever reads the proxy's reply.
+		http.Error(w, "git proxy: no github credential is configured on the orchestrator (store one with POST /api/credentials)", http.StatusServiceUnavailable)
 		return
 	}
 

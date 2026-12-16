@@ -60,10 +60,9 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	service := parts[1]
 	tool := parts[2]
 
-	sb, err := p.store.ResolveSandboxFromRequest(r)
-	if err != nil || sb == nil {
-		log.Printf("mcp proxy: resolve sandbox: %v", err)
-		writeJSONError(w, "sandbox resolution failed", http.StatusBadGateway)
+	sb, status, msg := p.store.proxySandbox(r)
+	if sb == nil {
+		writeJSONError(w, msg, status)
 		return
 	}
 

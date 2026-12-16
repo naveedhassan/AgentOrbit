@@ -255,7 +255,9 @@ func (w *WorkstreamManager) onExecutionTransition(ex *Execution, to ExecutionSta
 		taskID := w.store.ExecutionTaskID(ex.ID)
 		switch to {
 		case StateCompleted:
-			if !w.store.HasEventFrom(wsID, EventDone, ex.ID) {
+			// done or blocked is already the worker's last word; only a
+			// worker that said nothing, or only progress, is reported for.
+			if !w.store.HasEventFrom(wsID, EventDone, ex.ID) && !w.store.HasEventFrom(wsID, EventBlocked, ex.ID) {
 				w.onEvent(wsID, EventDone, eventPayload{ExecutionID: ex.ID, TaskID: taskID, Summary: "worker finished without a status report"})
 			}
 		case StateDeadLetter, StateFailed:

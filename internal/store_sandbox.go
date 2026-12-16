@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"log"
 	"net/http"
 	"time"
 )
@@ -146,6 +147,23 @@ func (s *Store) ResolveSandboxFromRequest(r *http.Request) (*Sandbox, error) {
 		return nil, fmt.Errorf("extract remote addr: %w", err)
 	}
 	return s.GetSandboxByContainerIP(host)
+}
+
+// proxySandbox resolves the sandbox a proxy request came from. When it cannot,
+// it returns the status and message to answer with: 401 for a caller that is
+// not a running sandbox (a stale or foreign address), 500 when the lookup itself
+// failed, instead of a 502 that reads like an upstream outage.
+func (s *Store) proxySandbox(r *http.Request) (sb *Sandbox, status int, msg string) {
+	sb, err := s.ResolveSandboxFromRequest(r)
+	if err != nil {
+		log.Printf("proxy: resolve sandbox for %s: %v", r.RemoteAddr, err)
+		return nil, http.StatusInternalServerError, "sandbox lookup failed"
+	}
+	if sb == nil {
+		log.Printf("proxy: no sandbox owns %s", r.RemoteAddr)
+		return nil, http.StatusUnauthorized, "unknown sandbox: this request did not come from a running sandbox"
+	}
+	return sb, 0, ""
 }
 
 // UserCanAccessSandbox allows the owner, and for ownerless sandboxes (pool

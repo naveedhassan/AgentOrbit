@@ -145,10 +145,9 @@ func (k *KeyRing) Degrade(idx int) {
 }
 
 func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	sb, err := p.store.ResolveSandboxFromRequest(r)
-	if err != nil || sb == nil {
-		log.Printf("llm proxy: resolve sandbox: %v", err)
-		writeJSONError(w, "sandbox resolution failed", http.StatusBadGateway)
+	sb, status, msg := p.store.proxySandbox(r)
+	if sb == nil {
+		writeJSONError(w, msg, status)
 		return
 	}
 

@@ -273,6 +273,42 @@ func TestWakeWorkerEndingWithoutReportIsReportedForIt(t *testing.T) {
 	}
 }
 
+// A worker that reported itself blocked and then ended has already told the
+// lead where it stands; a synthetic "done" on top would contradict it.
+func TestWakeBlockedWorkerEndingIsNotAlsoReportedDone(t *testing.T) {
+	w := newWakeEnv(t)
+	w.clock.release()
+	ws := w.wsID
+	mk := func(taskID string) *Execution {
+		ex := w.newExec(t, RoleWorker, StateExecuting)
+		w.store.SetExecutionWorkstream(ex.ID, ws, RoleWorker, taskID)
+		return ex
+	}
+	blocked, silent := mk("TASK-1"), mk("TASK-2")
+
+	w.ws.ReportStatus(ws, blocked.ID, "TASK-1", "blocked", "cannot clone")
+	waitFor(t, "first resume", func() bool { return len(w.resumer.messages()) == 1 })
+	hold := newHoldClock()
+	w.ws.clock = hold
+	w.ws.onResumeDone(w.lead.ID)
+
+	if err := w.o.transition(blocked, StateCompleted, "done", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.o.transition(silent, StateCompleted, "done", nil); err != nil {
+		t.Fatal(err)
+	}
+	hold.release()
+	waitFor(t, "second resume", func() bool { return len(w.resumer.messages()) == 2 })
+	msg := w.resumer.messages()[1]
+	if !strings.Contains(msg, "TASK-2 done") {
+		t.Errorf("silent worker not reported: %s", msg)
+	}
+	if strings.Contains(msg, "TASK-1") {
+		t.Errorf("a worker that reported blocked was also reported done: %s", msg)
+	}
+}
+
 func TestWakeRejectedWorkerIsReportedToTheLead(t *testing.T) {
 	w := newWakeEnv(t)
 	w.clock.release()

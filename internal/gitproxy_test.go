@@ -211,13 +211,19 @@ func TestGitProxyRefusesForeignSandboxAndRepo(t *testing.T) {
 	req := httptest.NewRequest("GET", "/git-proxy/"+g.ws.ID+"/o/r"+svc, nil)
 	req.RemoteAddr = "203.0.113.9:1234"
 	p.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("unknown sandbox = %d, want 502", rec.Code)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("unknown sandbox = %d, want 401", rec.Code)
 	}
 	// No token stored.
 	delete(g.creds.creds, GitHubCredential)
-	if c := get("/git-proxy/" + g.ws.ID + "/o/r" + svc); c != http.StatusBadGateway {
-		t.Errorf("no token = %d, want 502", c)
+	resp, err := http.Get(g.proxy.URL + "/git-proxy/" + g.ws.ID + "/o/r" + svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(msg), "no github credential") {
+		t.Errorf("no token = %d %q, want 503 naming the missing credential", resp.StatusCode, msg)
 	}
 }
 
