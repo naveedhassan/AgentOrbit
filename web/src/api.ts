@@ -18,7 +18,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiError(res.status, msg)
   }
-  return (await res.json()) as T
+  // The server wraps every success body as {ok: true, data: ...}.
+  const body = await res.json()
+  return (body !== null && typeof body === 'object' && 'data' in body ? body.data : body) as T
 }
 
 const json = (body: unknown): RequestInit => ({
