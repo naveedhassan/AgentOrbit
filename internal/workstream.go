@@ -232,6 +232,7 @@ func (w *WorkstreamManager) CreateTask(wsID, title, notes string) (*Task, error)
 	}
 	w.mirrorTask(t)
 	w.publish(wsID, WorkstreamChange{Kind: "tasks", ID: t.ID})
+	w.reopen(wsID) // new work: a completed workstream is active again
 	return t, nil
 }
 
@@ -283,7 +284,55 @@ func (w *WorkstreamManager) UpdateTask(wsID, id string, u TaskUpdate) (*Task, er
 	}
 	w.mirrorTask(t)
 	w.publish(wsID, WorkstreamChange{Kind: "tasks", ID: t.ID})
+	if u.Status != nil {
+		w.settleCompletion(wsID)
+	}
 	return t, nil
+}
+
+// settleCompletion marks the workstream completed once its work is over: it
+// has tasks, every one is done or canceled, no worker is still running, the
+// lead is idle between turns, and the lead has no events left to read. It only
+// moves an active workstream (a paused one stays paused). Adding a task or a
+// late event reopens it.
+func (w *WorkstreamManager) settleCompletion(wsID string) {
+	ws, err := w.store.GetWorkstream(wsID)
+	if err != nil || ws == nil || ws.State != WorkstreamActive || ws.LeadExecutionID == "" {
+		return
+	}
+	tasks, err := w.store.ListTasks(wsID)
+	if err != nil || len(tasks) == 0 {
+		return
+	}
+	for _, t := range tasks {
+		if t.Status != TaskDone && t.Status != TaskCanceled {
+			return
+		}
+	}
+	lead, err := w.store.GetExecution(ws.LeadExecutionID)
+	if err != nil || lead == nil || lead.State != StateCompleted {
+		return
+	}
+	if pending, _ := w.store.UndeliveredEvents(wsID); len(pending) > 0 {
+		return
+	}
+	if w.store.WorkstreamHasLiveWorkers(wsID) {
+		return
+	}
+	if err := w.SetState(wsID, WorkstreamCompleted); err != nil {
+		log.Printf("workstream %s: mark completed: %v", wsID, err)
+	}
+}
+
+// reopen puts a completed workstream back to active (new work arrived).
+func (w *WorkstreamManager) reopen(wsID string) {
+	ws, err := w.store.GetWorkstream(wsID)
+	if err != nil || ws == nil || ws.State != WorkstreamCompleted {
+		return
+	}
+	if err := w.SetState(wsID, WorkstreamActive); err != nil {
+		log.Printf("workstream %s: reopen: %v", wsID, err)
+	}
 }
 
 func (w *WorkstreamManager) DeleteTask(wsID, id string) error {
@@ -300,6 +349,7 @@ func (w *WorkstreamManager) DeleteTask(wsID, id string) error {
 		log.Printf("workstream %s: remove mirror of %s: %v", wsID, id, err)
 	}
 	w.publish(wsID, WorkstreamChange{Kind: "tasks", ID: id})
+	w.settleCompletion(wsID)
 	return nil
 }
 

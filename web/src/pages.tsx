@@ -69,7 +69,7 @@ export function WorkstreamListPage() {
                   </td>
                   <td className="muted">{w.repo_url}</td>
                   <td>
-                    <span className="badge">{w.state}</span>
+                    <span className={`badge s-${w.state}`}>{w.state}</span>
                   </td>
                 </tr>
               ))}
@@ -125,7 +125,7 @@ export function WorkstreamPage() {
           <h2>{ws.data?.title ?? 'Workstream'}</h2>
           {ws.data && (
             <p className="muted">
-              <span className="badge">{ws.data.state}</span> {ws.data.repo_url} (up to {ws.data.worker_cap} workers)
+              <span className={`badge s-${ws.data.state}`}>{ws.data.state}</span> {ws.data.repo_url} (up to {ws.data.worker_cap} workers)
             </p>
           )}
           {ws.data?.goal && <p>{ws.data.goal}</p>}

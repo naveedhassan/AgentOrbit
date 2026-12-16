@@ -118,8 +118,11 @@ func (w *WorkstreamManager) wake(wsID string, sessionWaits int) {
 		return
 	}
 	ws, err := w.store.GetWorkstream(wsID)
-	if err != nil || ws == nil || ws.State != WorkstreamActive || ws.LeadExecutionID == "" {
+	if err != nil || ws == nil || ws.LeadExecutionID == "" {
 		return
+	}
+	if ws.State != WorkstreamActive && ws.State != WorkstreamCompleted {
+		return // paused or archived: the lead is left alone
 	}
 	lead, err := w.store.GetExecution(ws.LeadExecutionID)
 	if err != nil || lead == nil {
@@ -177,6 +180,7 @@ func (w *WorkstreamManager) wake(wsID string, sessionWaits int) {
 		release()
 		return
 	}
+	w.reopen(wsID) // a late event on a completed workstream: back to active
 	if _, err := w.resumer.resumeExecution(context.Background(), lead, summarizeEvents(events)); err != nil {
 		log.Printf("workstream %s: resume lead: %v", wsID, err)
 		w.store.UnmarkEventsDelivered(ids)
@@ -268,6 +272,11 @@ func (w *WorkstreamManager) onExecutionTransition(ex *Execution, to ExecutionSta
 			w.onEvent(wsID, EventFailed, eventPayload{ExecutionID: ex.ID, TaskID: taskID, Summary: "worker rejected by the operator"})
 		}
 	}
+	// A lead settling or a worker ending may be the last thing the
+	// workstream was waiting for.
+	if to.IsTerminal() {
+		w.settleCompletion(wsID)
+	}
 }
 
 // RecoverWakes schedules a wake for every workstream whose inbox has
@@ -280,6 +289,21 @@ func (w *WorkstreamManager) RecoverWakes() {
 	}
 	for _, id := range ids {
 		w.scheduleWake(id)
+	}
+}
+
+// SettleAll applies the completion rule to every active workstream (run at
+// startup, so workstreams that finished before the rule existed settle).
+func (w *WorkstreamManager) SettleAll() {
+	list, err := w.store.ListWorkstreams(nil) // nil: every owner
+	if err != nil {
+		log.Printf("workstreams: settle all: %v", err)
+		return
+	}
+	for _, ws := range list {
+		if ws.State == WorkstreamActive {
+			w.settleCompletion(ws.ID)
+		}
 	}
 }
 

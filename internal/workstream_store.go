@@ -440,3 +440,24 @@ func (s *Store) ResumeMessage(execID string) string {
 	s.db.QueryRow(`SELECT resume_message FROM executions WHERE id = ?`, execID).Scan(&m)
 	return m.String
 }
+
+// WorkstreamHasLiveWorkers reports whether any worker of the workstream is
+// still in a non-terminal state (running, retrying, or waiting on the user).
+func (s *Store) WorkstreamHasLiveWorkers(wsID string) bool {
+	var states []any
+	q := `SELECT COUNT(*) FROM executions WHERE workstream_id = ? AND role = ? AND state NOT IN (`
+	args := []any{wsID, RoleWorker}
+	for st := range TerminalStates {
+		states = append(states, string(st))
+	}
+	for i := range states {
+		if i > 0 {
+			q += ","
+		}
+		q += "?"
+	}
+	q += ")"
+	var n int
+	s.db.QueryRow(q, append(args, states...)...).Scan(&n)
+	return n > 0
+}

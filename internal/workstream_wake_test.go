@@ -309,6 +309,21 @@ func TestWakeBlockedWorkerEndingIsNotAlsoReportedDone(t *testing.T) {
 	}
 }
 
+// A completed workstream is not closed to its lead: a late event wakes it and
+// puts the workstream back to active while it deals with it.
+func TestWakeReopensACompletedWorkstream(t *testing.T) {
+	w := newWakeEnv(t)
+	w.clock.release()
+	if err := w.ws.SetState(w.wsID, WorkstreamCompleted); err != nil {
+		t.Fatal(err)
+	}
+	w.report(t, "progress", "TASK-1", "a late note")
+	waitFor(t, "lead woken", func() bool { return len(w.resumer.messages()) == 1 })
+	if got := w.wsState(t, w.wsID); got != WorkstreamActive {
+		t.Errorf("state = %s after waking the lead, want active", got)
+	}
+}
+
 func TestWakeRejectedWorkerIsReportedToTheLead(t *testing.T) {
 	w := newWakeEnv(t)
 	w.clock.release()
