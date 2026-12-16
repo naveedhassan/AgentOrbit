@@ -125,7 +125,8 @@ func (s *Store) ListSandboxes(u *User) ([]*Sandbox, error) {
 func (s *Store) GetSandboxByContainerIP(ip string) (*Sandbox, error) {
 	return scanSandbox(s.db.QueryRow(
 		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at
-		 FROM sandboxes WHERE container_ip = ?`, ip,
+		 FROM sandboxes WHERE container_ip = ?
+		 ORDER BY (status = 'running') DESC, created_at DESC LIMIT 1`, ip,
 	))
 }
 
