@@ -3,7 +3,7 @@
   "name": "Data Analyzer",
   "version": "1.0.0",
   "description": "Fetches live data using web search and analyzes it using custom formatting skills and bash tool calls.",
-  "model": "openrouter/anthropic/claude-sonnet-4",
+  "model": "openrouter/anthropic/claude-sonnet-4.6",
   "data_sources": [],
   "credentials": [],
   "sandbox_strategy": "per-execution",
