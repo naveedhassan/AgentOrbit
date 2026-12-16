@@ -9,7 +9,6 @@ import (
 	"log"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -362,7 +361,7 @@ func (o *Orchestrator) provisionAndExecute(ctx context.Context, ex *Execution) {
 	}
 
 	oc := o.newAgent(sandboxPassword)
-	containerAddr := fmt.Sprintf("%s:4096", containerName)
+	containerAddr := agentAddr(o.manager, containerName)
 
 	if err := oc.WaitForReady(ctx, containerAddr, 90*time.Second); err != nil {
 		o.handleExecutionError(ex, fmt.Errorf("opencode ready: %w", err))
@@ -422,6 +421,14 @@ func (o *Orchestrator) provisionAndExecute(ctx context.Context, ex *Execution) {
 		if errors.As(err, &turnErr) {
 			break // the model rejected the turn; sending the same prompt again will not help
 		}
+	}
+	var abortErr *AgentTurnError
+	if err != nil && errors.As(err, &abortErr) && abortErr.Name == "MessageAbortedError" {
+		// interrupt_agent aborted the turn on purpose. OpenCode reports that as
+		// a turn error; it ends the turn, it does not fail the execution.
+		log.Printf("exec %s: turn aborted by interrupt", ex.ID[:8])
+		resp = json.RawMessage(`{"parts":[{"type":"text","text":"[turn interrupted]"}]}`)
+		err = nil
 	}
 	if err != nil {
 		o.handleExecutionError(ex, fmt.Errorf("send message: %w", err))
@@ -483,10 +490,9 @@ func (o *Orchestrator) rewriteMCPURLs(containerName, templateID string) error {
 		return fmt.Errorf("marshal modified config: %w", err)
 	}
 
-	cmd := exec.Command("docker", "exec", "-i", containerName, "sh", "-c",
-		"cat > /home/agent/.config/opencode/opencode.json")
-	cmd.Stdin = bytes.NewReader(modified)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := o.manager.Exec(context.Background(), containerName,
+		[]string{"sh", "-c", "cat > /home/agent/.config/opencode/opencode.json"},
+		ExecOpts{Stdin: bytes.NewReader(modified)}); err != nil {
 		return fmt.Errorf("docker exec write config: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 
@@ -628,7 +634,7 @@ func (o *Orchestrator) CreateSandboxSession(userID, templateID, title string, pa
 	}
 
 	oc := o.newAgent(sandboxPassword)
-	containerAddr := fmt.Sprintf("%s:4096", containerName)
+	containerAddr := agentAddr(o.manager, containerName)
 
 	log.Printf("sandbox session %s: waiting for opencode at %s", sandboxID, containerAddr)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -700,7 +706,7 @@ func (o *Orchestrator) SteerExecution(execID, message, reason string) error {
 	}
 
 	oc := o.newAgent(sb.Password)
-	containerAddr := fmt.Sprintf("%s:4096", sb.ContainerID)
+	containerAddr := agentAddr(o.manager, sb.ContainerID)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1118,7 +1124,7 @@ func (o *Orchestrator) ContinueAfterGate(ctx context.Context, ex *Execution) {
 
 	oc := o.newAgent(sb.Password)
 	containerName := containerNameFrom(ex, sb)
-	containerAddr := fmt.Sprintf("%s:4096", containerName)
+	containerAddr := agentAddr(o.manager, containerName)
 
 	if err := o.transition(ex, StateExecuting, "operator approved, resuming", nil); err != nil {
 		return
@@ -1235,7 +1241,7 @@ func (o *Orchestrator) resume(ctx context.Context, ex *Execution, message string
 		sb, err := o.store.GetSandbox(ex.SandboxID)
 		if err == nil && sb != nil {
 			oc := o.newAgent(sb.Password)
-			addr := fmt.Sprintf("%s:4096", containerName)
+			addr := agentAddr(o.manager, containerName)
 			go func() {
 				defer o.notifyResumeDone(ex.ID)
 				if relayReady != nil {
@@ -1310,7 +1316,7 @@ func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, m
 		return "", "", "", fmt.Errorf("restore session: %w", err)
 	}
 
-	if err := o.manager.SetupEnvironment(ctx, containerName); err != nil {
+	if err := o.manager.SetupEnvironment(ctx, containerName, o.store.GetExecutionAgentConfig(ex.ID)); err != nil {
 		o.manager.StopContainer(containerName)
 		return "", "", "", fmt.Errorf("setup env: %w", err)
 	}
@@ -1321,7 +1327,7 @@ func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, m
 	}
 
 	oc := o.newAgent(sandboxPassword)
-	containerAddr := fmt.Sprintf("%s:4096", containerName)
+	containerAddr := agentAddr(o.manager, containerName)
 	if err := oc.WaitForReady(ctx, containerAddr, 60*time.Second); err != nil {
 		o.manager.StopContainer(containerName)
 		return "", "", "", fmt.Errorf("opencode ready: %w", err)
@@ -1494,7 +1500,7 @@ func (o *Orchestrator) PreRestoreExecution(ex *Execution) {
 		fail("Failed to restore session", err)
 		return
 	}
-	if err := o.manager.SetupEnvironment(ctx, containerName); err != nil {
+	if err := o.manager.SetupEnvironment(ctx, containerName, o.store.GetExecutionAgentConfig(ex.ID)); err != nil {
 		o.manager.StopContainer(containerName)
 		fail("Failed to configure environment", err)
 		return
@@ -1518,7 +1524,7 @@ func (o *Orchestrator) PreRestoreExecution(ex *Execution) {
 	}
 
 	oc := o.newAgent(sandboxPassword)
-	containerAddr := fmt.Sprintf("%s:4096", containerName)
+	containerAddr := agentAddr(o.manager, containerName)
 	if err := oc.WaitForReady(ctx, containerAddr, 60*time.Second); err != nil {
 		o.manager.StopContainer(containerName)
 		fail("AI runtime failed to start", err)
@@ -1725,7 +1731,7 @@ func (o *Orchestrator) continueWithReplay(ctx context.Context, ex *Execution, me
 	}
 	_ = containerID
 
-	if err := o.manager.SetupEnvironment(ctx, containerName); err != nil {
+	if err := o.manager.SetupEnvironment(ctx, containerName, o.store.GetExecutionAgentConfig(ex.ID)); err != nil {
 		o.manager.StopContainer(containerName)
 		return "", "", "", fmt.Errorf("setup env: %w", err)
 	}
@@ -1736,7 +1742,7 @@ func (o *Orchestrator) continueWithReplay(ctx context.Context, ex *Execution, me
 	}
 
 	oc := o.newAgent(sandboxPassword)
-	containerAddr := fmt.Sprintf("%s:4096", containerName)
+	containerAddr := agentAddr(o.manager, containerName)
 	if err := oc.WaitForReady(ctx, containerAddr, 60*time.Second); err != nil {
 		o.manager.StopContainer(containerName)
 		return "", "", "", fmt.Errorf("opencode ready: %w", err)

@@ -510,6 +510,25 @@ func (c *OpenCodeClient) RespondPermission(ctx context.Context, addr, sessionID,
 	return nil
 }
 
+// abortRoute is the OpenCode route that stops a session's running turn
+// (confirmed in the sandbox image's OpenAPI, opencode 1.19.6).
+const abortRoute = "/session/%s/abort"
+
+// AbortSession stops the session's running turn. Aborting an idle session is a no-op.
+func (c *OpenCodeClient) AbortSession(ctx context.Context, addr, sessionID string) error {
+	url := fmt.Sprintf("http://%s"+abortRoute, addr, sessionID)
+	resp, err := c.doRequest(ctx, "POST", url, nil)
+	if err != nil {
+		return fmt.Errorf("abort session: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("abort session: status %d: %s", resp.StatusCode, string(data))
+	}
+	return nil
+}
+
 func (c *OpenCodeClient) DeleteSession(ctx context.Context, addr, sessionID string) error {
 	url := fmt.Sprintf("http://%s/session/%s", addr, sessionID)
 	resp, err := c.doRequest(ctx, "DELETE", url, nil)

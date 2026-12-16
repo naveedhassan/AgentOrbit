@@ -2,6 +2,7 @@ package internal
 
 import (
 	"database/sql"
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -15,6 +16,16 @@ func (s *Store) InsertEvent(wsID, kind, payload string, at time.Time) (int64, er
 	if err != nil {
 		return 0, err
 	}
+	// The feed shares one source with the inbox: every event is also an activity
+	// row (human messages log their own, with the text).
+	if kind == EventHumanMessage {
+		return res.LastInsertId()
+	}
+	var p eventPayload
+	json.Unmarshal([]byte(payload), &p)
+	role, _ := s.ExecutionRoleWorkstream(p.ExecutionID)
+	s.InsertActivity(Activity{WorkstreamID: wsID, ExecutionID: p.ExecutionID, Role: role,
+		Kind: ActivityEvent, Name: kind, Summary: truncateActivity(payload), CreatedAt: at})
 	return res.LastInsertId()
 }
 
@@ -75,7 +86,81 @@ func (s *Store) HasEventFrom(wsID, kind, execID string) bool {
 	return n > 0
 }
 
-// ---- activity ----
+// ---- activity feed ----
+
+// Activity kinds.
+const (
+	ActivityToolCall     = "tool_call"
+	ActivityEvent        = "event"
+	ActivityHumanMessage = "human_message"
+	ActivityStateChange  = "state_change"
+)
+
+const maxActivitySummary = 500
+
+// Activity is one row of a workstream's durable feed.
+type Activity struct {
+	ID           int64     `json:"id"`
+	WorkstreamID string    `json:"workstream_id"`
+	ExecutionID  string    `json:"execution_id"`
+	Role         string    `json:"role"`
+	Kind         string    `json:"kind"`
+	Name         string    `json:"name"`
+	Summary      string    `json:"summary"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// truncateActivity cuts s to 500 characters.
+func truncateActivity(s string) string {
+	if r := []rune(s); len(r) > maxActivitySummary {
+		return string(r[:maxActivitySummary])
+	}
+	return s
+}
+
+// InsertActivity appends a row to the workstream's activity feed.
+func (s *Store) InsertActivity(a Activity) (int64, error) {
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = time.Now()
+	}
+	res, err := s.db.Exec(`INSERT INTO activity (workstream_id, execution_id, role, kind, name, summary, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, a.WorkstreamID, a.ExecutionID, a.Role, a.Kind, a.Name,
+		truncateActivity(a.Summary), a.CreatedAt.UTC().Format(timeFormat))
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// ListActivity returns up to limit rows newest first; before > 0 returns only rows with a smaller id.
+func (s *Store) ListActivity(wsID string, before int64, limit int) ([]Activity, error) {
+	q := `SELECT id, workstream_id, execution_id, role, kind, name, summary, created_at FROM activity WHERE workstream_id = ?`
+	args := []any{wsID}
+	if before > 0 {
+		q += ` AND id < ?`
+		args = append(args, before)
+	}
+	q += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Activity{}
+	for rows.Next() {
+		var a Activity
+		var created string
+		if err := rows.Scan(&a.ID, &a.WorkstreamID, &a.ExecutionID, &a.Role, &a.Kind, &a.Name, &a.Summary, &created); err != nil {
+			return nil, err
+		}
+		a.CreatedAt = parseTime(created)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ---- execution activity ----
 
 // TouchActivity records agent activity for an execution.
 func (s *Store) TouchActivity(execID string, at time.Time) error {

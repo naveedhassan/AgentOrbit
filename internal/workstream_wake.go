@@ -13,6 +13,10 @@ import (
 // resuming the lead, so events that arrive together share one resume.
 const DefaultWakeDebounce = 5 * time.Second
 
+// HumanWakeDebounce is the shorter wait before waking the lead for a human
+// message, so chat feels live.
+const HumanWakeDebounce = time.Second
+
 // maxWakeSessionWaits bounds how often a wake re-checks that the lead's
 // session has been saved (it is saved just after the lead's turn completes).
 const maxWakeSessionWaits = 30
@@ -23,6 +27,8 @@ const (
 	EventBlocked  = "blocked"
 	EventDone     = "done"
 	EventFailed   = "failed"
+
+	EventHumanMessage = "human_message"
 )
 
 // executionResumer resumes an execution with a message (restore the session in
@@ -42,6 +48,45 @@ type eventPayload struct {
 	ExecutionID string `json:"execution_id,omitempty"`
 	TaskID      string `json:"task_id,omitempty"`
 	Summary     string `json:"summary,omitempty"`
+	Text        string `json:"text,omitempty"`
+	UserID      string `json:"user_id,omitempty"`
+	Path        string `json:"path,omitempty"`
+}
+
+// SendMessage is the human route to the lead: the text joins the inbox as a
+// human_message event and the lead is woken after a short debounce. A busy
+// lead keeps it queued until its turn ends.
+func (w *WorkstreamManager) SendMessage(wsID, userID, text string) error {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return fmt.Errorf("%w: text is required", ErrInvalidWorkstream)
+	}
+	b, _ := json.Marshal(eventPayload{Text: text, UserID: userID})
+	now := w.clock.Now().UTC()
+	if _, err := w.store.InsertEvent(wsID, EventHumanMessage, string(b), now); err != nil {
+		return err
+	}
+	if _, err := w.store.InsertActivity(Activity{WorkstreamID: wsID, Kind: ActivityHumanMessage,
+		Name: EventHumanMessage, Summary: text, CreatedAt: now}); err != nil {
+		log.Printf("workstream %s: log human message: %v", wsID, err)
+	}
+	w.publish(wsID, WorkstreamChange{Kind: "events"})
+	w.publish(wsID, WorkstreamChange{Kind: "activity"})
+	w.scheduleWake(wsID)
+	return nil
+}
+
+// wakeDelay is the debounce for the next wake: short when a human message
+// is waiting in the inbox.
+func (w *WorkstreamManager) wakeDelay(wsID string) time.Duration {
+	if events, err := w.store.UndeliveredEvents(wsID); err == nil {
+		for _, e := range events {
+			if e.Kind == EventHumanMessage {
+				return min(w.debounce, HumanWakeDebounce)
+			}
+		}
+	}
+	return w.debounce
 }
 
 // onEvent stores an event in the workstream's lead inbox and schedules a wake.
@@ -51,6 +96,10 @@ func (w *WorkstreamManager) onEvent(wsID, kind string, p eventPayload) error {
 		return err
 	}
 	w.publish(wsID, WorkstreamChange{Kind: "events"})
+	w.publish(wsID, WorkstreamChange{Kind: "activity"})
+	// Agents write the shared folder directly, without a change of their own;
+	// their reports are the signal to refresh file views.
+	w.publish(wsID, WorkstreamChange{Kind: "files"})
 	w.scheduleWake(wsID)
 	return nil
 }
@@ -80,6 +129,12 @@ func (w *WorkstreamManager) ReportStatus(wsID, execID, taskID, kind, summary str
 // AskUser is the ask_user tool: the asker's execution moves to
 // awaiting_approval with the question pending, which "Waiting on you" lists.
 func (w *WorkstreamManager) AskUser(wsID, execID, question string) error {
+	return w.askHuman(wsID, execID, question, NotifyAskUser)
+}
+
+// askHuman is AskUser with the notification kind (ask_lead at low autonomy
+// reaches the human through here).
+func (w *WorkstreamManager) askHuman(wsID, execID, question, kind string) error {
 	if w.asker == nil {
 		return ErrNoLauncher
 	}
@@ -87,6 +142,7 @@ func (w *WorkstreamManager) AskUser(wsID, execID, question string) error {
 		return err
 	}
 	w.publish(wsID, WorkstreamChange{Kind: "waiting", ID: execID})
+	w.notify(wsID, kind, "An agent is asking you a question", question, execID)
 	return nil
 }
 
@@ -104,7 +160,7 @@ func (w *WorkstreamManager) scheduleWake(wsID string) {
 }
 
 func (w *WorkstreamManager) wakeAfterDebounce(wsID string, sessionWaits int) {
-	<-w.clock.After(w.debounce)
+	<-w.clock.After(w.wakeDelay(wsID))
 	w.wakeMu.Lock()
 	w.scheduled[wsID] = false
 	w.wakeMu.Unlock()
@@ -194,9 +250,32 @@ func (w *WorkstreamManager) wake(wsID string, sessionWaits int) {
 func summarizeEvents(events []WorkstreamEvent) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d update(s) from your workstream since your last turn:\n", len(events))
+	ordered := make([]WorkstreamEvent, 0, len(events))
+	for _, e := range events { // human messages first
+		if e.Kind == EventHumanMessage {
+			ordered = append(ordered, e)
+		}
+	}
 	for _, e := range events {
+		if e.Kind != EventHumanMessage {
+			ordered = append(ordered, e)
+		}
+	}
+	for _, e := range ordered {
 		var p eventPayload
 		json.Unmarshal([]byte(e.Payload), &p)
+		if e.Kind == EventHumanMessage {
+			fmt.Fprintf(&b, "- The user wrote: %s\n", p.Text)
+			continue
+		}
+		if e.Kind == EventFileComment {
+			fmt.Fprintf(&b, "- The user commented on shared file %s: %s\n", p.Path, p.Text)
+			continue
+		}
+		if e.Kind == EventAutomation {
+			fmt.Fprintf(&b, "- Automation fired: %s\n", p.Summary)
+			continue
+		}
 		who := p.TaskID
 		if who == "" {
 			who = "workstream"
@@ -248,6 +327,13 @@ func (w *WorkstreamManager) onExecutionTransition(ex *Execution, to ExecutionSta
 	case StateAwaitingApproval, StateExecuting, StateRejected, StateDeadLetter, StateCompleted:
 		w.publish(wsID, WorkstreamChange{Kind: "waiting", ID: ex.ID})
 	}
+	// A tool approval gate waits on the human. Questions notify from
+	// askHuman, which knows whether ask_user or ask_lead raised them.
+	if to == StateAwaitingApproval {
+		if pa := ex.PendingAction; pa != nil && pa.Kind != PendingKindQuestion {
+			w.notify(wsID, NotifyApproval, "Approval needed", pa.Title, ex.ID)
+		}
+	}
 	switch role {
 	case RoleLead:
 		if to == StateCompleted {
@@ -261,7 +347,8 @@ func (w *WorkstreamManager) onExecutionTransition(ex *Execution, to ExecutionSta
 		case StateCompleted:
 			// done or blocked is already the worker's last word; only a
 			// worker that said nothing, or only progress, is reported for.
-			if !w.store.HasEventFrom(wsID, EventDone, ex.ID) && !w.store.HasEventFrom(wsID, EventBlocked, ex.ID) {
+			if !w.store.HasEventFrom(wsID, EventDone, ex.ID) && !w.store.HasEventFrom(wsID, EventBlocked, ex.ID) &&
+				!w.store.HasEventFrom(wsID, EventInterrupted, ex.ID) {
 				w.onEvent(wsID, EventDone, eventPayload{ExecutionID: ex.ID, TaskID: taskID, Summary: "worker finished without a status report"})
 			}
 		case StateDeadLetter, StateFailed:

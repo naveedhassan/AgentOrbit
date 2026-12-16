@@ -2,6 +2,7 @@ package internal
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -53,6 +54,7 @@ type Workstream struct {
 	LeadSessionRef  string    `json:"lead_session_ref,omitempty"`
 	WorkerCap       int       `json:"worker_cap"`
 	State           string    `json:"state"`
+	Pinned          bool      `json:"pinned"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }
@@ -65,6 +67,8 @@ type Task struct {
 	Status           string    `json:"status"`
 	OwnerExecutionID string    `json:"owner_execution_id,omitempty"`
 	PRURL            string    `json:"pr_url,omitempty"`
+	DependsOn        []string  `json:"depends_on"` // task ids that must be done before a worker starts
+	SortOrder        int       `json:"sort_order"`
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
 }
@@ -119,6 +123,30 @@ func (s *Store) migrateWorkstreams() error {
 		delivered_at  TEXT
 	);
 	CREATE INDEX IF NOT EXISTS idx_events_ws ON events(workstream_id, delivered_at);
+
+	CREATE TABLE IF NOT EXISTS activity (
+		id            INTEGER PRIMARY KEY AUTOINCREMENT,
+		workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+		execution_id  TEXT NOT NULL DEFAULT '',
+		role          TEXT NOT NULL DEFAULT '',
+		kind          TEXT NOT NULL,
+		name          TEXT NOT NULL DEFAULT '',
+		summary       TEXT NOT NULL DEFAULT '',
+		created_at    TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_activity_ws ON activity(workstream_id, id);
+
+	CREATE TABLE IF NOT EXISTS notifications (
+		id            INTEGER PRIMARY KEY AUTOINCREMENT,
+		workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+		kind          TEXT NOT NULL,
+		title         TEXT NOT NULL DEFAULT '',
+		body          TEXT NOT NULL DEFAULT '',
+		execution_id  TEXT NOT NULL DEFAULT '',
+		created_at    TEXT NOT NULL,
+		acked_at      TEXT
+	);
+	CREATE INDEX IF NOT EXISTS idx_notifications_ws ON notifications(workstream_id, acked_at, id);
 	`
 	if _, err := s.db.Exec(ddl); err != nil {
 		return fmt.Errorf("workstream tables: %w", err)
@@ -131,7 +159,32 @@ func (s *Store) migrateWorkstreams() error {
 		}
 	}
 	for _, col := range []string{
+		"settings TEXT NOT NULL DEFAULT '{}'", "pinned INTEGER NOT NULL DEFAULT 0",
+	} {
+		name := strings.Fields(col)[0]
+		var count int
+		s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('workstreams') WHERE name=?", name).Scan(&count)
+		if count == 0 {
+			if _, err := s.db.Exec("ALTER TABLE workstreams ADD COLUMN " + col); err != nil {
+				return fmt.Errorf("add workstreams.%s column: %w", name, err)
+			}
+		}
+	}
+	for _, col := range []string{
+		"depends_on TEXT NOT NULL DEFAULT '[]'", "sort_order INTEGER NOT NULL DEFAULT 0",
+	} {
+		name := strings.Fields(col)[0]
+		var count int
+		s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name=?", name).Scan(&count)
+		if count == 0 {
+			if _, err := s.db.Exec("ALTER TABLE tasks ADD COLUMN " + col); err != nil {
+				return fmt.Errorf("add tasks.%s column: %w", name, err)
+			}
+		}
+	}
+	for _, col := range []string{
 		"workstream_id TEXT", "role TEXT", "task_id TEXT", "last_activity_at TEXT", "resume_message TEXT",
+		"agent_config TEXT",
 	} {
 		name := col[:len(col)-len(" TEXT")]
 		var count int
@@ -145,7 +198,7 @@ func (s *Store) migrateWorkstreams() error {
 	if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_exec_workstream ON executions(workstream_id)"); err != nil {
 		return fmt.Errorf("executions workstream index: %w", err)
 	}
-	return nil
+	return s.migrateAutomations()
 }
 
 func (s *Store) CreateWorkstream(ws *Workstream) error {
@@ -162,15 +215,17 @@ func (s *Store) CreateWorkstream(ws *Workstream) error {
 	return err
 }
 
-const workstreamCols = `id, COALESCE(user_id,''), title, repo_url, goal, lead_execution_id, lead_session_ref, worker_cap, state, created_at, updated_at`
+const workstreamCols = `id, COALESCE(user_id,''), title, repo_url, goal, lead_execution_id, lead_session_ref, worker_cap, state, pinned, created_at, updated_at`
 
 func scanWorkstream(sc interface{ Scan(...any) error }) (*Workstream, error) {
 	ws := &Workstream{}
 	var created, updated string
+	var pinned int
 	if err := sc.Scan(&ws.ID, &ws.UserID, &ws.Title, &ws.RepoURL, &ws.Goal, &ws.LeadExecutionID,
-		&ws.LeadSessionRef, &ws.WorkerCap, &ws.State, &created, &updated); err != nil {
+		&ws.LeadSessionRef, &ws.WorkerCap, &ws.State, &pinned, &created, &updated); err != nil {
 		return nil, err
 	}
+	ws.Pinned = pinned != 0
 	ws.CreatedAt = parseTime(created)
 	ws.UpdatedAt = parseTime(updated)
 	return ws, nil
@@ -245,11 +300,11 @@ func (s *Store) CreateTask(wsID, title, notes string) (*Task, error) {
 	}
 	t := &Task{
 		ID: fmt.Sprintf("TASK-%d", seq), WorkstreamID: wsID, Title: title, Notes: notes,
-		Status: TaskTodo, CreatedAt: now(), UpdatedAt: now(),
+		Status: TaskTodo, DependsOn: []string{}, SortOrder: seq, CreatedAt: now(), UpdatedAt: now(),
 	}
 	_, err = tx.Exec(
-		`INSERT INTO tasks (id, workstream_id, title, notes, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, wsID, title, notes, t.Status, t.CreatedAt.Format(timeFormat), t.UpdatedAt.Format(timeFormat),
+		`INSERT INTO tasks (id, workstream_id, title, notes, status, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, wsID, title, notes, t.Status, t.SortOrder, t.CreatedAt.Format(timeFormat), t.UpdatedAt.Format(timeFormat),
 	)
 	if err != nil {
 		return nil, err
@@ -257,13 +312,20 @@ func (s *Store) CreateTask(wsID, title, notes string) (*Task, error) {
 	return t, tx.Commit()
 }
 
-const taskCols = `id, workstream_id, title, notes, status, owner_execution_id, pr_url, created_at, updated_at`
+const taskCols = `id, workstream_id, title, notes, status, owner_execution_id, pr_url, depends_on, sort_order, created_at, updated_at`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	t := &Task{}
-	var created, updated string
-	if err := sc.Scan(&t.ID, &t.WorkstreamID, &t.Title, &t.Notes, &t.Status, &t.OwnerExecutionID, &t.PRURL, &created, &updated); err != nil {
+	var created, updated, deps string
+	if err := sc.Scan(&t.ID, &t.WorkstreamID, &t.Title, &t.Notes, &t.Status, &t.OwnerExecutionID, &t.PRURL, &deps, &t.SortOrder, &created, &updated); err != nil {
 		return nil, err
+	}
+	t.DependsOn = []string{}
+	if deps != "" {
+		_ = json.Unmarshal([]byte(deps), &t.DependsOn)
+		if t.DependsOn == nil {
+			t.DependsOn = []string{}
+		}
 	}
 	t.CreatedAt = parseTime(created)
 	t.UpdatedAt = parseTime(updated)
@@ -281,7 +343,7 @@ func (s *Store) GetTask(wsID, id string) (*Task, error) {
 
 // ListTasks returns the workstream's tasks in creation order (never nil).
 func (s *Store) ListTasks(wsID string) ([]*Task, error) {
-	rows, err := s.db.Query(`SELECT `+taskCols+` FROM tasks WHERE workstream_id = ? ORDER BY CAST(SUBSTR(id, 6) AS INTEGER)`, wsID)
+	rows, err := s.db.Query(`SELECT `+taskCols+` FROM tasks WHERE workstream_id = ? ORDER BY sort_order, CAST(SUBSTR(id, 6) AS INTEGER)`, wsID)
 	if err != nil {
 		return nil, err
 	}
@@ -300,9 +362,9 @@ func (s *Store) ListTasks(wsID string) ([]*Task, error) {
 func (s *Store) SaveTask(t *Task) error {
 	t.UpdatedAt = now()
 	_, err := s.db.Exec(
-		`UPDATE tasks SET title = ?, notes = ?, status = ?, owner_execution_id = ?, pr_url = ?, updated_at = ?
+		`UPDATE tasks SET title = ?, notes = ?, status = ?, owner_execution_id = ?, pr_url = ?, depends_on = ?, sort_order = ?, updated_at = ?
 		 WHERE workstream_id = ? AND id = ?`,
-		t.Title, t.Notes, t.Status, t.OwnerExecutionID, t.PRURL, t.UpdatedAt.Format(timeFormat), t.WorkstreamID, t.ID)
+		t.Title, t.Notes, t.Status, t.OwnerExecutionID, t.PRURL, depsJSON(t.DependsOn), t.SortOrder, t.UpdatedAt.Format(timeFormat), t.WorkstreamID, t.ID)
 	return err
 }
 
@@ -478,4 +540,12 @@ func (s *Store) WorkstreamHasLiveWorkers(wsID string) bool {
 	var n int
 	s.db.QueryRow(q, append(args, states...)...).Scan(&n)
 	return n > 0
+}
+
+func depsJSON(d []string) string {
+	if len(d) == 0 {
+		return "[]"
+	}
+	b, _ := json.Marshal(d)
+	return string(b)
 }

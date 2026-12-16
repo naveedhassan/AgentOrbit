@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -372,4 +374,100 @@ func TestWorkstreamEventsStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(`"kind":"tasks"`)
+}
+
+func TestWorkstreamGetIncludesSettings(t *testing.T) {
+	s, _, _ := newAuthServer(t)
+	var ws Workstream
+	decodeData(t, do(s, "POST", "/api/workstreams", "tok-a", `{"title":"x"}`).Body.Bytes(), &ws)
+	do(s, "PATCH", "/api/workstreams/"+ws.ID, "tok-a", `{"settings":{"autonomy":"medium"}}`)
+	var got struct {
+		Title    string             `json:"title"`
+		Settings WorkstreamSettings `json:"settings"`
+	}
+	decodeData(t, do(s, "GET", "/api/workstreams/"+ws.ID, "tok-a", "").Body.Bytes(), &got)
+	if got.Title != "x" || got.Settings.Autonomy != "medium" || got.Settings.WorkerCap < 1 {
+		t.Fatalf("got %+v", got)
+	}
+	var patched struct {
+		Settings WorkstreamSettings `json:"settings"`
+	}
+	decodeData(t, do(s, "PATCH", "/api/workstreams/"+ws.ID, "tok-a", `{"settings":{"autonomy":"high"}}`).Body.Bytes(), &patched)
+	if patched.Settings.Autonomy != "high" {
+		t.Fatalf("patch response settings %+v", patched.Settings)
+	}
+	if rec := do(s, "GET", "/api/workstreams/"+ws.ID, "tok-b", ""); rec.Code != 404 {
+		t.Fatalf("other user got %d", rec.Code)
+	}
+}
+
+func TestWorkstreamChangesSince(t *testing.T) {
+	s, _, _ := newAuthServer(t)
+	w := s.workstreams
+	for i := 0; i < changeRingSize+10; i++ {
+		w.publish("ws-r", WorkstreamChange{Kind: "tasks"})
+	}
+	last := int64(changeRingSize + 10)
+	if got, ok := w.ChangesSince("ws-r", last-3); !ok || len(got) != 3 || got[0].Seq != last-2 {
+		t.Fatalf("recent: ok=%v %+v", ok, got)
+	}
+	if got, ok := w.ChangesSince("ws-r", last); !ok || len(got) != 0 {
+		t.Fatalf("caught up: ok=%v %+v", ok, got)
+	}
+	if _, ok := w.ChangesSince("ws-r", 2); ok {
+		t.Fatal("evicted range must report a gap")
+	}
+	if _, ok := w.ChangesSince("ws-r", last+100); ok {
+		t.Fatal("future id (server restart) must report a gap")
+	}
+}
+
+func TestWorkstreamEventsHeartbeatAndReplay(t *testing.T) {
+	s, _, _ := newAuthServer(t)
+	s.heartbeat = 20 * time.Millisecond
+	var ws Workstream
+	decodeData(t, do(s, "POST", "/api/workstreams", "tok-a", `{"title":"x"}`).Body.Bytes(), &ws)
+	base := s.workstreams.seq[ws.ID] // CreateWorkstream already published
+	s.workstreams.publish(ws.ID, WorkstreamChange{Kind: "tasks", ID: "T1"})
+	s.workstreams.publish(ws.ID, WorkstreamChange{Kind: "activity"})
+
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	req, _ := http.NewRequest("GET", srv.URL+"/api/workstreams/"+ws.ID+"/events", nil)
+	req.Host = "localhost"
+	req.Header.Set("Last-Event-ID", strconv.FormatInt(base, 10))
+	req.AddCookie(&http.Cookie{Name: "session_token", Value: "tok-a"})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	lines := make(chan string, 64)
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+	var seen []string
+	deadline := time.After(3 * time.Second)
+	for !(strings.Contains(strings.Join(seen, "\n"), ": ping") && strings.Contains(strings.Join(seen, "\n"), `"kind":"activity"`)) {
+		select {
+		case l, ok := <-lines:
+			if !ok {
+				t.Fatalf("stream closed; saw %v", seen)
+			}
+			seen = append(seen, l)
+		case <-deadline:
+			t.Fatalf("timed out; saw %v", seen)
+		}
+	}
+	all := strings.Join(seen, "\n")
+	if !strings.Contains(all, fmt.Sprintf("id: %d", base+1)) || !strings.Contains(all, `"id":"T1"`) {
+		t.Fatalf("missed events not replayed: %v", seen)
+	}
+	if strings.Count(all, `"kind":"tasks"`) != 1 {
+		t.Fatalf("replayed event duplicated: %v", seen)
+	}
 }

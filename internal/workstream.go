@@ -19,7 +19,11 @@ import (
 type WorkstreamChange struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id,omitempty"`
+	Seq  int64  `json:"-"` // per-workstream sequence, set by publish; the SSE event id
 }
+
+// changeRingSize bounds the per-workstream replay buffer for Last-Event-ID.
+const changeRingSize = 64
 
 // WorkstreamManager owns workstreams and their tasks. SQLite is the source of
 // truth; every task change is mirrored to tasks/<id>/task.json in the
@@ -34,18 +38,25 @@ type WorkstreamManager struct {
 	launcher  ExecutionLauncher // nil until SetLauncher: no lead or worker is started
 	templates *TemplateRegistry
 
-	mu   sync.Mutex // serializes task writes with their mirror
-	subM sync.Mutex
-	subs map[string]map[chan WorkstreamChange]struct{}
+	mu     sync.Mutex // serializes task writes with their mirror
+	fileMu sync.Mutex // serializes shared-folder writes
+	subM   sync.Mutex
+	subs   map[string]map[chan WorkstreamChange]struct{}
+	ring   map[string][]WorkstreamChange // recent changes per workstream, oldest first
+	seq    map[string]int64
 
 	// lead wake-ups (workstream_wake.go)
 	clock     Clock
 	debounce  time.Duration
 	resumer   executionResumer
 	asker     executionAsker
+	ctl       executionController
 	wakeMu    sync.Mutex
 	scheduled map[string]bool // a wake is waiting out its debounce
 	leadBusy  map[string]bool // a resumed lead turn is running
+
+	notifyChannels map[string]NotifyChannel // outbound adapters by name (workstream_notify.go)
+	notifyWG       sync.WaitGroup
 }
 
 func NewWorkstreamManager(store *Store, cfg *Config) *WorkstreamManager {
@@ -53,6 +64,7 @@ func NewWorkstreamManager(store *Store, cfg *Config) *WorkstreamManager {
 	if wc <= 0 {
 		wc = DefaultWorkerCap
 	}
+	notifyAllowPrivate.Store(cfg.NotifyAllowPrivateWebhooks)
 	return &WorkstreamManager{
 		store:      store,
 		dataRoot:   cfg.DataRoot,
@@ -60,10 +72,14 @@ func NewWorkstreamManager(store *Store, cfg *Config) *WorkstreamManager {
 		maxAttempt: cfg.MaxAttempts,
 		gitBase:    strings.TrimRight(cfg.OrchestratorInternalURL, "/"),
 		subs:       map[string]map[chan WorkstreamChange]struct{}{},
+		ring:       map[string][]WorkstreamChange{},
+		seq:        map[string]int64{},
 		clock:      realClock{},
 		debounce:   DefaultWakeDebounce,
 		scheduled:  map[string]bool{},
 		leadBusy:   map[string]bool{},
+
+		notifyChannels: defaultNotifyChannels(),
 	}
 }
 
@@ -84,6 +100,9 @@ func (w *WorkstreamManager) SetLauncher(l ExecutionLauncher, templates *Template
 	}
 	if a, ok := l.(executionAsker); ok {
 		w.asker = a
+	}
+	if c, ok := l.(executionController); ok {
+		w.ctl = c
 	}
 	if o, ok := l.(*Orchestrator); ok {
 		o.SetWorkstreamHooks(w.onExecutionTransition, w.onResumeDone)
@@ -106,6 +125,11 @@ func (o *Orchestrator) SubmitWorkstreamExecution(ex *Execution, wsID, role, task
 	if err := o.store.SetContinuationCap(ex.ID, capN); err != nil {
 		return err
 	}
+	if ex.AgentConfig != nil {
+		if err := o.store.SetExecutionAgentConfig(ex.ID, *ex.AgentConfig); err != nil {
+			return err
+		}
+	}
 	if err := o.transition(ex, StateQueued, "accepted", nil); err != nil {
 		return fmt.Errorf("queue execution: %w", err)
 	}
@@ -122,9 +146,22 @@ func (w *WorkstreamManager) SharedDir(wsID string) string {
 // folder, then starts the lead from the lead template with the goal (when a
 // launcher is set). A lead that cannot be started undoes the creation.
 func (w *WorkstreamManager) CreateWorkstream(userID, title, repoURL, goal string) (*Workstream, error) {
+	return w.CreateWorkstreamWith(userID, title, repoURL, goal, nil)
+}
+
+// CreateWorkstreamWith is CreateWorkstream plus initial settings (a starter's
+// defaults and the wizard's autonomy). They go through the settings validator
+// before anything is created and are stored before the lead starts, so the
+// lead's first prompt sees the chosen autonomy.
+func (w *WorkstreamManager) CreateWorkstreamWith(userID, title, repoURL, goal string, settings map[string]any) (*Workstream, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return nil, fmt.Errorf("%w: title is required", ErrInvalidWorkstream)
+	}
+	if len(settings) > 0 {
+		if _, err := settingsFromMap(settings); err != nil {
+			return nil, err
+		}
 	}
 	t := now()
 	ws := &Workstream{
@@ -138,6 +175,13 @@ func (w *WorkstreamManager) CreateWorkstream(userID, title, repoURL, goal string
 	if err := w.store.CreateWorkstream(ws); err != nil {
 		os.RemoveAll(w.SharedDir(ws.ID))
 		return nil, err
+	}
+	if len(settings) > 0 {
+		if err := w.store.PatchSettings(ws.ID, settings); err != nil {
+			w.store.DeleteWorkstream(ws.ID)
+			os.RemoveAll(w.SharedDir(ws.ID))
+			return nil, err
+		}
 	}
 	if err := w.startLead(ws); err != nil {
 		w.store.DeleteWorkstream(ws.ID)
@@ -205,10 +249,16 @@ func (w *WorkstreamManager) SetState(id, state string) error {
 	if !validWorkstreamState(state) {
 		return fmt.Errorf("%w: unknown state %q", ErrInvalidWorkstream, state)
 	}
+	prev, _ := w.store.GetWorkstream(id)
 	if err := w.store.UpdateWorkstreamState(id, state); err != nil {
 		return err
 	}
 	w.publish(id, WorkstreamChange{Kind: "workstream", ID: id})
+	// Pausing parks the lead (wake() skips paused workstreams); resuming
+	// re-runs scheduleWake so events queued meanwhile are delivered.
+	if prev != nil && prev.State == WorkstreamPaused && state == WorkstreamActive {
+		w.scheduleWake(id)
+	}
 	return nil
 }
 
@@ -243,15 +293,30 @@ func canTransitionTask(from, to string) bool {
 }
 
 func (w *WorkstreamManager) CreateTask(wsID, title, notes string) (*Task, error) {
+	return w.CreateTaskWith(wsID, title, notes, nil)
+}
+
+// CreateTaskWith creates a task that depends on the given task ids.
+func (w *WorkstreamManager) CreateTaskWith(wsID, title, notes string, dependsOn []string) (*Task, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return nil, fmt.Errorf("task title is required")
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	deps := dedupe(dependsOn)
+	if err := w.checkDeps(wsID, "", deps); err != nil {
+		return nil, err
+	}
 	t, err := w.store.CreateTask(wsID, title, notes)
 	if err != nil {
 		return nil, err
+	}
+	if len(deps) > 0 {
+		t.DependsOn = deps
+		if err := w.store.SaveTask(t); err != nil {
+			return nil, err
+		}
 	}
 	w.mirrorTask(t)
 	w.publish(wsID, WorkstreamChange{Kind: "tasks", ID: t.ID})
@@ -266,6 +331,87 @@ type TaskUpdate struct {
 	Status           *string
 	OwnerExecutionID *string
 	PRURL            *string
+	DependsOn        *[]string
+	SortOrder        *int
+}
+
+// ErrTaskDependency means a dependency list is invalid or a dependency is not done.
+var ErrTaskDependency = errors.New("task dependency")
+
+// checkDeps validates a dependency list for task id (empty for a new task):
+// every dependency exists in the workstream, none is the task itself, and the
+// list creates no cycle.
+func (w *WorkstreamManager) checkDeps(wsID, id string, deps []string) error {
+	if len(deps) == 0 {
+		return nil
+	}
+	tasks, err := w.store.ListTasks(wsID)
+	if err != nil {
+		return err
+	}
+	byID := map[string]*Task{}
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	for _, d := range deps {
+		if d == id {
+			return fmt.Errorf("%w: %s cannot depend on itself", ErrTaskDependency, id)
+		}
+		if byID[d] == nil {
+			return fmt.Errorf("%w: %s does not exist", ErrTaskDependency, d)
+		}
+	}
+	if id == "" {
+		return nil
+	}
+	// A cycle exists when id is reachable from one of its new dependencies.
+	seen := map[string]bool{}
+	var reach func(string) bool
+	reach = func(n string) bool {
+		if n == id {
+			return true
+		}
+		if seen[n] {
+			return false
+		}
+		seen[n] = true
+		if t := byID[n]; t != nil {
+			for _, d := range t.DependsOn {
+				if reach(d) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, d := range deps {
+		if reach(d) {
+			return fmt.Errorf("%w: depending on %s would make a cycle", ErrTaskDependency, d)
+		}
+	}
+	return nil
+}
+
+// unmetDeps lists the task's dependencies that are not done.
+func unmetDeps(t *Task, tasks []*Task) []string {
+	status := map[string]string{}
+	for _, x := range tasks {
+		status[x.ID] = x.Status
+	}
+	var out []string
+	for _, d := range t.DependsOn {
+		if status[d] != TaskDone {
+			out = append(out, fmt.Sprintf("%s (%s)", d, firstNonEmpty(status[d], "missing")))
+		}
+	}
+	return out
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 func (w *WorkstreamManager) UpdateTask(wsID, id string, u TaskUpdate) (*Task, error) {
@@ -301,6 +447,19 @@ func (w *WorkstreamManager) UpdateTask(wsID, id string, u TaskUpdate) (*Task, er
 	}
 	if u.PRURL != nil {
 		t.PRURL = *u.PRURL
+	}
+	if u.DependsOn != nil {
+		deps := dedupe(*u.DependsOn)
+		if err := w.checkDeps(wsID, id, deps); err != nil {
+			return nil, err
+		}
+		t.DependsOn = deps
+		if t.DependsOn == nil {
+			t.DependsOn = []string{}
+		}
+	}
+	if u.SortOrder != nil {
+		t.SortOrder = *u.SortOrder
 	}
 	if err := w.store.SaveTask(t); err != nil {
 		return nil, err
@@ -537,9 +696,36 @@ func (w *WorkstreamManager) Unsubscribe(wsID string, ch chan WorkstreamChange) {
 	w.subM.Unlock()
 }
 
+// ChangesSince returns the buffered changes with Seq > last, and false when
+// the buffer no longer reaches back to last+1 (the client must refetch).
+func (w *WorkstreamManager) ChangesSince(wsID string, last int64) ([]WorkstreamChange, bool) {
+	w.subM.Lock()
+	defer w.subM.Unlock()
+	var out []WorkstreamChange
+	for _, c := range w.ring[wsID] {
+		if c.Seq > last {
+			out = append(out, c)
+		}
+	}
+	if last == w.seq[wsID] {
+		return nil, true
+	}
+	if last > w.seq[wsID] { // ids restarted (server restart)
+		return nil, false
+	}
+	return out, len(out) > 0 && out[0].Seq == last+1
+}
+
 func (w *WorkstreamManager) publish(wsID string, c WorkstreamChange) {
 	w.subM.Lock()
 	defer w.subM.Unlock()
+	w.seq[wsID]++
+	c.Seq = w.seq[wsID]
+	r := append(w.ring[wsID], c)
+	if len(r) > changeRingSize {
+		r = append([]WorkstreamChange(nil), r[len(r)-changeRingSize:]...)
+	}
+	w.ring[wsID] = r
 	for ch := range w.subs[wsID] {
 		select {
 		case ch <- c:
@@ -584,7 +770,11 @@ func (w *WorkstreamManager) startLead(ws *Workstream) error {
 	if err := w.template(RoleLead); err != nil {
 		return err
 	}
-	ex, err := w.newExecution(ws, RoleLead, leadPrompt(ws))
+	autonomy := AutonomyLow
+	if st, err := w.store.GetSettings(ws.ID); err == nil {
+		autonomy = st.Autonomy
+	}
+	ex, err := w.newExecution(ws, RoleLead, leadPrompt(ws, autonomy))
 	if err != nil {
 		return err
 	}
@@ -598,7 +788,7 @@ func (w *WorkstreamManager) startLead(ws *Workstream) error {
 	return nil
 }
 
-func leadPrompt(ws *Workstream) string {
+func leadPrompt(ws *Workstream, autonomy string) string {
 	goal := strings.TrimSpace(ws.Goal)
 	if goal == "" {
 		goal = ws.Title
@@ -608,6 +798,7 @@ func leadPrompt(ws *Workstream) string {
 	if ws.RepoURL != "" {
 		fmt.Fprintf(&b, "\nRepository: %s\n", ws.RepoURL)
 	}
+	b.WriteString("\n" + autonomyGuidance(autonomy) + "\n")
 	b.WriteString("\nSplit the goal into tasks with create_task, then start a worker for each task with start_worker. Then end your turn.")
 	return b.String()
 }
@@ -641,6 +832,13 @@ func workerPrompt(ws *Workstream, t *Task, brief string) string {
 // cap is enforced there, so a fifth worker simply stays queued). The task
 // moves to in_progress and records the execution as its owner.
 func (w *WorkstreamManager) StartWorker(wsID, taskID, brief, templateID string) (*Execution, error) {
+	return w.StartWorkerWith(wsID, taskID, brief, templateID, AgentConfig{})
+}
+
+// StartWorkerWith is StartWorker with a model, skills and MCP override. Every
+// requested value must be on the workstream's allow-list (settings
+// agent_allow); the default empty list allows none.
+func (w *WorkstreamManager) StartWorkerWith(wsID, taskID, brief, templateID string, cfg AgentConfig) (*Execution, error) {
 	if w.launcher == nil {
 		return nil, ErrNoLauncher
 	}
@@ -668,6 +866,22 @@ func (w *WorkstreamManager) StartWorker(wsID, taskID, brief, templateID string) 
 		return nil, fmt.Errorf("workstream is %s", ws.State)
 	}
 
+	cfg.Model = strings.TrimSpace(cfg.Model)
+	cfg.Skills, cfg.MCP = dedupe(cfg.Skills), dedupe(cfg.MCP)
+	if !cfg.IsZero() {
+		st, err := w.store.GetSettings(wsID)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkAgentConfig(st.AgentAllow, cfg); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := w.checkBudget(wsID); err != nil {
+		return nil, err
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	t, err := w.store.GetTask(wsID, taskID)
@@ -680,9 +894,21 @@ func (w *WorkstreamManager) StartWorker(wsID, taskID, brief, templateID string) 
 	if t.Status != TaskTodo {
 		return nil, fmt.Errorf("%s is %s; only a todo task can get a worker", t.ID, t.Status)
 	}
+	if len(t.DependsOn) > 0 {
+		all, err := w.store.ListTasks(wsID)
+		if err != nil {
+			return nil, err
+		}
+		if unmet := unmetDeps(t, all); len(unmet) > 0 {
+			return nil, fmt.Errorf("%w: %s waits for %s; start its worker once they are done", ErrTaskDependency, t.ID, strings.Join(unmet, ", "))
+		}
+	}
 	ex, err := w.newExecution(ws, templateID, workerPrompt(ws, t, brief)+w.gitInstructions(ws, t))
 	if err != nil {
 		return nil, err
+	}
+	if !cfg.IsZero() {
+		ex.AgentConfig = &cfg
 	}
 	if err := w.launcher.SubmitWorkstreamExecution(ex, wsID, RoleWorker, t.ID); err != nil {
 		return nil, fmt.Errorf("start worker: %w", err)

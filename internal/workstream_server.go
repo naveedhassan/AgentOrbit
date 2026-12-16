@@ -4,15 +4,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 func (s *Server) registerWorkstreamRoutes() {
 	s.registerSPARoutes()
 	s.mux.HandleFunc("/api/workstreams", s.requireAuth(s.handleWorkstreams))
 	s.mux.HandleFunc("/api/workstreams/", s.requireAuth(s.handleWorkstreams))
+	s.mux.HandleFunc("/api/starters", s.requireAuth(s.handleStarters))
+	s.mux.HandleFunc("/api/pr-inbox", s.requireAuth(s.handlePRInbox))
+	s.registerHostRoutes()
 }
 
 // SetWorkstreams replaces the workstream manager (main wires the one it also
@@ -23,6 +29,10 @@ type createWorkstreamRequest struct {
 	Title   string `json:"title"`
 	RepoURL string `json:"repo_url"`
 	Goal    string `json:"goal"`
+	// Wizard fields: a starter id (its default settings apply) and the
+	// involvement choice, which maps to autonomy and overrides the starter.
+	Starter  string `json:"starter,omitempty"`
+	Autonomy string `json:"autonomy,omitempty"`
 }
 
 func (s *Server) handleWorkstreams(w http.ResponseWriter, r *http.Request) {
@@ -45,7 +55,81 @@ func (s *Server) handleWorkstreams(w http.ResponseWriter, r *http.Request) {
 		}
 	case len(parts) == 3 && r.Method == http.MethodGet:
 		if ws, ok := s.loadWorkstream(w, r, parts[2]); ok {
-			writeJSON(w, http.StatusOK, ws)
+			s.writeWorkstreamView(w, ws)
+		}
+	case len(parts) == 3 && r.Method == http.MethodPatch:
+		var req struct {
+			Title    *string        `json:"title"`
+			Pinned   *bool          `json:"pinned"`
+			Settings map[string]any `json:"settings"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, "Invalid request body", http.StatusBadRequest)
+			return
+		}
+		ws, err := s.workstreams.UpdateWorkstream(userFrom(r), parts[2], req.Title, req.Pinned, req.Settings)
+		s.writeWorkstreamResult(w, parts[2], ws, err)
+	case len(parts) == 4 && r.Method == http.MethodPost && parts[3] == "state":
+		var req struct {
+			State string `json:"state"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, "Invalid request body", http.StatusBadRequest)
+			return
+		}
+		ws, err := s.workstreams.SetStateFor(userFrom(r), parts[2], req.State)
+		s.writeWorkstreamResult(w, parts[2], ws, err)
+	case len(parts) == 4 && r.Method == http.MethodPost && parts[3] == "messages":
+		ws, ok := s.loadWorkstream(w, r, parts[2])
+		if !ok {
+			return
+		}
+		var req struct {
+			Text  string `json:"text"`
+			Queue bool   `json:"queue"` // always queued until Phase 4 adds mid-turn interrupt
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, "Invalid request body", http.StatusBadRequest)
+			return
+		}
+		err := s.workstreams.SendMessage(ws.ID, userFrom(r).ID, req.Text)
+		switch {
+		case errors.Is(err, ErrInvalidWorkstream):
+			writeJSONError(w, "text is required", http.StatusBadRequest)
+		case err != nil:
+			log.Printf("workstream message %s: %v", ws.ID, err)
+			writeJSONError(w, "Internal error", http.StatusInternalServerError)
+		default:
+			writeJSON(w, http.StatusAccepted, map[string]any{"queued": true})
+		}
+	case len(parts) == 4 && r.Method == http.MethodGet && parts[3] == "agents":
+		ws, ok := s.loadWorkstream(w, r, parts[2])
+		if !ok {
+			return
+		}
+		agents, err := s.workstreams.ListAgents(ws.ID)
+		if err != nil {
+			log.Printf("list agents %s: %v", ws.ID, err)
+			writeJSONError(w, "Internal error", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, agents)
+	case len(parts) == 6 && r.Method == http.MethodPost && parts[3] == "agents" && parts[5] == "interrupt":
+		ws, ok := s.loadWorkstream(w, r, parts[2])
+		if !ok {
+			return
+		}
+		err := s.workstreams.InterruptAgent(r.Context(), ws.ID, parts[4], "the user")
+		switch {
+		case errors.Is(err, ErrInvalidWorkstream):
+			writeJSONError(w, "Agent not found in this workstream", http.StatusNotFound)
+		case errors.Is(err, ErrAgentNotRunning):
+			writeJSONError(w, "Agent is not running a turn", http.StatusConflict)
+		case err != nil:
+			log.Printf("interrupt %s/%s: %v", ws.ID, parts[4], err)
+			writeJSONError(w, "Internal error", http.StatusInternalServerError)
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"interrupted": parts[4]})
 		}
 	case len(parts) == 3 && r.Method == http.MethodDelete:
 		err := s.workstreams.Delete(userFrom(r), parts[2])
@@ -60,6 +144,14 @@ func (s *Server) handleWorkstreams(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeJSON(w, http.StatusOK, map[string]any{"deleted": parts[2]})
 		}
+	case len(parts) >= 4 && len(parts) <= 6 && parts[3] == "automations":
+		s.handleWorkstreamAutomations(w, r, parts)
+	case len(parts) >= 4 && len(parts) <= 6 && parts[3] == "prs":
+		s.handleWorkstreamPRs(w, r, parts)
+	case len(parts) >= 5 && r.Method == http.MethodPut && parts[3] == "files":
+		s.handleWorkstreamFilePut(w, r, parts[2], strings.Join(parts[4:], "/"))
+	case len(parts) >= 6 && r.Method == http.MethodPost && parts[3] == "files" && parts[len(parts)-1] == "comments":
+		s.handleWorkstreamFileComment(w, r, parts[2], strings.Join(parts[4:len(parts)-1], "/"))
 	case len(parts) >= 4 && r.Method == http.MethodGet && parts[3] == "files":
 		s.handleWorkstreamFiles(w, r, parts[2], strings.Join(parts[4:], "/"))
 	case len(parts) == 4 && r.Method == http.MethodGet && parts[3] == "tasks":
@@ -90,11 +182,95 @@ func (s *Server) handleWorkstreams(w http.ResponseWriter, r *http.Request) {
 		if ws, ok := s.loadWorkstream(w, r, parts[2]); ok {
 			s.handleWorkstreamEvents(w, r, ws)
 		}
+	case len(parts) == 4 && r.Method == http.MethodGet && parts[3] == "activity":
+		ws, ok := s.loadWorkstream(w, r, parts[2])
+		if !ok {
+			return
+		}
+		before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+		limit := 50
+		if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 {
+			limit = min(n, 200)
+		}
+		rows, err := s.workstreams.store.ListActivity(ws.ID, before, limit)
+		if err != nil {
+			log.Printf("list activity %s: %v", ws.ID, err)
+			writeJSONError(w, "Internal error", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, rows)
+	case len(parts) == 4 && r.Method == http.MethodGet && parts[3] == "notifications":
+		ws, ok := s.loadWorkstream(w, r, parts[2])
+		if !ok {
+			return
+		}
+		list, err := s.workstreams.ListNotifications(ws.ID, r.URL.Query().Get("unacked") == "1")
+		if err != nil {
+			log.Printf("list notifications %s: %v", ws.ID, err)
+			writeJSONError(w, "Internal error", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	case len(parts) >= 5 && r.Method == http.MethodPost && parts[3] == "notifications" && parts[4] == "ack" && len(parts) <= 6:
+		// POST .../notifications/ack acknowledges all; .../ack/{id} one.
+		ws, ok := s.loadWorkstream(w, r, parts[2])
+		if !ok {
+			return
+		}
+		var id int64
+		if len(parts) == 6 {
+			var err error
+			if id, err = strconv.ParseInt(parts[5], 10, 64); err != nil || id <= 0 {
+				writeJSONError(w, "Invalid notification id", http.StatusBadRequest)
+				return
+			}
+		}
+		n, err := s.workstreams.AckNotifications(ws.ID, id)
+		if err != nil {
+			log.Printf("ack notifications %s: %v", ws.ID, err)
+			writeJSONError(w, "Internal error", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"acked": n})
+	case len(parts) == 4 && r.Method == http.MethodGet && parts[3] == "usage":
+		s.handleWorkstreamUsage(w, r, parts[2])
 	case len(parts) >= 2:
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Server) writeWorkstreamResult(w http.ResponseWriter, id string, ws *Workstream, err error) {
+	switch {
+	case errors.Is(err, ErrWorkstreamNotFound):
+		writeJSONError(w, "Workstream not found", http.StatusNotFound)
+	case errors.Is(err, ErrInvalidWorkstream):
+		writeJSONError(w, err.Error(), http.StatusBadRequest)
+	case err != nil:
+		log.Printf("update workstream %s: %v", id, err)
+		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+	default:
+		s.writeWorkstreamView(w, ws)
+	}
+}
+
+// workstreamView is a workstream with its typed settings, so the SPA can
+// read them in the same call.
+type workstreamView struct {
+	*Workstream
+	Settings WorkstreamSettings `json:"settings"`
+}
+
+func (s *Server) writeWorkstreamView(w http.ResponseWriter, ws *Workstream) {
+	st, err := s.workstreams.store.GetSettings(ws.ID)
+	if err != nil {
+		log.Printf("get settings %s: %v", ws.ID, err)
+		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+		return
+	}
+	st.Notifications = st.Notifications.masked()
+	writeJSON(w, http.StatusOK, workstreamView{ws, st})
 }
 
 func (s *Server) handleCreateWorkstream(w http.ResponseWriter, r *http.Request) {
@@ -103,9 +279,24 @@ func (s *Server) handleCreateWorkstream(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-	ws, err := s.workstreams.CreateWorkstream(userFrom(r).ID, req.Title, req.RepoURL, req.Goal)
+	settings := map[string]any{}
+	if req.Starter != "" {
+		st, ok := GetStarter(req.Starter)
+		if !ok {
+			writeJSONError(w, "unknown starter", http.StatusBadRequest)
+			return
+		}
+		for k, v := range st.Settings {
+			settings[k] = v
+		}
+	}
+	if req.Autonomy != "" {
+		settings["autonomy"] = req.Autonomy
+	}
+	ws, err := s.workstreams.CreateWorkstreamWith(userFrom(r).ID, req.Title, req.RepoURL, req.Goal, settings)
 	if errors.Is(err, ErrInvalidWorkstream) {
-		writeJSONError(w, "title is required", http.StatusBadRequest)
+		msg := strings.TrimPrefix(err.Error(), ErrInvalidWorkstream.Error()+": ")
+		writeJSONError(w, msg, http.StatusBadRequest)
 		return
 	}
 	if err != nil {
@@ -146,18 +337,53 @@ func (s *Server) handleWorkstreamEvents(w http.ResponseWriter, r *http.Request, 
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	fmt.Fprint(w, "event: ready\ndata: {}\n\n")
+
+	// Replay what the client missed while disconnected. When the buffer no
+	// longer covers the gap, a plain "ready" is enough: the client refetches
+	// everything after a reconnect.
+	var sent int64
+	if last, err := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64); err == nil && last > 0 {
+		if missed, ok := s.workstreams.ChangesSince(ws.ID, last); ok {
+			sent = last
+			for _, c := range missed {
+				writeChange(w, c)
+				sent = c.Seq
+			}
+		}
+	}
 	flusher.Flush()
 
+	heartbeat := time.NewTicker(s.sseHeartbeat())
+	defer heartbeat.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-heartbeat.C:
+			fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
 		case c := <-ch:
-			data, _ := json.Marshal(c)
-			fmt.Fprintf(w, "event: change\ndata: %s\n\n", data)
+			if c.Seq <= sent {
+				continue // already replayed
+			}
+			writeChange(w, c)
 			flusher.Flush()
 		}
 	}
+}
+
+func writeChange(w http.ResponseWriter, c WorkstreamChange) {
+	data, _ := json.Marshal(c)
+	fmt.Fprintf(w, "id: %d\nevent: change\ndata: %s\n\n", c.Seq, data)
+}
+
+// sseHeartbeat is how often an idle stream writes a comment line, so proxies
+// do not close it. Tests shorten it with the heartbeat field.
+func (s *Server) sseHeartbeat() time.Duration {
+	if s.heartbeat > 0 {
+		return s.heartbeat
+	}
+	return 25 * time.Second
 }
 
 // handleWorkstreamFiles lists the shared folder (rel == "") or returns one file.
@@ -176,6 +402,18 @@ func (s *Server) handleWorkstreamFiles(w http.ResponseWriter, r *http.Request, i
 		writeJSON(w, http.StatusOK, list)
 		return
 	}
+	if r.URL.Query().Get("raw") == "1" {
+		b, ct, err := s.workstreams.ReadRawImage(ws.ID, rel)
+		if err != nil {
+			writeJSONError(w, "File not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		w.Write(b)
+		return
+	}
 	fc, err := s.workstreams.ReadFile(ws.ID, rel)
 	if errors.Is(err, ErrFileNotFound) {
 		writeJSONError(w, "File not found", http.StatusNotFound)
@@ -187,4 +425,79 @@ func (s *Server) handleWorkstreamFiles(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	writeJSON(w, http.StatusOK, fc)
+}
+
+// handleStarters lists the embedded workstream starters for the wizard.
+func (s *Server) handleStarters(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	list, err := LoadStarters()
+	if err != nil {
+		log.Printf("load starters: %v", err)
+		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+// handleWorkstreamFilePut writes a shared file. It needs If-Match: <etag> to
+// replace a file or If-None-Match: * to create one (412 on conflict).
+func (s *Server) handleWorkstreamFilePut(w http.ResponseWriter, r *http.Request, id, rel string) {
+	ws, ok := s.loadWorkstream(w, r, id)
+	if !ok {
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxFileWrite+1))
+	if err != nil {
+		writeJSONError(w, "File too large (limit 256 KiB)", http.StatusRequestEntityTooLarge)
+		return
+	}
+	ifNone := strings.TrimSpace(r.Header.Get("If-None-Match")) == "*"
+	etag, err := s.workstreams.WriteFile(ws.ID, rel, r.Header.Get("If-Match"), ifNone, body)
+	switch {
+	case errors.Is(err, ErrFileNotFound):
+		writeJSONError(w, "File not found", http.StatusNotFound)
+	case errors.Is(err, ErrFileForbidden):
+		writeJSONError(w, "This path cannot be written", http.StatusForbidden)
+	case errors.Is(err, ErrFileTooLarge):
+		writeJSONError(w, "File too large (limit 256 KiB)", http.StatusRequestEntityTooLarge)
+	case errors.Is(err, ErrFilePrecondition):
+		writeJSONError(w, err.Error(), http.StatusPreconditionRequired)
+	case errors.Is(err, ErrFileConflict):
+		writeJSONError(w, "The file changed since you opened it", http.StatusPreconditionFailed)
+	case err != nil:
+		log.Printf("write file %s/%s: %v", ws.ID, rel, err)
+		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+	default:
+		w.Header().Set("ETag", etag)
+		writeJSON(w, http.StatusOK, map[string]any{"path": strings.Trim(rel, "/"), "etag": etag})
+	}
+}
+
+// handleWorkstreamFileComment sends the lead a comment about a shared file.
+func (s *Server) handleWorkstreamFileComment(w http.ResponseWriter, r *http.Request, id, rel string) {
+	ws, ok := s.loadWorkstream(w, r, id)
+	if !ok {
+		return
+	}
+	var req struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSONError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	err := s.workstreams.CommentOnFile(ws.ID, userFrom(r).ID, rel, req.Text)
+	switch {
+	case errors.Is(err, ErrFileNotFound):
+		writeJSONError(w, "File not found", http.StatusNotFound)
+	case errors.Is(err, ErrInvalidWorkstream):
+		writeJSONError(w, err.Error(), http.StatusBadRequest)
+	case err != nil:
+		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+	default:
+		writeJSON(w, http.StatusAccepted, map[string]any{"queued": true})
+	}
 }
