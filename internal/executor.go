@@ -13,6 +13,29 @@ type Executor struct {
 	templates    *TemplateRegistry
 	cancel       context.CancelFunc
 	lastGC       time.Time
+	hosts        *HostScheduler // nil: every sandbox runs on the local daemon
+}
+
+// SetHostScheduler turns on host placement: a queued execution starts only once
+// a host with free capacity (and matching labels) is chosen for it.
+func (e *Executor) SetHostScheduler(h *HostScheduler) { e.hosts = h }
+
+// placeOnHost reports whether a queued execution has a host and may start.
+// Pooled templates stay on the local daemon, where their pool lives.
+func (e *Executor) placeOnHost(ex *Execution) bool {
+	if e.hosts == nil {
+		return true
+	}
+	localOnly := false
+	if t := e.templates.Get(ex.TemplateID); t != nil && t.PoolSize > 0 {
+		localOnly = true
+	}
+	_, ok, err := e.hosts.EnsureFor(ex.ID, e.store.ExecutionHostLabels(ex.ID), localOnly, e.store.ExecutionWorkstreamID(ex.ID) != "")
+	if err != nil {
+		log.Printf("exec %s: host placement: %v", ex.ID[:8], err)
+		return false
+	}
+	return ok
 }
 
 func NewExecutor(o *Orchestrator, store *Store, cfg *Config, templates *TemplateRegistry) *Executor {
@@ -81,6 +104,9 @@ func (e *Executor) processQueued(ctx context.Context) {
 		wsID, active, workerCap, isWorker := e.store.WorkerSlots(ex.ID, started)
 		if isWorker && active >= workerCap {
 			continue
+		}
+		if !e.placeOnHost(ex) {
+			continue // waits in the queue until a host frees up
 		}
 		select {
 		case e.orchestrator.provisionSem <- struct{}{}:
