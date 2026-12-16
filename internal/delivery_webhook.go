@@ -3,6 +3,9 @@ package internal
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -51,21 +54,37 @@ func (a *WebhookAdapter) Deliver(ctx context.Context, ex *Execution, output json
 		payload["artifacts"] = ex.Artifacts
 	}
 
-	body, err := json.Marshal(payload)
+	return a.post(ctx, cfg.WebhookURL, payload, map[string]string{"X-Execution-Id": ex.ID}, "", cfg.WebhookHeaders)
+}
+
+// post sends v as JSON to url. Extra headers (maps) are applied in order, so
+// template-configured headers win. A non-empty secret adds
+// X-Signature-256: sha256=<hex HMAC-SHA256 of the body>; the secret is never
+// part of an error.
+func (a *WebhookAdapter) post(ctx context.Context, url string, v any, headers map[string]string, secret string, more ...map[string]string) error {
+	body, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshal delivery payload: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", cfg.WebhookURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("create delivery request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Execution-Id", ex.ID)
-
-	for k, v := range cfg.WebhookHeaders {
+	for k, v := range headers {
 		req.Header.Set(k, v)
+	}
+	for _, m := range more {
+		for k, v := range m {
+			req.Header.Set(k, v)
+		}
+	}
+	if secret != "" {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(body)
+		req.Header.Set("X-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	}
 
 	resp, err := a.client.Do(req)
