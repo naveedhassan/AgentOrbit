@@ -1,0 +1,10 @@
+{
+  "id": "self-improving",
+  "title": "Self-improving loop",
+  "description": "Nightly mining of PR comments into patterns, plus daily spec-drift and weekly upkeep checks.",
+  "goal_prompt": "Name the repository areas and the spec to keep in line with the code.",
+  "goal_hints": ["Say where the spec lives.", "Say which review comments count as recurring.", "Create the nightly, drift and upkeep automations from your starter prompts."],
+  "templates": ["lead", "worker"],
+  "role_group": "maintenance",
+  "settings": {"autonomy": "medium", "worker_cap": 2, "max_open_prs": 2}
+}

@@ -1,0 +1,10 @@
+{
+  "id": "personal-review",
+  "title": "Personal review",
+  "description": "Review every PR sent to you for the checks you care about.",
+  "goal_prompt": "Describe the checks to run on each PR.",
+  "goal_hints": ["List the file areas and what to look for.", "Say where findings should be written.", "Create a github automation for PRs opened for review."],
+  "templates": ["lead", "worker"],
+  "role_group": "review",
+  "settings": {"autonomy": "medium", "worker_cap": 2}
+}

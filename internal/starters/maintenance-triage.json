@@ -1,0 +1,10 @@
+{
+  "id": "maintenance-triage",
+  "title": "Maintenance and triage",
+  "description": "Work through a backlog of small fixes, dependency bumps and issues.",
+  "goal_prompt": "Describe the backlog or issues to triage.",
+  "goal_hints": ["Link the issue list or label to work from.", "Say which kinds of change are in scope.", "Say how many open PRs at once is acceptable."],
+  "templates": ["lead", "worker"],
+  "role_group": "maintenance",
+  "settings": {"autonomy": "low", "worker_cap": 3, "max_open_prs": 3}
+}
