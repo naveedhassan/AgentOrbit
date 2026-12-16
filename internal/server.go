@@ -125,8 +125,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/templates", s.requireAuth(s.handleListTemplates))
 	if s.mcpProxy != nil {
 		s.mux.Handle("/mcp-proxy/", s.mcpProxy)
-		s.mux.HandleFunc("/api/credentials", s.requireAuth(s.handleCredentials))
-		s.mux.HandleFunc("/api/credentials/", s.requireAuth(s.handleCredentials))
+		s.mux.HandleFunc("/api/credentials", s.requireAdmin(s.handleCredentials))
+		s.mux.HandleFunc("/api/credentials/", s.requireAdmin(s.handleCredentials))
 	}
 
 	if s.llmProxy != nil {
@@ -135,8 +135,8 @@ func (s *Server) registerRoutes() {
 
 	s.mux.Handle("/hooks/", s.webhookHandler)
 
-	s.mux.HandleFunc("/api/triggers", s.requireAuth(s.handleTriggers))
-	s.mux.HandleFunc("/api/triggers/", s.requireAuth(s.handleTriggers))
+	s.mux.HandleFunc("/api/triggers", s.requireAdmin(s.handleTriggers))
+	s.mux.HandleFunc("/api/triggers/", s.requireAdmin(s.handleTriggers))
 
 	s.mux.HandleFunc("/api/sessions/explore", s.requireAuth(s.handleExploreSession))
 	s.mux.HandleFunc("/api/sessions/assist", s.requireAuth(s.handleAssistSession))
@@ -145,7 +145,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/sandboxes/", s.requireAuth(s.handleSandboxes))
 	s.mux.HandleFunc("/api/sandbox/", s.requireAuth(s.handleSandboxArtifacts))
 
-	s.mux.HandleFunc("/api/metrics", s.requireAuth(s.handleMetrics))
+	s.mux.HandleFunc("/api/metrics", s.requireAdmin(s.handleMetrics))
 	s.mux.HandleFunc("/api/templates/", s.requireAuth(s.handleTemplates))
 
 	s.mux.HandleFunc("/api/executions/dead-letters", s.requireAuth(s.handleDeadLetters))

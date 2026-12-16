@@ -214,6 +214,19 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// requireAdmin is requireAuth plus an admin check, for resources that belong to
+// the whole orchestrator rather than to one user (credentials, triggers,
+// metrics).
+func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if u := userFrom(r); u == nil || !u.IsAdmin {
+			writeJSONError(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	})
+}
+
 // loadExecution fetches an execution the caller may access. Another user's
 // execution is reported as not found so IDs cannot be probed.
 func (s *Server) loadExecution(w http.ResponseWriter, r *http.Request, id string) (*Execution, bool) {
