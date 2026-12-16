@@ -1074,7 +1074,7 @@ func (s *Server) handleChatPageByID(w http.ResponseWriter, r *http.Request) {
 	recentExecs := s.chatRecentExecutions(r)
 
 	sandboxAlive, _, _ := s.getContainerStatus(ex)
-	mode := determineMode(ex, sandboxAlive)
+	mode := s.chatMode(ex, sandboxAlive)
 
 	templatesJSON, _ := json.Marshal(templates)
 	recentExecsJSON, _ := json.Marshal(recentExecs)

@@ -81,6 +81,29 @@ func determineMode(ex *Execution, sandboxAlive bool) string {
 	return "view"
 }
 
+// refuseWorkstreamAgent answers 409 and returns true when ex belongs to a
+// workstream. Those agents are driven by the workstream (the lead wakes and
+// resumes them); a person messaging one directly would bypass the lead or run
+// a second turn beside it. Answering questions and approving gates, which the
+// workstream page offers, are separate routes and stay open.
+func (s *Server) refuseWorkstreamAgent(w http.ResponseWriter, ex *Execution) bool {
+	if s.store.ExecutionWorkstreamID(ex.ID) == "" {
+		return false
+	}
+	writeJSONError(w, "this agent belongs to a workstream and is driven by it: answer its questions and approvals from the workstream page", http.StatusConflict)
+	return true
+}
+
+// chatMode is determineMode with the workstream rule applied: a workstream
+// agent's page is read-only, except that a pending gate can still be answered.
+func (s *Server) chatMode(ex *Execution, sandboxAlive bool) string {
+	mode := determineMode(ex, sandboxAlive)
+	if (mode == "steer" || mode == "continue") && s.store.ExecutionWorkstreamID(ex.ID) != "" {
+		return "view"
+	}
+	return mode
+}
+
 func (s *Server) handleChatHistory(w http.ResponseWriter, r *http.Request, execID string) {
 	if r.Method != "GET" {
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -93,7 +116,7 @@ func (s *Server) handleChatHistory(w http.ResponseWriter, r *http.Request, execI
 	}
 
 	sandboxAlive, _, _ := s.getContainerStatus(ex)
-	mode := determineMode(ex, sandboxAlive)
+	mode := s.chatMode(ex, sandboxAlive)
 	resp := buildChatResponse(ex, mode)
 
 	writeJSON(w, http.StatusOK, resp)
@@ -141,6 +164,9 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request, execID s
 	if !ok {
 		return
 	}
+	if s.refuseWorkstreamAgent(w, ex) {
+		return
+	}
 
 	relayReady := make(chan struct{})
 	containerAddr, sandboxPassword, sessionID, err := s.orchestrator.ContinueExecution(r.Context(), ex, req.Message, relayReady)
@@ -168,6 +194,9 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request, execID st
 	}
 	ex, ok := s.loadExecution(w, r, execID)
 	if !ok {
+		return
+	}
+	if s.refuseWorkstreamAgent(w, ex) {
 		return
 	}
 	if ex.SessionPath == "" {

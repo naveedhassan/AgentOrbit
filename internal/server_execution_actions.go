@@ -318,6 +318,9 @@ func (s *Server) handleSteer(w http.ResponseWriter, r *http.Request, execID stri
 	if !ok {
 		return
 	}
+	if s.refuseWorkstreamAgent(w, ex) {
+		return
+	}
 	if ex.State != StateExecuting {
 		writeJSONError(w, fmt.Sprintf("Execution is in state %s, not executing", ex.State), http.StatusBadRequest)
 		return

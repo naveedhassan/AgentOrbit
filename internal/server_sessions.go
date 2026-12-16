@@ -145,6 +145,9 @@ func (s *Server) handleTakeover(w http.ResponseWriter, r *http.Request, execID s
 		return
 	}
 
+	if s.refuseWorkstreamAgent(w, ex) {
+		return
+	}
 	if ex.State != StateExecuting && ex.State != StateAwaitingApproval {
 		writeJSONError(w, fmt.Sprintf("Execution is in state %s, not executing or awaiting_approval", ex.State), http.StatusBadRequest)
 		return
