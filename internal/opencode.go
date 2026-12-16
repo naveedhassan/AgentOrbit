@@ -129,8 +129,69 @@ type MessageResponse struct {
 }
 
 type MessageInfo struct {
-	ID   string `json:"id"`
-	Role string `json:"role"`
+	ID    string          `json:"id"`
+	Role  string          `json:"role"`
+	Time  *MessageTime    `json:"time,omitempty"`
+	Error json.RawMessage `json:"error,omitempty"`
+}
+
+// MessageTime holds OpenCode's message timestamps. Completed is zero while the
+// assistant is still working on the message.
+type MessageTime struct {
+	Created   int64 `json:"created,omitempty"`
+	Completed int64 `json:"completed,omitempty"`
+}
+
+// AgentTurnError is a turn that OpenCode ended with an error, for example a
+// rejected model call. OpenCode still answers 200 and marks the assistant
+// message complete, so the error is only visible in info.error.
+type AgentTurnError struct {
+	Name    string
+	Message string
+	Status  int
+}
+
+func (e *AgentTurnError) Error() string {
+	s := "agent turn failed: " + e.Name
+	if e.Message != "" {
+		s += ": " + e.Message
+	}
+	if e.Status != 0 {
+		s += fmt.Sprintf(" (status %d)", e.Status)
+	}
+	return s
+}
+
+// turnError returns the error recorded on an assistant message, or nil.
+func (m MessageInfo) turnError() error {
+	if len(m.Error) == 0 || string(m.Error) == "null" {
+		return nil
+	}
+	var e struct {
+		Name string `json:"name"`
+		Data struct {
+			Message    string `json:"message"`
+			StatusCode int    `json:"statusCode"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(m.Error, &e); err != nil {
+		return &AgentTurnError{Name: "unknown", Message: truncate(string(m.Error), 200)}
+	}
+	if e.Name == "" {
+		e.Name = "unknown"
+	}
+	return &AgentTurnError{Name: e.Name, Message: e.Data.Message, Status: e.Data.StatusCode}
+}
+
+// responseError reports the error in a blocking /message response body.
+func responseError(body []byte) error {
+	var r struct {
+		Info MessageInfo `json:"info"`
+	}
+	if json.Unmarshal(body, &r) != nil {
+		return nil
+	}
+	return r.Info.turnError()
 }
 
 func (c *OpenCodeClient) SendMessage(ctx context.Context, addr, sessionID, prompt string) (json.RawMessage, error) {
@@ -165,6 +226,9 @@ func (c *OpenCodeClient) SendMessage(ctx context.Context, addr, sessionID, promp
 		return nil, fmt.Errorf("send message: status %d: %s", resp.StatusCode, string(data))
 	}
 
+	if err := responseError(data); err != nil {
+		return nil, err
+	}
 	return json.RawMessage(data), nil
 }
 

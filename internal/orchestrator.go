@@ -410,6 +410,10 @@ func (o *Orchestrator) provisionAndExecute(ctx context.Context, ex *Execution) {
 			return
 		}
 		log.Printf("exec %s: send message attempt %d: %v", ex.ID[:8], attempt+1, err)
+		var turnErr *AgentTurnError
+		if errors.As(err, &turnErr) {
+			break // the model rejected the turn; sending the same prompt again will not help
+		}
 	}
 	if err != nil {
 		o.handleExecutionError(ex, fmt.Errorf("send message: %w", err))
@@ -781,14 +785,26 @@ func (o *Orchestrator) activityToucher(execID string) func() {
 
 // assistantResponse builds a SendMessage-shaped response from the session's
 // last assistant message; ok is false while there is none.
-func assistantResponse(msgs []SessionMessagesResponse) (json.RawMessage, bool) {
+// assistantResponse returns the latest assistant message once it is finished.
+// An assistant message OpenCode has not completed yet (a session.idle that
+// arrives early) is not a response, and one that ended in an error is returned
+// as that error instead of as an answer.
+func assistantResponse(msgs []SessionMessagesResponse) (json.RawMessage, bool, error) {
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Info.Role == "assistant" {
-			b, err := json.Marshal(map[string]any{"info": msgs[i].Info, "parts": msgs[i].Parts})
-			return b, err == nil
+		m := msgs[i]
+		if m.Info.Role != "assistant" {
+			continue
 		}
+		if err := m.Info.turnError(); err != nil {
+			return nil, false, err
+		}
+		if m.Info.Time != nil && m.Info.Time.Completed == 0 {
+			return nil, false, nil
+		}
+		b, err := json.Marshal(map[string]any{"info": m.Info, "parts": m.Parts})
+		return b, err == nil, nil
 	}
-	return nil, false
+	return nil, false, nil
 }
 
 func (o *Orchestrator) runAgentWithGates(ctx context.Context, oc AgentClient, addr, sessionID, prompt string, ex *Execution) (json.RawMessage, error) {
@@ -853,7 +869,11 @@ func (o *Orchestrator) runAgentWithGates(ctx context.Context, oc AgentClient, ad
 				log.Printf("exec %s: read messages after idle: %v", ex.ID[:8], err)
 				continue
 			}
-			if resp, ok := assistantResponse(msgs); ok {
+			resp, ok, err := assistantResponse(msgs)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
 				return resp, nil
 			}
 		case gate := <-gateCh:
