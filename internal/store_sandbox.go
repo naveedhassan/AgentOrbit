@@ -17,6 +17,16 @@ func (s *Store) CreateSandbox(sb *Sandbox) error {
 	if containerIP == "" {
 		containerIP = ""
 	}
+	// A continuation reuses the sc-<execution> container name and subdomain, so
+	// an earlier row for the same container is stale. Retire it (freeing the
+	// unique subdomain and its IP) instead of failing the insert.
+	if _, err := s.db.Exec(
+		`UPDATE sandboxes SET status = 'stopped', container_ip = '', subdomain = subdomain || '~' || id
+		 WHERE (subdomain = ? OR (container_id = ? AND container_id != '')) AND id != ?`,
+		sb.Subdomain, sb.ContainerID, sb.ID,
+	); err != nil {
+		return err
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO sandboxes (id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,

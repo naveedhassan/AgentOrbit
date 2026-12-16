@@ -1295,9 +1295,12 @@ func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, m
 		LastActive:  o.now(),
 		CreatedAt:   o.now(),
 	}
-	o.store.CreateSandbox(sb)
+	if err := o.store.CreateSandbox(sb); err != nil {
+		o.manager.StopContainer(containerName)
+		return "", "", "", fmt.Errorf("save continuation sandbox: %w", err)
+	}
 
-	fullPrompt := buildContinuationPrompt(ex, message)
+	fullPrompt := o.continuationPrompt(ex, message)
 
 	go func() {
 		defer o.notifyResumeDone(ex.ID)
@@ -1469,7 +1472,7 @@ func (o *Orchestrator) continueWithPending(ctx context.Context, ex *Execution, m
 		return "", "", "", fmt.Errorf("create continuation session: %w", err)
 	}
 
-	fullPrompt := buildContinuationPrompt(ex, message)
+	fullPrompt := o.continuationPrompt(ex, message)
 
 	go func() {
 		defer o.notifyResumeDone(ex.ID)
@@ -1537,6 +1540,54 @@ func (o *Orchestrator) continueWithPending(ctx context.Context, ex *Execution, m
 // conversation as read-only context and appends the new follow-up question.
 // This is used by all continuation paths (restore, replay) so the model never
 // sees unanswered user messages in the session and re-executes them.
+// continuationPrompt picks the resume prompt. A chat follow-up treats the
+// earlier task as finished. A workstream lead or worker that is woken or has
+// its question answered is in the middle of its assignment, so it gets that
+// assignment back and is told to carry on.
+func (o *Orchestrator) continuationPrompt(ex *Execution, message string) string {
+	if o.store.ExecutionWorkstreamID(ex.ID) != "" {
+		return buildWorkstreamResumePrompt(ex, message)
+	}
+	return buildContinuationPrompt(ex, message)
+}
+
+// buildWorkstreamResumePrompt restores the original assignment (unmasked) and
+// a short tail of what the agent said so far, then the new message.
+func buildWorkstreamResumePrompt(ex *Execution, message string) string {
+	var chatLog []ChatMessage
+	if err := json.Unmarshal(ex.ChatLog, &chatLog); err != nil || len(chatLog) == 0 {
+		return message
+	}
+	var b strings.Builder
+	b.WriteString("You are resuming your work in a workstream; this is a new session. Your original assignment was:\n\n")
+	first := 0
+	for i, m := range chatLog {
+		if m.Role == "user" {
+			b.WriteString(m.Content)
+			first = i + 1
+			break
+		}
+	}
+	var said []string
+	for _, m := range chatLog[first:] {
+		if m.Role != "assistant" {
+			continue
+		}
+		if t := strings.TrimSpace(m.Content); t != "" {
+			said = append(said, truncate(t, 400))
+		}
+	}
+	if len(said) > 6 {
+		said = said[len(said)-6:]
+	}
+	if len(said) > 0 {
+		b.WriteString("\n\nWhat you said and did so far, most recent last:\n- " + strings.Join(said, "\n- "))
+	}
+	b.WriteString("\n\nNew message for you:\n" + message)
+	b.WriteString("\n\nContinue the assignment from where you stopped. Do not repeat steps you already completed; if unsure, check list_tasks and the shared folder first. Use ask_user only for a question the assignment and this message do not settle.")
+	return b.String()
+}
+
 func buildContinuationPrompt(ex *Execution, message string) string {
 	var chatLog []ChatMessage
 	if err := json.Unmarshal(ex.ChatLog, &chatLog); err != nil || len(chatLog) == 0 {
@@ -1617,7 +1668,7 @@ func (o *Orchestrator) continueWithReplay(ctx context.Context, ex *Execution, me
 		return "", "", "", fmt.Errorf("create session: %w", err)
 	}
 
-	fullPrompt := buildContinuationPrompt(ex, message)
+	fullPrompt := o.continuationPrompt(ex, message)
 
 	sandboxID := uuid.New().String()[:8]
 	sb := &Sandbox{
@@ -1632,7 +1683,10 @@ func (o *Orchestrator) continueWithReplay(ctx context.Context, ex *Execution, me
 		LastActive:  o.now(),
 		CreatedAt:   o.now(),
 	}
-	o.store.CreateSandbox(sb)
+	if err := o.store.CreateSandbox(sb); err != nil {
+		o.manager.StopContainer(containerName)
+		return "", "", "", fmt.Errorf("save continuation sandbox: %w", err)
+	}
 
 	go func() {
 		defer o.notifyResumeDone(ex.ID)
