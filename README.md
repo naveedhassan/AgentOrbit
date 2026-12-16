@@ -109,7 +109,6 @@ Templates are JSON files in `templates/` that define an agent's model, data sour
 | `explorer` | Claude Sonnet 4 | Explores the knowledge base and surfaces relevant documents. |
 | `kb-assistant` | Claude Sonnet 4 | Q&A assistant over the knowledge base. |
 | `data-analyzer` | Claude Sonnet 4 | Researches and analyzes live data, trends, and benchmarks. |
-| `library-docs` | Minimax M3 | Fetches up-to-date library documentation via Context7 MCP. |
 | `shell-tutor` | Claude Sonnet 4 | Teaches bash/shell commands interactively. |
 | `ipl-standings` | Claude Sonnet 4 | Cricket data analysis. |
 | `quick-test` | Claude Sonnet 4 | Minimal smoke-test template. |
@@ -232,7 +231,7 @@ make restart-recover
 make logs
 
 # Seed a credential into the running orchestrator
-make seed-credential ARGS="-service context7 -auth-type None -base-url https://mcp.context7.com/mcp -templates library-docs"
+make seed-credential ARGS="-service foo -auth-type Bearer -token xxx -base-url https://mcp.example.com/mcp -templates explorer"
 ```
 
 ### Project structure
