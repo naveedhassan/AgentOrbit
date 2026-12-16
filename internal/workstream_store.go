@@ -393,3 +393,35 @@ func (s *Store) WorkerSlots(execID string, launchedByWS map[string][]string) (ws
 	s.db.QueryRow(q, args...).Scan(&active)
 	return ws.String, active + len(launched), workerCap, true
 }
+
+// ExecutionWorkstreamInfo says which workstream an execution belongs to and
+// what part it plays, for labelling it outside the workstream UI. ok is false
+// for an execution that is not part of a workstream.
+type ExecutionWorkstreamInfo struct {
+	WorkstreamID string
+	Title        string
+	Role         string
+	TaskID       string
+}
+
+func (s *Store) ExecutionWorkstreamInfo(execID string) (ExecutionWorkstreamInfo, bool) {
+	var info ExecutionWorkstreamInfo
+	var role, task sql.NullString
+	err := s.db.QueryRow(`SELECT w.id, w.title, e.role, e.task_id FROM executions e
+		JOIN workstreams w ON w.id = e.workstream_id WHERE e.id = ?`, execID).
+		Scan(&info.WorkstreamID, &info.Title, &role, &task)
+	if err != nil {
+		return ExecutionWorkstreamInfo{}, false
+	}
+	info.Role, info.TaskID = role.String, task.String
+	return info, true
+}
+
+// Label is the sidebar name: "Title · worker TASK-1" or "Title · lead".
+func (i ExecutionWorkstreamInfo) Label() string {
+	l := i.Title + " · " + i.Role
+	if i.TaskID != "" {
+		l += " " + i.TaskID
+	}
+	return l
+}

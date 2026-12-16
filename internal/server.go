@@ -1027,22 +1027,7 @@ func (s *Server) handleChatPage(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	var recentExecs []map[string]interface{}
-	execs, err := s.store.ListExecutions(userFrom(r), 20)
-	if err == nil {
-		for _, ex := range execs {
-			recentExecs = append(recentExecs, map[string]interface{}{
-				"ID":         ex.ID,
-				"TemplateID": ex.TemplateID,
-				"State":      ex.State,
-				"CreatedAt":  ex.CreatedAt.Format(time.RFC3339),
-				"UpdatedAt":  ex.UpdatedAt.Format(time.RFC3339),
-			})
-		}
-	}
-	if recentExecs == nil {
-		recentExecs = []map[string]interface{}{}
-	}
+	recentExecs := s.chatRecentExecutions(r)
 
 	templatesJSON, _ := json.Marshal(templates)
 	recentExecsJSON, _ := json.Marshal(recentExecs)
@@ -1086,22 +1071,7 @@ func (s *Server) handleChatPageByID(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	var recentExecs []map[string]interface{}
-	execs, err := s.store.ListExecutions(userFrom(r), 20)
-	if err == nil {
-		for _, ex2 := range execs {
-			recentExecs = append(recentExecs, map[string]interface{}{
-				"ID":         ex2.ID,
-				"TemplateID": ex2.TemplateID,
-				"State":      ex2.State,
-				"CreatedAt":  ex2.CreatedAt.Format(time.RFC3339),
-				"UpdatedAt":  ex2.UpdatedAt.Format(time.RFC3339),
-			})
-		}
-	}
-	if recentExecs == nil {
-		recentExecs = []map[string]interface{}{}
-	}
+	recentExecs := s.chatRecentExecutions(r)
 
 	sandboxAlive, _, _ := s.getContainerStatus(ex)
 	mode := determineMode(ex, sandboxAlive)
@@ -1109,12 +1079,42 @@ func (s *Server) handleChatPageByID(w http.ResponseWriter, r *http.Request) {
 	templatesJSON, _ := json.Marshal(templates)
 	recentExecsJSON, _ := json.Marshal(recentExecs)
 
+	var workstream interface{}
+	if info, ok := s.store.ExecutionWorkstreamInfo(execID); ok {
+		workstream = map[string]string{"ID": info.WorkstreamID, "Title": info.Title}
+	}
+
 	s.renderTemplate(w, "chat", map[string]interface{}{
 		"ExecutionID":      execID,
+		"Workstream":       workstream,
 		"Templates":        template.JS(templatesJSON),
 		"RecentExecutions": template.JS(recentExecsJSON),
 		"InitialMode":      mode,
 	})
+}
+
+// chatRecentExecutions builds the chat sidebar list. Executions that belong
+// to a workstream are named after it, so a bare "worker" says which one.
+func (s *Server) chatRecentExecutions(r *http.Request) []map[string]interface{} {
+	out := []map[string]interface{}{}
+	execs, err := s.store.ListExecutions(userFrom(r), 20)
+	if err != nil {
+		return out
+	}
+	for _, ex := range execs {
+		item := map[string]interface{}{
+			"ID":         ex.ID,
+			"TemplateID": ex.TemplateID,
+			"State":      ex.State,
+			"CreatedAt":  ex.CreatedAt.Format(time.RFC3339),
+			"UpdatedAt":  ex.UpdatedAt.Format(time.RFC3339),
+		}
+		if info, ok := s.store.ExecutionWorkstreamInfo(ex.ID); ok {
+			item["Name"] = info.Label()
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 func formatTimePtr(t *time.Time) string {
