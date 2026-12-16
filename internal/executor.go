@@ -254,7 +254,12 @@ func (e *Executor) processTimedOut(ctx context.Context) {
 		e.orchestrator.transition(ex, StateTimedOut, "execution timeout", &Execution{Error: reason})
 		e.orchestrator.cleanupContainer(ex)
 
-		if ex.Attempt < ex.MaxAttempts {
+		// A workstream worker that timed out fails at once. Running it again
+		// from scratch repeats the same wait, and the lead, told by the
+		// failure event, can start a fresh worker with a better brief.
+		if role == RoleWorker {
+			e.orchestrator.transition(ex, StateDeadLetter, "timeout: worker not retried", &Execution{Error: reason})
+		} else if ex.Attempt < ex.MaxAttempts {
 			nextAttempt := ex.Attempt + 1
 			backoff := e.orchestrator.backoffDuration(nextAttempt)
 			nextRetry := e.orchestrator.now().Add(backoff)

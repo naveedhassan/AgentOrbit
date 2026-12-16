@@ -401,13 +401,30 @@ func TestTimeoutSilentWorkerAt30MinutesButNotBefore(t *testing.T) {
 
 	newTestExecutor(w.testEnv).processTimedOut(context.Background())
 
-	if got := w.get(t, silent.ID); got.State != StateRetrying || !strings.Contains(got.Error, "no agent activity for 30m0s") {
+	if got := w.get(t, silent.ID); got.State != StateDeadLetter || !strings.Contains(got.Error, "no agent activity for 30m0s") {
 		t.Errorf("silent: %s %q", got.State, got.Error)
 	}
 	for name, ex := range map[string]*Execution{"quiet 29m": quiet, "busy": busy, "20m without any event": noActivityYet} {
 		if got := w.get(t, ex.ID).State; got != StateExecuting {
 			t.Errorf("%s: %s, want still executing (a worker over 15 minutes is not killed)", name, got)
 		}
+	}
+}
+
+// A worker that timed out is not run again from scratch: it fails at once, the
+// lead hears about it, and the lead decides whether to start another.
+func TestTimeoutWorkerFailsAtOnceAndNeverRetries(t *testing.T) {
+	w := newWSEnv(t)
+	silent := w.timedOutExec(t, RoleWorker, RoleWorker, 31*time.Minute, 31*time.Minute)
+
+	newTestExecutor(w.testEnv).processTimedOut(context.Background())
+
+	got := w.get(t, silent.ID)
+	if got.State != StateDeadLetter || got.Attempt != 1 {
+		t.Fatalf("worker = %s attempt %d, want dead_letter on attempt 1", got.State, got.Attempt)
+	}
+	if s := w.states(t, silent.ID); len(s) != 2 || s[0] != StateTimedOut || s[1] != StateDeadLetter {
+		t.Errorf("transitions = %v, want timed_out then dead_letter", s)
 	}
 }
 
@@ -418,7 +435,7 @@ func TestTimeoutWorkerCeilingAt4HoursEvenWhenActive(t *testing.T) {
 
 	newTestExecutor(w.testEnv).processTimedOut(context.Background())
 
-	if got := w.get(t, over.ID); got.State != StateRetrying || !strings.Contains(got.Error, "timed out after 4h0m0s") {
+	if got := w.get(t, over.ID); got.State != StateDeadLetter || !strings.Contains(got.Error, "timed out after 4h0m0s") {
 		t.Errorf("over ceiling: %s %q", got.State, got.Error)
 	}
 	if got := w.get(t, under.ID).State; got != StateExecuting {
@@ -457,7 +474,7 @@ func TestTimeoutTemplateOverridesDefaults(t *testing.T) {
 	old := w.timedOutExec(t, RoleWorker, RoleWorker, 11*time.Minute, 1*time.Minute)
 	newTestExecutor(w.testEnv).processTimedOut(context.Background())
 	for _, ex := range []*Execution{silent, old} {
-		if got := w.get(t, ex.ID).State; got != StateRetrying {
+		if got := w.get(t, ex.ID).State; got != StateDeadLetter {
 			t.Errorf("%s: %s", ex.ID[:6], got)
 		}
 	}
