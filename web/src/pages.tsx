@@ -2,9 +2,10 @@ import { useState, type FormEvent } from 'react'
 import { Link, Navigate, useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from './api'
-import { useTasks, useWorkstream, useWorkstreamEvents, useWorkstreams } from './hooks'
+import { useTasks, useWorkstream, useWorkstreams } from './hooks'
 import { FilesTab } from './FilesTab'
 import { WaitingList } from './WaitingList'
+import { SetupWizard } from './SetupWizard'
 
 export function LoginPage({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [username, setUsername] = useState('')
@@ -45,6 +46,7 @@ export function WorkstreamListPage() {
   const [title, setTitle] = useState('')
   const [repo, setRepo] = useState('')
   const [goal, setGoal] = useState('')
+  const [wizard, setWizard] = useState(false)
   const create = useMutation({
     mutationFn: () => api.createWorkstream({ title, repo_url: repo, goal }),
     onSuccess: (ws) => {
@@ -80,7 +82,16 @@ export function WorkstreamListPage() {
       </section>
       <section className="card">
         <h2>New workstream</h2>
-        <form
+        {wizard ? (
+          <SetupWizard onCancel={() => setWizard(false)} />
+        ) : (
+          <p>
+            <button type="button" className="btn" onClick={() => setWizard(true)}>
+              Set up with wizard
+            </button>
+          </p>
+        )}
+        {!wizard && <form
           onSubmit={(e) => {
             e.preventDefault()
             create.mutate()
@@ -91,7 +102,7 @@ export function WorkstreamListPage() {
             <input value={title} onChange={(e) => setTitle(e.target.value)} />
           </label>
           <label>
-            Repository URL
+            Repository URL (optional)
             <input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="https://github.com/org/repo" />
           </label>
           <label>
@@ -102,7 +113,7 @@ export function WorkstreamListPage() {
             Start
           </button>
           {create.isError && <p className="error">{(create.error as Error).message}</p>}
-        </form>
+        </form>}
       </section>
     </main>
   )
@@ -112,7 +123,6 @@ const TABS = ['Agents', 'Tasks', 'PRs', 'Files'] as const
 
 export function WorkstreamPage() {
   const { id = '' } = useParams()
-  useWorkstreamEvents(id)
   const ws = useWorkstream(id)
   const tasks = useTasks(id)
   const [tab, setTab] = useState<(typeof TABS)[number]>('Tasks')

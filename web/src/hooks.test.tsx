@@ -44,6 +44,21 @@ describe('useWorkstreamEvents', () => {
     expect(es.closed).toBe(true)
   })
 
+  it('invalidates the activity feed on an activity change', () => {
+    const qc = new QueryClient()
+    const spy = vi.spyOn(qc, 'invalidateQueries')
+    const es = new FakeES()
+    render(
+      <QueryClientProvider client={qc}>
+        <Probe es={es} />
+      </QueryClientProvider>,
+    )
+    es.emit('change', { kind: 'activity' })
+    expect(spy.mock.calls.map((c) => (c[0] as { queryKey: unknown[] }).queryKey)).toContainEqual([
+      'workstream', 'ws-1', 'activity',
+    ])
+  })
+
   it('refetches everything after a dropped connection', () => {
     const qc = new QueryClient()
     const spy = vi.spyOn(qc, 'invalidateQueries')

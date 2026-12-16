@@ -1,7 +1,10 @@
 import { Link, Route, Routes } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiError } from './api'
-import { LoginPage, WorkstreamListPage, WorkstreamPage } from './pages'
+import { LoginPage, WorkstreamListPage } from './pages'
+import { ReviewInboxPage } from './workspace/ReviewInboxPage'
+import { HostsPage } from './workspace/HostsPage'
+import { WorkspacePage } from './workspace/WorkspacePage'
 
 export function App() {
   const qc = useQueryClient()
@@ -23,6 +26,8 @@ export function App() {
         </Link>
         <span>
           <Link to="/">Workstreams</Link>
+          <Link to="/reviews">Reviews</Link>
+          <Link to="/hosts">Hosts</Link>
           <a href="/dashboard">Executions</a>
           <button
             className="link"
@@ -38,7 +43,9 @@ export function App() {
       </nav>
       <Routes>
         <Route path="/" element={<WorkstreamListPage />} />
-        <Route path="/workstreams/:id" element={<WorkstreamPage />} />
+        <Route path="/reviews" element={<ReviewInboxPage />} />
+        <Route path="/hosts" element={<HostsPage />} />
+        <Route path="/workstreams/:id/:panel?" element={<WorkspacePage />} />
       </Routes>
     </>
   )

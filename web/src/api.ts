@@ -1,4 +1,4 @@
-import type { FileContent, FileEntry, Task, Waiting, Workstream } from './types'
+import type { Activity, Host, HostInput, HostQueue, HostStatus, AgentInfo, Automation, AutomationInput, AppNotification, FileContent, FileEntry, MergeMethod, PRFull, PRSummary, ReviewEvent, Starter, Task, Waiting, Workstream, WorkstreamSettings, WorkstreamUsage } from './types'
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -29,6 +29,10 @@ const json = (body: unknown): RequestInit => ({
   body: JSON.stringify(body),
 })
 
+const encodePath = (p: string) => p.split('/').map(encodeURIComponent).join('/')
+
+const patch = (body: unknown): RequestInit => ({ ...json(body), method: 'PATCH' })
+
 export const api = {
   // The server's login handler takes a form and replies with a redirect to
   // the dashboard; the cookie is set on that response.
@@ -46,12 +50,78 @@ export const api = {
   },
   workstreams: () => request<Workstream[]>('/api/workstreams'),
   workstream: (id: string) => request<Workstream>(`/api/workstreams/${id}`),
-  createWorkstream: (b: { title: string; repo_url: string; goal: string }) =>
+  createWorkstream: (b: { title: string; repo_url: string; goal: string; starter?: string; autonomy?: string }) =>
     request<Workstream>('/api/workstreams', json(b)),
+  starters: () => request<Starter[]>('/api/starters'),
+  patchWorkstream: (id: string, b: { title?: string; pinned?: boolean; settings?: Partial<WorkstreamSettings> }) =>
+    request<Workstream>(`/api/workstreams/${id}`, patch(b)),
+  setState: (id: string, state: 'active' | 'paused' | 'archived') =>
+    request<Workstream>(`/api/workstreams/${id}/state`, json({ state })),
+  sendMessage: (id: string, text: string) =>
+    request<{ queued: boolean }>(`/api/workstreams/${id}/messages`, json({ text, queue: true })),
+  activity: (id: string, limit = 100) => request<Activity[]>(`/api/workstreams/${id}/activity?limit=${limit}`),
+  interrupt: (id: string, execId: string) =>
+    request<{ interrupted: string }>(`/api/workstreams/${id}/agents/${encodeURIComponent(execId)}/interrupt`, {
+      method: 'POST',
+    }),
+  usage: (id: string) => request<WorkstreamUsage>(`/api/workstreams/${id}/usage`),
+  agents: (id: string) => request<AgentInfo[]>(`/api/workstreams/${id}/agents`),
   tasks: (id: string) => request<Task[]>(`/api/workstreams/${id}/tasks`),
   files: (id: string) => request<FileEntry[]>(`/api/workstreams/${id}/files`),
   file: (id: string, path: string) =>
     request<FileContent>(`/api/workstreams/${id}/files/${path.split('/').map(encodeURIComponent).join('/')}`),
+  /** Saves a file. Pass the etag it was read with, or null to create it (If-None-Match: *). */
+  saveFile: (id: string, path: string, content: string, etag: string | null) =>
+    request<{ path: string; etag: string }>(`/api/workstreams/${id}/files/${encodePath(path)}`, {
+      method: 'PUT',
+      headers: etag === null ? { 'If-None-Match': '*' } : { 'If-Match': etag },
+      body: content,
+    }),
+  commentFile: (id: string, path: string, text: string) =>
+    request<{ queued: boolean }>(`/api/workstreams/${id}/files/${encodePath(path)}/comments`, json({ text })),
+  rawFileUrl: (id: string, path: string) => `/api/workstreams/${id}/files/${encodePath(path)}?raw=1`,
+  notifications: (id: string) => request<AppNotification[]>(`/api/workstreams/${id}/notifications?unacked=1`),
+  ackNotifications: (id: string, nid?: number) =>
+    request<{ acked: number }>(`/api/workstreams/${id}/notifications/ack${nid ? `/${nid}` : ''}`, { method: 'POST' }),
+  prs: (id: string) => request<PRSummary[]>(`/api/workstreams/${id}/prs`),
+  pr: (id: string, n: number) => request<PRFull>(`/api/workstreams/${id}/prs/${n}`),
+  /** The diff route answers text/plain, not the JSON envelope. */
+  async prDiff(id: string, n: number): Promise<string> {
+    const res = await fetch(`/api/workstreams/${id}/prs/${n}/diff`, { credentials: 'same-origin' })
+    if (!res.ok) throw new ApiError(res.status, res.statusText)
+    return res.text()
+  },
+  mergePR: (id: string, n: number, method: MergeMethod) =>
+    request<{ merged: number }>(`/api/workstreams/${id}/prs/${n}/merge`, json({ method })),
+  reviewPR: (id: string, n: number, event: ReviewEvent, body: string) =>
+    request<{ reviewed: number }>(`/api/workstreams/${id}/prs/${n}/review`, json({ event, body })),
+  automations: (id: string) => request<Automation[]>(`/api/workstreams/${id}/automations`),
+  createAutomation: (id: string, a: AutomationInput) =>
+    request<Automation>(`/api/workstreams/${id}/automations`, json(a)),
+  patchAutomation: (id: string, aid: string, a: AutomationInput) =>
+    request<Automation>(`/api/workstreams/${id}/automations/${aid}`, { ...json(a), method: 'PATCH' }),
+  deleteAutomation: (id: string, aid: string) =>
+    request<{ deleted: string }>(`/api/workstreams/${id}/automations/${aid}`, { method: 'DELETE' }),
+  approveAutomation: (id: string, aid: string) =>
+    request<Automation>(`/api/workstreams/${id}/automations/${aid}/approve`, { method: 'POST' }),
+  rotateAutomationSecret: (id: string, aid: string) =>
+    request<Automation>(`/api/workstreams/${id}/automations/${aid}/secret`, { method: 'POST' }),
+  testFireAutomation: (id: string, aid: string) =>
+    request<{ fired: string }>(`/api/workstreams/${id}/automations/${aid}/test-fire`, { method: 'POST' }),
+  cronPreview: (id: string, cron: string, tz: string) =>
+    request<{ next: string[] }>(
+      `/api/workstreams/${id}/automations/preview?cron_expr=${encodeURIComponent(cron)}&tz=${encodeURIComponent(tz)}&n=3`,
+    ),
+  prInbox: () => request<PRSummary[]>('/api/pr-inbox'),
+  hosts: () => request<Host[]>('/api/hosts'),
+  createHost: (h: HostInput) => request<Host>('/api/hosts', json(h)),
+  patchHost: (id: string, b: { name?: string; capacity?: number; status?: HostStatus; labels?: Record<string, string> }) =>
+    request<Host>(`/api/hosts/${encodeURIComponent(id)}`, patch(b)),
+  deleteHost: (id: string) => request<{ ok: boolean }>(`/api/hosts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testHost: (id: string) => request<{ ok: boolean; error?: string }>(`/api/hosts/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+  hostQueue: () => request<HostQueue>('/api/hosts/queue'),
+  setGlobalLimit: (n: number) =>
+    request<{ global_limit: number }>('/api/hosts/limits', { ...json({ global_limit: n }), method: 'PUT' }),
   waiting: (id: string) => request<Waiting>(`/api/workstreams/${id}/waiting`),
   answer: (execId: string, answer: string, approved = true) =>
     request<{ execution_id: string }>(`/api/executions/${execId}/answer`, json({ answer, approved })),

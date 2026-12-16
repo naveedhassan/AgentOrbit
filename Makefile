@@ -1,4 +1,4 @@
-.PHONY: build run test clean sandbox-image up down deploy restart-recover logs seed-credential
+.PHONY: build run test web-test clean sandbox-image up down deploy restart-recover logs seed-credential
 
 build:
 	go build -o bin/orchestrator ./cmd/orchestrator
@@ -11,6 +11,9 @@ run: build
 
 test:
 	go test ./... -v
+
+web-test:
+	cd web && npm test
 
 clean:
 	rm -rf bin/

@@ -8,14 +8,32 @@ export const useWorkstream = (id: string) =>
   useQuery({ queryKey: ['workstream', id, 'workstream'], queryFn: () => api.workstream(id) })
 export const useTasks = (id: string) =>
   useQuery({ queryKey: ['workstream', id, 'tasks'], queryFn: () => api.tasks(id) })
+/** Newest-first activity rows (the server order); panels reverse as needed. */
+export const useAgents = (id: string) =>
+  useQuery({ queryKey: ['workstream', id, 'agents'], queryFn: () => api.agents(id) })
+export const useActivity = (id: string) =>
+  useQuery({ queryKey: ['workstream', id, 'activity'], queryFn: () => api.activity(id) })
+export const usePRs = (id: string) =>
+  useQuery({ queryKey: ['workstream', id, 'prs'], queryFn: () => api.prs(id) })
+export const usePR = (id: string, n: number) =>
+  useQuery({ queryKey: ['workstream', id, 'prs', n], queryFn: () => api.pr(id, n) })
+export const useNotifications = (id: string) =>
+  useQuery({ queryKey: ['workstream', id, 'notifications'], queryFn: () => api.notifications(id) })
+export const useAutomations = (id: string) =>
+  useQuery({ queryKey: ['workstream', id, 'automations'], queryFn: () => api.automations(id) })
 export const useWaiting = (id: string) =>
   useQuery({ queryKey: ['workstream', id, 'waiting'], queryFn: () => api.waiting(id) })
 
 /** Maps a server change notification to the query keys it makes stale. */
 export function invalidateForChange(qc: QueryClient, wsId: string, change: WorkstreamChange) {
   const keys: string[] = [change.kind]
+  // kind "activity" maps to the ['workstream', id, 'activity'] key directly.
   // Task status drives "waiting" (in_review) and the derived agents/PR views.
   if (change.kind === 'tasks') keys.push('waiting')
+  // Token usage moves with agent turns, which always write activity rows.
+  if (change.kind === 'activity') keys.push('usage')
+  // File content views are keyed 'file', next to the 'files' listing.
+  if (change.kind === 'files') keys.push('file')
   for (const k of keys) qc.invalidateQueries({ queryKey: ['workstream', wsId, k] })
   if (change.kind === 'workstream') qc.invalidateQueries({ queryKey: ['workstreams'] })
 }
