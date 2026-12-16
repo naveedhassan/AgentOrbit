@@ -5,6 +5,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"sort"
 	"strings"
 )
@@ -33,6 +34,7 @@ type FileContent struct {
 	Content   string `json:"content"`
 	Truncated bool   `json:"truncated"`
 	Binary    bool   `json:"binary"`
+	ETag      string `json:"etag"` // hash of the whole file, for If-Match
 }
 
 // openSharedRoot opens the workstream's folder as an os.Root. Agents write
@@ -69,6 +71,8 @@ func (w *WorkstreamManager) ListFiles(wsID string) ([]FileEntry, error) {
 			return nil
 		}
 		switch {
+		case !d.IsDir() && strings.HasPrefix(path.Base(p), tmpFilePrefix):
+			return nil // an in-flight atomic write
 		case d.IsDir():
 			out = append(out, FileEntry{Path: p, Dir: true})
 		case d.Type().IsRegular():
@@ -117,11 +121,26 @@ func (w *WorkstreamManager) ReadFile(wsID, rel string) (*FileContent, error) {
 	}
 	defer f.Close()
 
+	// A file past the view cap is shown truncated and is not editable, so its
+	// etag comes from size and mtime instead of hashing all of it.
+	var tag string
+	var tagErr error
+	if info.Size() > maxFileView {
+		tag = bigFileETag(info)
+	} else {
+		tag, tagErr = etagOf(f)
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+	}
 	buf, err := io.ReadAll(io.LimitReader(f, maxFileView))
 	if err != nil {
 		return nil, err
 	}
 	fc := &FileContent{Path: rel, Size: info.Size(), Truncated: info.Size() > int64(len(buf))}
+	if tagErr == nil {
+		fc.ETag = tag
+	}
 	for _, b := range buf {
 		if b == 0 {
 			fc.Binary, fc.Truncated = true, false
