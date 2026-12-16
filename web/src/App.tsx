@@ -22,7 +22,8 @@ export function App() {
           AgentOrbit
         </Link>
         <span>
-          <a href="/dashboard">Dashboard</a>
+          <Link to="/">Workstreams</Link>
+          <a href="/dashboard">Executions</a>
           <button
             className="link"
             onClick={async () => {
