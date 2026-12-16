@@ -1,5 +1,5 @@
 {
-  "model": "openrouter/anthropic/claude-sonnet-4",
+  "model": "openrouter/deepseek/deepseek-v4-flash",
   "instructions": ["/home/agent/.templates/worker/AGENTS.md"],
   "mcp": {
     "orchestrator": {

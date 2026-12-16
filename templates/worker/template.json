@@ -3,7 +3,7 @@
   "name": "Workstream Worker",
   "version": "1.0.0",
   "description": "Worker agent of a workstream: does one task from the lead's brief in its own sandbox.",
-  "model": "openrouter/anthropic/claude-sonnet-4",
+  "model": "openrouter/deepseek/deepseek-v4-flash",
   "data_sources": [],
   "credentials_required": ["orchestrator"],
   "sandbox_strategy": "per-execution",

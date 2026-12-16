@@ -3,7 +3,7 @@
   "name": "Workstream Lead",
   "version": "1.0.0",
   "description": "Lead agent of a workstream: splits the goal into tasks and starts parallel workers through the built-in orchestrator tools.",
-  "model": "openrouter/anthropic/claude-sonnet-4",
+  "model": "openrouter/deepseek/deepseek-v4-flash",
   "data_sources": [],
   "credentials_required": ["orchestrator"],
   "sandbox_strategy": "per-execution",
