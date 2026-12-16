@@ -1,0 +1,105 @@
+package internal
+
+import (
+	"context"
+	"strings"
+	"testing"
+)
+
+// A worker whose answered turn asks for a tool permission parks in
+// awaiting_approval with the container left up; approving replies to that
+// container and the turn finishes.
+func TestResumedWorkerTurnParksOnPermissionGateAndApprovalContinuesIt(t *testing.T) {
+	w := newWSEnv(t)
+	user := newTestAccount(t, w.store, "alice", "tok-a", false)
+	ws, err := w.ws.CreateWorkstream(user.ID, "Ship it", "", "goal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.ws.CreateTask(ws.ID, "one", "")
+	ex, err := w.ws.StartWorker(ws.ID, "TASK-1", "brief", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.setState(t, ex, StateExecuting, map[string]any{
+		"session_id": "ses-old", "session_path": "/backup/TASK-1",
+		"chat_log": string(chatLogJSON(t, ChatMessage{Role: "user", Content: "t"}, ChatMessage{Role: "assistant", Content: "asking"})),
+	})
+	if err := w.o.askUser(ex.ID, "which word?"); err != nil {
+		t.Fatal(err)
+	}
+	parked := w.get(t, ex.ID)
+
+	// The resumed turn asks to run a command before it can finish.
+	w.agent.asyncFn = func(ctx context.Context) error { return nil }
+	w.agent.gate = &PermissionEvent{ID: "per_1", ToolType: "bash", Title: "echo pear > word.txt"}
+	if err := w.o.AnswerExecution(context.Background(), parked, "pear", true); err != nil {
+		t.Fatal(err)
+	}
+
+	gated := waitForState(t, w.testEnv, ex.ID, StateAwaitingApproval)
+	if gated.PendingAction == nil || gated.PendingAction.Tool != "bash" || gated.PendingAction.PermissionID != "per_1" {
+		t.Fatalf("pending action = %+v", gated.PendingAction)
+	}
+	sb, err := w.store.GetSandbox(gated.SandboxID)
+	if err != nil || sb == nil || !strings.HasPrefix(sb.ContainerID, "sc-") {
+		t.Fatalf("execution points at sandbox %+v (err %v), want the sc- continuation container", sb, err)
+	}
+	if gated.SessionID == "ses-old" {
+		t.Error("the gated execution still points at the old session")
+	}
+	for _, name := range w.rt.stoppedList() {
+		if name == sb.ContainerID {
+			t.Fatalf("container %s was stopped while its gate is pending", name)
+		}
+	}
+	if got := containerNameFrom(gated, sb); got != sb.ContainerID {
+		t.Errorf("approval would address %s, want %s", got, sb.ContainerID)
+	}
+
+	// Approve: the permission reply goes out and the turn finishes.
+	w.agent.idleOnSub = true
+	w.agent.messages = []SessionMessagesResponse{userMsg("q"), assistantReply("wrote it")}
+	if err := w.o.AnswerExecution(context.Background(), gated, "", true); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, w.testEnv, ex.ID, StateCompleted)
+	w.agent.mu.Lock()
+	resp := append([]string(nil), w.agent.permResp...)
+	w.agent.mu.Unlock()
+	if len(resp) != 1 || resp[0] != "per_1:once" {
+		t.Errorf("permission replies = %v", resp)
+	}
+}
+
+// A long resumed turn is not cut off by a blocking request's timeout: workstream
+// agents resume through prompt_async, never the blocking send.
+func TestResumedWorkerTurnUsesPromptAsync(t *testing.T) {
+	w := newWSEnv(t)
+	user := newTestAccount(t, w.store, "alice", "tok-a", false)
+	ws, _ := w.ws.CreateWorkstream(user.ID, "Ship it", "", "goal")
+	w.ws.CreateTask(ws.ID, "one", "")
+	ex, _ := w.ws.StartWorker(ws.ID, "TASK-1", "brief", "")
+	w.setState(t, ex, StateExecuting, map[string]any{
+		"session_id": "ses-old", "session_path": "/backup/TASK-1",
+		"chat_log": string(chatLogJSON(t, ChatMessage{Role: "user", Content: "t"}, ChatMessage{Role: "assistant", Content: "asking"})),
+	})
+	if err := w.o.askUser(ex.ID, "q?"); err != nil {
+		t.Fatal(err)
+	}
+	w.agent.asyncFn = func(ctx context.Context) error { return nil }
+	w.agent.idleOnSub = true
+	w.agent.messages = []SessionMessagesResponse{userMsg("q"), assistantReply("done")}
+	w.agent.sendFn = nil
+	before := w.agent.asyncCalls
+	if err := w.o.AnswerExecution(context.Background(), w.get(t, ex.ID), "a", true); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, w.testEnv, ex.ID, StateCompleted)
+	w.agent.mu.Lock()
+	calls := w.agent.asyncCalls - before
+	w.agent.mu.Unlock()
+	if calls != 1 {
+		t.Errorf("PromptAsync calls = %d, want 1", calls)
+	}
+}

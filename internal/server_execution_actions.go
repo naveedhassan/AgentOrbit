@@ -49,7 +49,7 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, execID st
 	}
 
 	oc := NewOpenCodeClient(sb.Password)
-	containerName := "sb-" + ex.ID
+	containerName := containerNameFrom(ex, sb)
 	containerAddr := fmt.Sprintf("%s:4096", containerName)
 
 	if err := oc.RespondPermission(r.Context(), containerAddr, ex.SessionID, ex.PendingAction.PermissionID, "once"); err != nil {
@@ -128,7 +128,7 @@ func (s *Server) deliverAndComplete(w http.ResponseWriter, r *http.Request, ex *
 
 	s.orchestrator.transition(ex, StateCompleted, "operator approved", nil)
 
-	containerName := "sb-" + ex.ID
+	containerName := s.orchestrator.containerNameFor(ex)
 	if ex.PoolPS == nil {
 		if err := s.orchestrator.manager.PreserveSession(context.Background(), ex, containerName, s.orchestrator.cfg.DataRoot); err != nil {
 			log.Printf("approve %s: preserve session: %v", ex.ID, err)
@@ -177,7 +177,7 @@ func (s *Server) handleApproveWithEdit(w http.ResponseWriter, r *http.Request, e
 	}
 
 	oc := NewOpenCodeClient(sb.Password)
-	containerName := "sb-" + ex.ID
+	containerName := containerNameFrom(ex, sb)
 	containerAddr := fmt.Sprintf("%s:4096", containerName)
 
 	if err := oc.RespondPermission(r.Context(), containerAddr, ex.SessionID, ex.PendingAction.PermissionID, "once"); err != nil {
@@ -229,7 +229,7 @@ func (s *Server) handleReject(w http.ResponseWriter, r *http.Request, execID str
 		sb, err := s.store.GetSandbox(ex.SandboxID)
 		if err == nil && sb != nil {
 			oc := NewOpenCodeClient(sb.Password)
-			containerName := "sb-" + ex.ID
+			containerName := containerNameFrom(ex, sb)
 			containerAddr := fmt.Sprintf("%s:4096", containerName)
 			oc.RespondPermission(r.Context(), containerAddr, ex.SessionID, ex.PendingAction.PermissionID, "reject")
 		}
@@ -294,7 +294,7 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request, execID strin
 		sb, err := s.store.GetSandbox(ex.SandboxID)
 		if err == nil && sb != nil {
 			oc := NewOpenCodeClient(sb.Password)
-			containerName := "sb-" + ex.ID
+			containerName := containerNameFrom(ex, sb)
 			containerAddr := fmt.Sprintf("%s:4096", containerName)
 			if err := oc.DeleteSession(r.Context(), containerAddr, ex.SessionID); err != nil {
 				log.Printf("stop %s: delete session: %v", execID, err)

@@ -708,6 +708,23 @@ func (o *Orchestrator) SteerExecution(execID, message, reason string) error {
 	return o.store.InsertStateLog(execID, StateExecuting, StateExecuting, logEntry)
 }
 
+// containerNameFrom is the container an execution's live sandbox runs in. A
+// resumed workstream turn runs in sc-<id>, everything else in sb-<id>.
+func containerNameFrom(ex *Execution, sb *Sandbox) string {
+	if sb != nil && (strings.HasPrefix(sb.ContainerID, "sb-") || strings.HasPrefix(sb.ContainerID, "sc-")) {
+		return sb.ContainerID
+	}
+	return "sb-" + ex.ID
+}
+
+func (o *Orchestrator) containerNameFor(ex *Execution) string {
+	var sb *Sandbox
+	if ex.SandboxID != "" {
+		sb, _ = o.store.GetSandbox(ex.SandboxID)
+	}
+	return containerNameFrom(ex, sb)
+}
+
 func (o *Orchestrator) cleanupContainer(ex *Execution) {
 	if ex.PoolPS != nil {
 		if o.pool != nil {
@@ -716,7 +733,7 @@ func (o *Orchestrator) cleanupContainer(ex *Execution) {
 		ex.PoolPS = nil
 		return
 	}
-	containerName := "sb-" + ex.ID
+	containerName := o.containerNameFor(ex)
 	if o.manager.ContainerExists(containerName) {
 		if err := o.manager.StopContainer(containerName); err != nil {
 			log.Printf("cleanup container %s: %v", containerName, err)
@@ -910,6 +927,8 @@ func (o *Orchestrator) handlePermissionGate(ex *Execution, gate *PermissionEvent
 	o.transition(ex, StateAwaitingApproval, fmt.Sprintf("gate: %s (%s)", gate.ToolType, gate.ID), &Execution{
 		PermissionID:  gate.ID,
 		PendingAction: pa,
+		SandboxID:     ex.SandboxID, // a resumed turn runs in a different sandbox and session
+		SessionID:     ex.SessionID,
 	})
 	if o.chatRelay != nil {
 		gatePayload := map[string]interface{}{
@@ -983,7 +1002,7 @@ func (o *Orchestrator) completeExecution(ctx context.Context, ex *Execution, oc 
 		}
 		ex.PendingAction = pa
 
-		containerName := "sb-" + ex.ID
+		containerName := o.containerNameFor(ex)
 		if ex.PoolPS == nil {
 			if err := o.manager.PreserveSession(ctx, ex, containerName, o.cfg.DataRoot); err != nil {
 				log.Printf("exec %s: preserve session before gate: %v", ex.ID[:8], err)
@@ -1054,7 +1073,7 @@ func (o *Orchestrator) completeExecution(ctx context.Context, ex *Execution, oc 
 		return
 	}
 
-	containerName := "sb-" + ex.ID
+	containerName := o.containerNameFor(ex)
 	if ex.PoolPS == nil {
 		if err := o.manager.PreserveSession(ctx, ex, containerName, o.cfg.DataRoot); err != nil {
 			log.Printf("exec %s: preserve session: %v", ex.ID[:8], err)
@@ -1090,7 +1109,7 @@ func (o *Orchestrator) ContinueAfterGate(ctx context.Context, ex *Execution) {
 	}
 
 	oc := o.newAgent(sb.Password)
-	containerName := "sb-" + ex.ID
+	containerName := containerNameFrom(ex, sb)
 	containerAddr := fmt.Sprintf("%s:4096", containerName)
 
 	if err := o.transition(ex, StateExecuting, "operator approved, resuming", nil); err != nil {
@@ -1308,7 +1327,32 @@ func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, m
 			<-relayReady
 		}
 		bgCtx := context.Background()
-		resp, err := oc.SendMessage(bgCtx, containerAddr, sessionID, fullPrompt)
+		var resp json.RawMessage
+		var err error
+		if o.store.ExecutionWorkstreamID(ex.ID) != "" {
+			// Workstream agents resume like a first turn: prompt_async (no
+			// 5 minute request cap) and a subscription for permission gates.
+			resp, err = o.runAgentWithGates(bgCtx, oc, containerAddr, sessionID, fullPrompt, ex)
+			var gateErr *GateError
+			if errors.As(err, &gateErr) {
+				if ex.State == StateExecuting {
+					// Park in awaiting_approval with the container left up.
+					// Approving the gate replies to this container and
+					// continues the turn; record where it lives.
+					ex.SandboxID, ex.SessionID = sandboxID, sessionID
+					o.handlePermissionGate(ex, gateErr.Gate)
+					return
+				}
+				// A woken lead stays completed, so there is no state to park
+				// in. Refuse the request so the agent does not hang.
+				if rerr := oc.RespondPermission(bgCtx, containerAddr, sessionID, gateErr.Gate.ID, "reject"); rerr != nil {
+					log.Printf("continue %s: reject gate: %v", ex.ID[:8], rerr)
+				}
+				err = fmt.Errorf("permission gate (%s) on a resumed %s turn is not supported", gateErr.Gate.ToolType, ex.State)
+			}
+		} else {
+			resp, err = oc.SendMessage(bgCtx, containerAddr, sessionID, fullPrompt)
+		}
 		if err != nil {
 			log.Printf("continue %s: send message: %v", ex.ID[:8], err)
 			o.noteResumeErr(ex.ID, err)

@@ -255,10 +255,12 @@ func (a *fakeAgent) SendMessage(ctx context.Context, addr, sessionID, prompt str
 
 func (a *fakeAgent) PromptAsync(ctx context.Context, addr, sessionID, prompt string) error {
 	a.mu.Lock()
-	a.sent = append(a.sent, sentMessage{addr, sessionID, prompt})
 	a.asyncCalls++
 	fn := a.asyncFn
 	err := a.asyncErr
+	if err == nil && fn != nil {
+		a.sent = append(a.sent, sentMessage{addr, sessionID, prompt}) // only an accepted prompt reaches the agent
+	}
 	a.mu.Unlock()
 	if err != nil {
 		return err

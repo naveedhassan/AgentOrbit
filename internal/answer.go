@@ -105,7 +105,7 @@ func (o *Orchestrator) parkIfAsked(ctx context.Context, ex *Execution, oc AgentC
 	}
 	if ex.PoolPS == nil {
 		cur.PoolPS = nil
-		if err := o.manager.PreserveSession(ctx, cur, "sb-"+cur.ID, o.cfg.DataRoot); err != nil {
+		if err := o.manager.PreserveSession(ctx, cur, o.containerNameFor(cur), o.cfg.DataRoot); err != nil {
 			log.Printf("exec %s: preserve session before question: %v", ex.ID[:8], err)
 		} else if cur.SessionPath != "" {
 			if err := o.store.UpdateSessionPath(cur.ID, cur.SessionPath); err != nil {
@@ -196,7 +196,7 @@ func (o *Orchestrator) answerGate(ctx context.Context, ex *Execution, approved b
 		return errors.New("sandbox not found")
 	}
 	oc := o.newAgent(sb.Password)
-	addr := fmt.Sprintf("sb-%s:4096", ex.ID)
+	addr := fmt.Sprintf("%s:4096", containerNameFrom(ex, sb))
 	resp := "once"
 	if !approved {
 		resp = "reject"
