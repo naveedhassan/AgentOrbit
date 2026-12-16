@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api'
 import { useAutomations } from '../hooks'
 import type { Automation, AutomationTrigger } from '../types'
+import { ago } from './status'
 
 const blank = { name: '', trigger_type: 'cron' as AutomationTrigger, cron_expr: '0 9 * * 1-5', tz: 'UTC', message_template: '', filter: '' }
 
@@ -26,13 +27,13 @@ function CronPreview({ wsId, cron, tz }: { wsId: string; cron: string; tz: strin
 /** Shows a webhook signing secret once, with how to use it. */
 function SecretNotice({ secret, onDismiss }: { secret: string; onDismiss: () => void }) {
   return (
-    <div className="card" role="status" data-testid="webhook-secret">
+    <div className="note" role="status" data-testid="webhook-secret">
       <p>
         <strong>Signing secret.</strong> Copy it now; it is not shown again. Sign each delivery body with HMAC-SHA256 and send
         it as <code>X-Signature-256: sha256=&lt;hex&gt;</code>.
       </p>
       <code>{secret}</code>{' '}
-      <button className="btn ghost" onClick={onDismiss}>
+      <button className="btn g" onClick={onDismiss}>
         Done
       </button>
     </div>
@@ -53,6 +54,7 @@ function Row({ wsId, a }: { wsId: string; a: Automation }) {
   const qc = useQueryClient()
   const [msg, setMsg] = useState('')
   const [secret, setSecret] = useState('')
+  const [open, setOpen] = useState(false)
   const done = () => qc.invalidateQueries({ queryKey: ['workstream', wsId, 'automations'] })
   const approve = useMutation({ mutationFn: () => api.approveAutomation(wsId, a.id), onSuccess: done })
   const toggle = useMutation({ mutationFn: () => api.patchAutomation(wsId, a.id, { enabled: !a.enabled }), onSuccess: done })
@@ -71,37 +73,70 @@ function Row({ wsId, a }: { wsId: string; a: Automation }) {
     onError: (e) => setMsg((e as Error).message),
   })
   const when = a.trigger_type === 'cron' ? `${a.cron_expr} (${a.tz})` : `${a.trigger_type} ${JSON.stringify(a.filter)}`
+  // Next run: the server's own cron preview, so it matches the scheduler.
+  const next = useQuery({
+    queryKey: ['workstream', wsId, 'automations', 'preview', a.cron_expr, a.tz],
+    queryFn: () => api.cronPreview(wsId, a.cron_expr, a.tz),
+    enabled: a.trigger_type === 'cron' && a.enabled && a.cron_expr.trim() !== '',
+    retry: false,
+  })
+  const nextAt = next.data?.next?.[0]
+  const nextIn = nextAt ? untilText(Date.parse(nextAt) - Date.now()) : ''
+  const status = !a.approved ? { cls: 'st ip', text: 'needs approval' } : !a.enabled ? { cls: 'st td', text: 'disabled' } : { cls: 'ck', text: 'active' }
   return (
-    <li className="card" data-testid="automation">
-      <strong>{a.name}</strong> <code>{when}</code>{' '}
-      {!a.approved && <span className="badge">Needs approval</span>}
-      {!a.enabled && <span className="badge">Disabled</span>}
-      <p>{a.message_template}</p>
-      <div className="row">
-        {!a.approved && (
-          <button className="btn" onClick={() => approve.mutate()} disabled={approve.isPending}>
-            Approve
-          </button>
-        )}
-        <button className="btn ghost" onClick={() => fire.mutate()} disabled={!a.approved || fire.isPending}>
-          Test fire
-        </button>
-        {a.trigger_type === 'webhook' && (
-          <button className="btn ghost" onClick={() => rotate.mutate()} disabled={rotate.isPending}>
-            Rotate secret
-          </button>
-        )}
-        <button className="btn ghost" onClick={() => toggle.mutate()} disabled={toggle.isPending}>
-          {a.enabled ? 'Disable' : 'Enable'}
-        </button>
-        <button className="btn ghost" onClick={() => remove.mutate()} disabled={remove.isPending}>
-          Delete
-        </button>
-        {msg && <span className="muted" role="status">{msg}</span>}
-      </div>
+    <div data-testid="automation">
+      <button type="button" className="row" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span>
+          {a.name}
+          <br />
+          <span className="num">
+            {when}
+            {a.last_fired_at ? ` · last run ${ago(a.last_fired_at)} ago` : ''}
+            {nextIn ? ` · next in ${nextIn}` : ''}
+          </span>
+        </span>
+        <span className={status.cls}>{status.text}</span>
+      </button>
+      {open && (
+        <div className="detail">
+          {!a.approved && <span className="badge">Needs approval</span>}
+          {!a.enabled && <span className="badge">Disabled</span>}
+          <p>{a.message_template}</p>
+          <div className="actions">
+            {!a.approved && (
+              <button className="btn" onClick={() => approve.mutate()} disabled={approve.isPending}>
+                Approve
+              </button>
+            )}
+            <button className="btn g" onClick={() => fire.mutate()} disabled={!a.approved || fire.isPending}>
+              Test fire
+            </button>
+            {a.trigger_type === 'webhook' && (
+              <button className="btn g" onClick={() => rotate.mutate()} disabled={rotate.isPending}>
+                Rotate secret
+              </button>
+            )}
+            <button className="btn g" onClick={() => toggle.mutate()} disabled={toggle.isPending}>
+              {a.enabled ? 'Disable' : 'Enable'}
+            </button>
+            <button className="btn g" onClick={() => remove.mutate()} disabled={remove.isPending}>
+              Delete
+            </button>
+            {msg && <span className="muted" role="status">{msg}</span>}
+          </div>
+        </div>
+      )}
       {secret && <SecretNotice secret={secret} onDismiss={() => setSecret('')} />}
-    </li>
+    </div>
   )
+}
+
+function untilText(ms: number): string {
+  if (ms <= 0) return 'now'
+  const m = Math.round(ms / 60000)
+  if (m < 60) return `${Math.max(m, 1)}m`
+  if (m < 1440) return `${Math.round(m / 60)}h`
+  return `${Math.round(m / 1440)}d`
 }
 
 /** Workstream automations: list, approve, test-fire, and create with a cron preview. */
@@ -131,20 +166,19 @@ export function AutomationsPanel({ wsId }: { wsId: string }) {
   })
   const set = (k: keyof typeof blank) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value })
   return (
-    <section className="panel">
-      <h2>Automations</h2>
+    <div>
       {isError && <p className="error">Could not load automations.</p>}
       {data && data.length === 0 && <p className="muted">No automations yet.</p>}
       {newSecret && <SecretNotice secret={newSecret} onDismiss={() => setNewSecret('')} />}
-      <ul className="plain">{(data ?? []).map((a) => <Row key={a.id} wsId={wsId} a={a} />)}</ul>
+      {(data ?? []).map((a) => <Row key={a.id} wsId={wsId} a={a} />)}
+      <details style={{ marginTop: 12 }}>
+      <summary>New automation</summary>
       <form
-        className="card"
         onSubmit={(e) => {
           e.preventDefault()
           create.mutate()
         }}
       >
-        <h3>New automation</h3>
         <label>
           Name <input value={f.name} onChange={set('name')} />
         </label>
@@ -184,6 +218,7 @@ export function AutomationsPanel({ wsId }: { wsId: string }) {
           Create
         </button>
       </form>
-    </section>
+      </details>
+    </div>
   )
 }

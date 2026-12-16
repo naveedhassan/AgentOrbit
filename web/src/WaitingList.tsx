@@ -32,11 +32,11 @@ function Item({ wsId, item }: { wsId: string; item: WaitingItem }) {
           </button>
         </form>
       ) : (
-        <div className="row">
+        <div className="actions">
           <button className="btn" onClick={() => answer.mutate({ answer: '', approved: true })} disabled={answer.isPending}>
             Approve
           </button>
-          <button className="btn ghost" onClick={() => answer.mutate({ answer: '', approved: false })} disabled={answer.isPending}>
+          <button className="btn g" onClick={() => answer.mutate({ answer: '', approved: false })} disabled={answer.isPending}>
             Reject
           </button>
         </div>

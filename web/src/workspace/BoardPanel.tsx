@@ -29,8 +29,7 @@ export function BoardPanel({ wsId }: { wsId: string }) {
   const tasks = useTasks(wsId)
   const all = tasks.data ?? []
   return (
-    <section className="card board-card">
-      <h2>Board</h2>
+    <section className="board-card" aria-label="Board">
       {tasks.isLoading && <p className="muted">Loading...</p>}
       {!tasks.isLoading && all.length === 0 && <p className="muted">No tasks yet.</p>}
       <div className="board">
@@ -49,7 +48,7 @@ export function BoardPanel({ wsId }: { wsId: string }) {
                       <strong>{t.id}</strong> {t.title}
                       {blocked.length > 0 && (
                         <div>
-                          <span className="badge s-paused">Blocked by {blocked.join(', ')}</span>
+                          <span className="num">Blocked by {blocked.join(', ')}</span>
                         </div>
                       )}
                       {t.pr_url && (

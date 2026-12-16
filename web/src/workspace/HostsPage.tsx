@@ -45,7 +45,7 @@ function HostRow({ h }: { h: Host }) {
         {Object.keys(h.labels).length > 0 && ` · labels: ${fmtLabels(h.labels)}`}
         {!isLocal && (h.has_credential ? ' · credential stored' : ' · no credential')}
       </p>
-      <div className="row">
+      <div className="actions">
         <label>
           Capacity
           <input aria-label={`Capacity of ${h.name}`} type="number" min={isLocal ? 0 : 1} value={cap} onChange={(e) => setCap(e.target.value)} />
@@ -159,7 +159,7 @@ export function HostQueueView({ queue }: { queue: HostQueue }) {
       <p className="muted">
         {queue.in_use} sandboxes in use{queue.global_limit > 0 ? ` of a global limit of ${queue.global_limit}` : ' (no global limit)'}.
       </p>
-      <div className="row">
+      <div className="actions">
         <label>
           Global limit (0 = unlimited)
           <input aria-label="Global limit" type="number" min={0} value={limit} onChange={(e) => setLimit(e.target.value)} />

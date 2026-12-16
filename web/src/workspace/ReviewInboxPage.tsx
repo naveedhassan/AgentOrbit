@@ -14,16 +14,14 @@ export function ReviewInboxPage() {
         {inbox.isLoading && <p className="muted">Loading...</p>}
         {inbox.isError && <p className="error">{(inbox.error as Error).message}</p>}
         {!inbox.isLoading && !inbox.isError && rows.length === 0 && <p className="muted">Nothing is waiting for review.</p>}
-        <ul className="plain">
-          {rows.map((p) => (
-            <li key={`${p.workstream_id}#${p.number}`}>
-              <Link to={`/workstreams/${p.workstream_id}/prs?pr=${p.number}`}>
-                {p.workstream_title}: #{p.number} {p.task_title}
-              </Link>{' '}
-              <span className="badge">{prBadge(p)}</span>
-            </li>
-          ))}
-        </ul>
+        {rows.map((p) => (
+          <div className="row" key={`${p.workstream_id}#${p.number}`}>
+            <Link to={`/workstreams/${p.workstream_id}/prs?pr=${p.number}`}>
+              {p.workstream_title}: #{p.number} {p.task_title}
+            </Link>
+            <span className="st rv">{prBadge(p)}</span>
+          </div>
+        ))}
       </section>
     </main>
   )

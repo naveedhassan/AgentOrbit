@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { FilesTab } from './FilesTab'
+import { FileList, FilesTab } from './FilesTab'
 
 // The server wraps every success body as {ok, data}.
 const reply = (data: unknown) => new Response(JSON.stringify({ ok: true, data }), { status: 200 })
@@ -170,5 +170,30 @@ describe('FilesTab', () => {
     fireEvent.click(screen.getByText('Send comment'))
     expect(await screen.findByText(/Sent to the lead/)).toBeTruthy()
     expect(calls).toEqual([{ url: '/api/workstreams/ws-1/files/a.md/comments', body: { text: 'fix intro' } }])
+  })
+})
+
+describe('FileList', () => {
+  it('renders folders and files as .kv rows and reports the file picked', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        reply([
+          { path: 'notes', dir: true, size: 0 },
+          { path: 'notes/a.md', dir: false, size: 2048 },
+        ]),
+      ),
+    )
+    const onOpen = vi.fn()
+    const { container } = render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <FileList wsId="ws-1" selected={null} onOpen={onOpen} />
+      </QueryClientProvider>,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: 'a.md' }))
+    expect(onOpen).toHaveBeenCalledWith('notes/a.md')
+    expect(container.querySelectorAll('.kv')).toHaveLength(2)
+    expect(screen.getByText('▸ notes/')).toBeTruthy()
+    expect(screen.getByText('2.0 KB')).toBeTruthy()
   })
 })

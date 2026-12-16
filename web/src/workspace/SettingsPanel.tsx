@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api'
-import { useWorkstream } from '../hooks'
+import { useAgents, useWorkstream } from '../hooks'
 import type { AutoMergeSettings, PRAutoFix, WorkstreamSettings } from '../types'
 import { UsageCard } from './UsageCard'
 
@@ -11,12 +11,16 @@ const AUTONOMY_HINT: Record<WorkstreamSettings['autonomy'], string> = {
   high: 'As medium, and small approved green PRs may merge automatically.',
 }
 
+const cap1 = (s: string) => s[0].toUpperCase() + s.slice(1)
+
 const DEFAULT_FIX: PRAutoFix = { ci: true, comments: true, conflicts: true, update_limit: 3 }
 const DEFAULT_MERGE: AutoMergeSettings = { enabled: false, max_files: 5 }
 
 export function SettingsPanel({ wsId }: { wsId: string }) {
   const qc = useQueryClient()
   const { data: ws } = useWorkstream(wsId)
+  const agents = useAgents(wsId)
+  const usage = useQuery({ queryKey: ['workstream', wsId, 'usage'], queryFn: () => api.usage(wsId) })
   const [title, setTitle] = useState('')
   const [autonomy, setAutonomy] = useState<WorkstreamSettings['autonomy']>('low')
   const [cap, setCap] = useState(1)
@@ -47,9 +51,23 @@ export function SettingsPanel({ wsId }: { wsId: string }) {
   })
   if (!ws) return <p className="muted">Loading...</p>
   const err = [save, pin, state].find((m) => m.isError)?.error as Error | undefined
+  const lead = agents.data?.find((a) => a.role === 'lead')?.model
+  const worker = agents.data?.find((a) => a.role !== 'lead')?.model
+  const fixSet = ws.settings?.pr_auto_fix
+  const fixKinds = fixSet ? ([fixSet.ci && 'CI', fixSet.comments && 'comments', fixSet.conflicts && 'conflicts'].filter(Boolean) as string[]) : []
   return (
-    <section className="card">
-      <h2>Settings</h2>
+    <div>
+      {/* Summary rows (mockup). Environment is fixed to Local Docker: it is the only compute option and the API stores none. */}
+      <div data-testid="settings-summary">
+        <div className="kv"><span>Environment</span><span>Local Docker</span></div>
+        <div className="kv"><span>Orchestrator model</span><span>{lead ?? 'unknown'}</span></div>
+        <div className="kv"><span>Agent model</span><span>{worker ?? (lead ? 'same' : 'unknown')}</span></div>
+        <div className="kv"><span>Autonomy</span><span>{cap1(ws.settings?.autonomy ?? 'low')}</span></div>
+        <div className="kv"><span>Worker cap</span><span>{ws.settings?.worker_cap ?? ws.worker_cap}</span></div>
+        <div className="kv"><span>PR auto-fix</span><span>{fixKinds.length ? `On · ${fixKinds.join(', ')}` : 'Off'}</span></div>
+        <div className="kv"><span>Usage</span><span>{usage.data ? `${usage.data.executions.length} agents · ${usage.data.total.requests} requests` : '...'}</span></div>
+      </div>
+      <h2>Edit</h2>
       <form
         onSubmit={(e) => {
           e.preventDefault()
@@ -107,32 +125,32 @@ export function SettingsPanel({ wsId }: { wsId: string }) {
           Save
         </button>
       </form>
-      <div className="row">
+      <div className="actions">
         <span className={`badge s-${ws.state}`}>{ws.state}</span>
         {ws.state === 'paused' ? (
-          <button className="btn ghost" onClick={() => state.mutate('active')}>
+          <button className="btn g" onClick={() => state.mutate('active')}>
             Resume
           </button>
         ) : (
-          <button className="btn ghost" disabled={ws.state === 'archived'} onClick={() => state.mutate('paused')}>
+          <button className="btn g" disabled={ws.state === 'archived'} onClick={() => state.mutate('paused')}>
             Pause
           </button>
         )}
         {ws.state === 'archived' ? (
-          <button className="btn ghost" onClick={() => state.mutate('active')}>
+          <button className="btn g" onClick={() => state.mutate('active')}>
             Unarchive
           </button>
         ) : (
-          <button className="btn ghost" onClick={() => state.mutate('archived')}>
+          <button className="btn g" onClick={() => state.mutate('archived')}>
             Archive
           </button>
         )}
-        <button className="btn ghost" onClick={() => pin.mutate()}>
+        <button className="btn g" onClick={() => pin.mutate()}>
           {ws.pinned ? 'Unpin' : 'Pin'}
         </button>
       </div>
       {err && <p className="error">{err.message}</p>}
       <UsageCard wsId={wsId} settings={ws.settings} />
-    </section>
+    </div>
   )
 }

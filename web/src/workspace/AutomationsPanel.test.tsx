@@ -21,7 +21,11 @@ describe('AutomationsPanel', () => {
     })
     renderWithQuery(<AutomationsPanel wsId="ws-1" />)
     expect((await screen.findAllByTestId('automation')).length).toBe(2)
-    expect(screen.getByText('Needs approval')).toBeTruthy()
+    // Rows show name, schedule and status; actions open from the row.
+    expect(screen.getByText('needs approval')).toBeTruthy()
+    expect(screen.getByText('active')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /standup/ }))
+    fireEvent.click(screen.getByRole('button', { name: /proposed/ }))
     const test = screen.getAllByText('Test fire')
     expect((test[1] as HTMLButtonElement).disabled).toBe(true)
     fireEvent.click(screen.getByText('Approve'))
@@ -36,6 +40,7 @@ describe('AutomationsPanel', () => {
     })
     renderWithQuery(<AutomationsPanel wsId="ws-1" />)
     await screen.findByTestId('automation')
+    fireEvent.click(screen.getByRole('button', { name: /standup/ }))
     fireEvent.click(screen.getByText('Test fire'))
     expect(await screen.findByText('Sent to the lead')).toBeTruthy()
     expect(calls.some((c) => c.url.endsWith('/a1/test-fire'))).toBe(true)
@@ -65,11 +70,23 @@ describe('AutomationsPanel', () => {
     })
     renderWithQuery(<AutomationsPanel wsId="ws-1" />)
     await screen.findByTestId('automation')
+    fireEvent.click(screen.getByRole('button', { name: /deploys/ }))
     expect(screen.queryByTestId('webhook-secret')).toBeNull()
     fireEvent.click(screen.getByText('Rotate secret'))
     expect((await screen.findByTestId('webhook-secret')).textContent).toContain('abc123secret')
     fireEvent.click(screen.getByText('Done'))
     expect(screen.queryByTestId('webhook-secret')).toBeNull()
+  })
+
+  it('shows last and next run on the row', async () => {
+    const soon = new Date(Date.now() + 48 * 60_000).toISOString()
+    stubApi({
+      [`GET ${A}`]: [auto({ last_fired_at: new Date(Date.now() - 12 * 60_000).toISOString() })],
+      [`GET ${preview}`]: { next: [soon] },
+    })
+    renderWithQuery(<AutomationsPanel wsId="ws-1" />)
+    expect((await screen.findByRole('button', { name: /standup/ })).textContent).toMatch(/last run 12m ago/)
+    expect(await screen.findByText(/next in 4\dm/)).toBeTruthy()
   })
 
   it('shows the server message for an invalid cron', async () => {

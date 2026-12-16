@@ -1,12 +1,70 @@
-import { useState, type FormEvent } from 'react'
+import { useState, type FormEvent, type KeyboardEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api'
-import { useActivity } from '../hooks'
+import { useActivity, useAgents, useWorkstream } from '../hooks'
+import type { Activity } from '../types'
 
-/** Conversation view of the activity feed: what the human said and what the agents reported. */
+type Block =
+  | { type: 'you'; id: number; text: string }
+  | { type: 'bot'; id: number; act: Activity[]; prose?: Activity }
+
+const FAILED = /\b(fail(ed|ure|s)?|error|denied|rejected|blocked)\b/i
+const cut = (s: string, n = 110) => (s.length > n ? `${s.slice(0, n)}...` : s)
+
+/** Event rows can carry a JSON payload; show its summary/message/text instead of the raw object. */
+export function proseText(a: Pick<Activity, 'name' | 'summary'>): string {
+  const raw = a.summary || a.name
+  if (!raw.trimStart().startsWith('{')) return raw
+  try {
+    const o = JSON.parse(raw) as Record<string, unknown>
+    for (const k of ['summary', 'message', 'text']) if (typeof o[k] === 'string' && o[k]) return o[k] as string
+  } catch {
+    /* not JSON: show it as written */
+  }
+  return raw
+}
+
+/** "create_task" + "title=A" reads as "Create task title=A"; a summary that already starts with the name is shown as is. */
+export function actLine(a: Pick<Activity, 'name' | 'summary'>): string {
+  const label = a.name.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase())
+  const sum = cut(a.summary)
+  if (!a.name) return sum
+  if (!sum) return label
+  return sum.toLowerCase().startsWith(label.toLowerCase()) ? sum : `${label} ${sum}`
+}
+
+/**
+ * Turns the activity feed (oldest first) into chat blocks: human messages are "you" bubbles;
+ * consecutive tool calls collect into one framed activity block that leads the next
+ * agent message (event or state change); leftover tool calls form a bot block of their own.
+ */
+export function toBlocks(rows: Activity[]): Block[] {
+  const out: Block[] = []
+  let act: Activity[] = []
+  const flush = () => {
+    if (act.length) out.push({ type: 'bot', id: act[0].id, act })
+    act = []
+  }
+  for (const a of rows) {
+    if (a.kind === 'tool_call') act.push(a)
+    else if (a.kind === 'human_message') {
+      flush()
+      out.push({ type: 'you', id: a.id, text: a.summary || a.name })
+    } else {
+      out.push({ type: 'bot', id: a.id, act, prose: a })
+      act = []
+    }
+  }
+  flush()
+  return out
+}
+
+/** Conversation with the orchestrator: what the human said, tool calls as a framed activity block, and the agents' replies. */
 export function ChatPanel({ wsId }: { wsId: string }) {
   const qc = useQueryClient()
   const feed = useActivity(wsId)
+  const ws = useWorkstream(wsId)
+  const agents = useAgents(wsId)
   const [text, setText] = useState('')
   const send = useMutation({
     mutationFn: (t: string) => api.sendMessage(wsId, t),
@@ -16,37 +74,69 @@ export function ChatPanel({ wsId }: { wsId: string }) {
     },
   })
   // The API is newest-first; a chat reads oldest-first.
-  const rows = [...(feed.data ?? [])]
-    .filter((a) => a.kind === 'human_message' || a.kind === 'event' || a.kind === 'state_change')
-    .reverse()
-  const submit = (e: FormEvent) => {
-    e.preventDefault()
+  const blocks = toBlocks([...(feed.data ?? [])].reverse())
+  const submit = (e?: FormEvent) => {
+    e?.preventDefault()
     const t = text.trim()
-    if (t) send.mutate(t)
+    if (t && !send.isPending) send.mutate(t)
   }
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit()
+  }
+  const autonomy = ws.data?.settings?.autonomy ?? 'low'
+  // Settings carry no model; the lead agent reports the one it runs with.
+  const leadModel = agents.data?.find((a) => a.role === 'lead')?.model
   return (
-    <section className="card chat">
-      <h2>Chat</h2>
-      <ul className="plain chat-log" aria-label="Messages">
-        {feed.isLoading && <li className="muted">Loading...</li>}
-        {!feed.isLoading && rows.length === 0 && <li className="muted">No messages yet.</li>}
-        {rows.map((a) => (
-          <li key={a.id} className={a.kind === 'human_message' ? 'msg human' : 'msg'}>
-            <span className="badge">{a.kind === 'human_message' ? 'you' : a.role || 'system'}</span> {a.summary || a.name}
-          </li>
-        ))}
+    <>
+      <ul className="msgs" aria-label="Messages">
+        {feed.isLoading && <li className="none">Loading...</li>}
+        {!feed.isLoading && blocks.length === 0 && <li className="none">No messages yet.</li>}
+        {blocks.map((b) =>
+          b.type === 'you' ? (
+            <li key={`y${b.id}`} className="you">
+              {b.text}
+            </li>
+          ) : (
+            <li key={`b${b.id}`} className="bot">
+              {b.act.length > 0 && (
+                <div className="act" aria-label="Activity">
+                  {b.act.map((a) => (
+                    <div key={a.id} className={FAILED.test(`${a.name} ${a.summary}`) ? 'f' : undefined}>
+                      {actLine(a)}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {b.prose && (
+                <p>
+                  {b.prose.role && b.prose.role !== 'lead' && <span className="who">{b.prose.role}</span>}
+                  {proseText(b.prose)}
+                </p>
+              )}
+            </li>
+          ),
+        )}
       </ul>
-      <form onSubmit={submit}>
-        <label>
-          Message the lead
-          <textarea value={text} onChange={(e) => setText(e.target.value)} rows={3} />
-        </label>
-        <button className="btn" disabled={send.isPending || !text.trim()}>
-          Send
-        </button>
-        {send.isSuccess && <p className="muted">Queued. The lead reads it when its current turn ends.</p>}
+      <form className="comp" onSubmit={submit}>
+        <textarea
+          aria-label="Message the orchestrator"
+          placeholder="Message the orchestrator...  (Cmd+Enter queues for later)"
+          value={text}
+          rows={2}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={onKey}
+        />
+        <div className="chips">
+          <span className="chip a">{autonomy[0].toUpperCase() + autonomy.slice(1)} autonomy</span>
+          <span className="chip">Orchestrator</span>
+          {leadModel && <span className="chip">{leadModel}</span>}
+          <button className="btn" disabled={send.isPending || !text.trim()}>
+            Send
+          </button>
+        </div>
+        {send.isSuccess && <p className="muted note-line">Queued. The lead reads it when its current turn ends.</p>}
         {send.isError && <p className="error">{(send.error as Error).message}</p>}
       </form>
-    </section>
+    </>
   )
 }
