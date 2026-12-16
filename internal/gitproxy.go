@@ -56,6 +56,9 @@ func ParseGitRepo(repoURL string) (GitRepo, error) {
 	return GitRepo{Owner: parts[0], Name: parts[1]}, nil
 }
 
+// ErrNoRepo is returned by git-backed tools of a workstream without a repository.
+var ErrNoRepo = errors.New("this workstream has no repository, so git and open_pr are unavailable; write results to the shared folder instead")
+
 // BranchPrefix is the only place a workstream's sandboxes may push.
 func BranchPrefix(wsID string) string { return "refs/heads/ws-" + wsID + "/" }
 
@@ -131,6 +134,10 @@ func (p *GitProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ws, err := p.store.GetWorkstream(wsID)
 	if err != nil || ws == nil {
 		http.Error(w, "workstream not found", http.StatusNotFound)
+		return
+	}
+	if strings.TrimSpace(ws.RepoURL) == "" {
+		http.Error(w, ErrNoRepo.Error(), http.StatusConflict)
 		return
 	}
 	want, err := ParseGitRepo(ws.RepoURL)
@@ -321,6 +328,17 @@ type PROpener interface {
 }
 
 func (g *GitHubClient) do(ctx context.Context, method, path string, in, out any) (int, error) {
+	return g.doURL(ctx, method, g.apiBase+path, in, out)
+}
+
+func (g *GitHubClient) doURL(ctx context.Context, method, target string, in, out any) (int, error) {
+	return g.doAccept(ctx, method, target, "application/vnd.github+json", in, out)
+}
+
+// doAccept is doURL with a chosen Accept header (the diff media type).
+// When out is a *string the raw body is stored there instead of decoded.
+func (g *GitHubClient) doAccept(ctx context.Context, method, target, accept string, in, out any) (int, error) {
+	path := strings.TrimPrefix(target, g.apiBase)
 	token, err := githubToken(g.creds)
 	if err != nil {
 		return 0, err
@@ -330,12 +348,12 @@ func (g *GitHubClient) do(ctx context.Context, method, path string, in, out any)
 		b, _ := json.Marshal(in)
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, g.apiBase+path, rd)
+	req, err := http.NewRequestWithContext(ctx, method, target, rd)
 	if err != nil {
 		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Accept", accept)
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -348,6 +366,10 @@ func (g *GitHubClient) do(ctx context.Context, method, path string, in, out any)
 	if resp.StatusCode >= 300 {
 		return resp.StatusCode, fmt.Errorf("github %s %s: %d %s", method, path, resp.StatusCode, truncate(string(raw), 300))
 	}
+	if rs, ok := out.(*string); ok {
+		*rs = string(raw)
+		return resp.StatusCode, nil
+	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
 			return resp.StatusCode, fmt.Errorf("github %s %s: bad response: %w", method, path, err)
@@ -358,6 +380,16 @@ func (g *GitHubClient) do(ctx context.Context, method, path string, in, out any)
 
 // OpenPR opens a PR from head into the repository's default branch.
 func (g *GitHubClient) OpenPR(ctx context.Context, repo GitRepo, head, title, body string) (string, error) {
+	return g.OpenPRDraft(ctx, repo, head, title, body, false)
+}
+
+// DraftPROpener can open a PR as a draft (used by the max_open_prs queue).
+type DraftPROpener interface {
+	OpenPRDraft(ctx context.Context, repo GitRepo, head, title, body string, draft bool) (string, error)
+}
+
+// OpenPRDraft opens a PR, as a draft when draft is true.
+func (g *GitHubClient) OpenPRDraft(ctx context.Context, repo GitRepo, head, title, body string, draft bool) (string, error) {
 	var info struct {
 		DefaultBranch string `json:"default_branch"`
 	}
@@ -371,8 +403,11 @@ func (g *GitHubClient) OpenPR(ctx context.Context, repo GitRepo, head, title, bo
 	var pr struct {
 		HTMLURL string `json:"html_url"`
 	}
-	_, err := g.do(ctx, http.MethodPost, base+"/pulls",
-		map[string]string{"title": title, "head": head, "base": info.DefaultBranch, "body": body}, &pr)
+	req := map[string]any{"title": title, "head": head, "base": info.DefaultBranch, "body": body}
+	if draft {
+		req["draft"] = true
+	}
+	_, err := g.do(ctx, http.MethodPost, base+"/pulls", req, &pr)
 	if err != nil {
 		return "", err
 	}
@@ -380,4 +415,178 @@ func (g *GitHubClient) OpenPR(ctx context.Context, repo GitRepo, head, title, bo
 		return "", errors.New("github returned no PR url")
 	}
 	return pr.HTMLURL, nil
+}
+
+// ---- PR state (REST + one GraphQL mutation) ----
+
+// HasToken reports whether a GitHub token is stored. The PR poller stays off without one.
+func (g *GitHubClient) HasToken() bool {
+	_, err := githubToken(g.creds)
+	return err == nil
+}
+
+func repoPath(repo GitRepo) string {
+	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name)
+}
+
+// PRInfo is the part of a pull request the state tracker uses.
+type PRInfo struct {
+	Number         int
+	NodeID         string
+	State          string // open | closed
+	Merged         bool
+	Draft          bool
+	Mergeable      *bool // nil while GitHub is still computing it
+	MergeableState string
+	HeadSHA        string
+}
+
+// CheckRun is one check on a commit.
+type CheckRun struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`     // queued | in_progress | completed
+	Conclusion string `json:"conclusion"` // success | failure | ...
+}
+
+// PRReview is one submitted review.
+type PRReview struct {
+	ID       int64  `json:"id"`
+	User     string `json:"-"`
+	State    string `json:"state"` // APPROVED | CHANGES_REQUESTED | COMMENTED | DISMISSED
+	CommitID string `json:"commit_id"`
+	// AuthorAssociation is the reviewer's relation to the repository
+	// (OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ...).
+	AuthorAssociation string `json:"author_association"`
+}
+
+// GetPR reads a pull request.
+func (g *GitHubClient) GetPR(ctx context.Context, repo GitRepo, number int) (*PRInfo, error) {
+	var raw struct {
+		Number         int    `json:"number"`
+		NodeID         string `json:"node_id"`
+		State          string `json:"state"`
+		Merged         bool   `json:"merged"`
+		Draft          bool   `json:"draft"`
+		Mergeable      *bool  `json:"mergeable"`
+		MergeableState string `json:"mergeable_state"`
+		Head           struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if _, err := g.do(ctx, http.MethodGet, repoPath(repo)+"/pulls/"+strconv.Itoa(number), nil, &raw); err != nil {
+		return nil, err
+	}
+	return &PRInfo{Number: raw.Number, NodeID: raw.NodeID, State: raw.State, Merged: raw.Merged, Draft: raw.Draft,
+		Mergeable: raw.Mergeable, MergeableState: raw.MergeableState, HeadSHA: raw.Head.SHA}, nil
+}
+
+// maxCheckPages bounds how many pages of checks or statuses are read.
+const maxCheckPages = 10
+
+// ListChecks returns the check runs of a commit plus its legacy commit
+// statuses (mapped to check runs), reading up to maxCheckPages pages of 100.
+func (g *GitHubClient) ListChecks(ctx context.Context, repo GitRepo, sha string) ([]CheckRun, error) {
+	base := repoPath(repo) + "/commits/" + url.PathEscape(sha)
+	var runs []CheckRun
+	for page := 1; page <= maxCheckPages; page++ {
+		var out struct {
+			CheckRuns []CheckRun `json:"check_runs"`
+		}
+		if _, err := g.do(ctx, http.MethodGet, fmt.Sprintf("%s/check-runs?per_page=100&page=%d", base, page), nil, &out); err != nil {
+			return nil, err
+		}
+		runs = append(runs, out.CheckRuns...)
+		if len(out.CheckRuns) < 100 {
+			break
+		}
+	}
+	// Legacy statuses (older CI integrations) also gate a merge. Best effort:
+	// an API without the combined-status route just contributes nothing.
+	for page := 1; page <= maxCheckPages; page++ {
+		var out struct {
+			Statuses []struct {
+				Context string `json:"context"`
+				State   string `json:"state"` // success | pending | failure | error
+			} `json:"statuses"`
+		}
+		if _, err := g.do(ctx, http.MethodGet, fmt.Sprintf("%s/status?per_page=100&page=%d", base, page), nil, &out); err != nil {
+			break
+		}
+		for _, st := range out.Statuses {
+			c := CheckRun{Name: st.Context, Status: "completed", Conclusion: st.State}
+			switch st.State {
+			case "success":
+			case "pending":
+				c.Status, c.Conclusion = "in_progress", ""
+			default:
+				c.Conclusion = "failure"
+			}
+			runs = append(runs, c)
+		}
+		if len(out.Statuses) < 100 {
+			break
+		}
+	}
+	return runs, nil
+}
+
+// ListReviews returns the reviews of a pull request, oldest first (first 100).
+func (g *GitHubClient) ListReviews(ctx context.Context, repo GitRepo, number int) ([]PRReview, error) {
+	var raw []struct {
+		PRReview
+		User struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	if _, err := g.do(ctx, http.MethodGet, repoPath(repo)+"/pulls/"+strconv.Itoa(number)+"/reviews?per_page=100", nil, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]PRReview, 0, len(raw))
+	for _, r := range raw {
+		r.PRReview.User = r.User.Login
+		out = append(out, r.PRReview)
+	}
+	return out, nil
+}
+
+// Merge merges a pull request with method merge, squash or rebase.
+func (g *GitHubClient) Merge(ctx context.Context, repo GitRepo, number int, method string) error {
+	switch method {
+	case "merge", "squash", "rebase":
+	default:
+		return fmt.Errorf("invalid merge method %q", method)
+	}
+	_, err := g.do(ctx, http.MethodPut, repoPath(repo)+"/pulls/"+strconv.Itoa(number)+"/merge",
+		map[string]string{"merge_method": method}, nil)
+	return err
+}
+
+// UpdateBranch merges the base branch into the pull request's branch.
+func (g *GitHubClient) UpdateBranch(ctx context.Context, repo GitRepo, number int) error {
+	_, err := g.do(ctx, http.MethodPut, repoPath(repo)+"/pulls/"+strconv.Itoa(number)+"/update-branch", map[string]string{}, nil)
+	return err
+}
+
+// ReadyForReview takes a draft pull request out of draft (GraphQL only).
+func (g *GitHubClient) ReadyForReview(ctx context.Context, nodeID string) error {
+	endpoint := g.apiBase + "/graphql"
+	if strings.HasSuffix(g.apiBase, "/api/v3") { // GitHub Enterprise
+		endpoint = strings.TrimSuffix(g.apiBase, "/v3") + "/graphql"
+	}
+	var out struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	in := map[string]any{
+		"query":     `mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id } } }`,
+		"variables": map[string]string{"id": nodeID},
+	}
+	if _, err := g.doURL(ctx, http.MethodPost, endpoint, in, &out); err != nil {
+		return err
+	}
+	if len(out.Errors) > 0 {
+		return fmt.Errorf("github graphql: %s", truncate(out.Errors[0].Message, 300))
+	}
+	return nil
 }

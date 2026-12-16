@@ -12,7 +12,8 @@ import (
 const timeFormat = time.RFC3339
 
 type Store struct {
-	db *sql.DB
+	db       *sql.DB
+	identify func(remoteAddr, token string) (SandboxRef, bool)
 }
 
 func NewStore(path string) (*Store, error) {
@@ -282,6 +283,12 @@ func (s *Store) createTables() error {
 	}
 
 	if err := s.migrateWorkstreams(); err != nil {
+		return err
+	}
+	if err := s.migratePRs(); err != nil {
+		return err
+	}
+	if err := s.migrateHosts(); err != nil {
 		return err
 	}
 

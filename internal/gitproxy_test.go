@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -323,6 +324,20 @@ type fakeGitHubAPI struct {
 	mu   sync.Mutex
 	prs  []map[string]string
 	auth string
+
+	// PR state routes (phase 9): tests set these before calling.
+	pulls    map[int]map[string]any         // GET /repos/o/r/pulls/N
+	checks   map[string][]CheckRun          // GET /repos/o/r/commits/SHA/check-runs (paged)
+	statuses map[string][]map[string]string // GET /repos/o/r/commits/SHA/status (paged)
+	reviews  map[int][]map[string]any       // GET /repos/o/r/pulls/N/reviews
+	merges   []string                       // "N:method"
+	updates  []int                          // update-branch calls
+	gql      []string                       // GraphQL node ids marked ready
+
+	// PR page (phase 10).
+	files    map[int][]PRFile         // GET .../pulls/N/files
+	comments map[int][]map[string]any // GET .../issues/N/comments
+	posted   []string                 // "N:EVENT:body" review posts
 }
 
 func newFakeGitHubAPI(t *testing.T) *fakeGitHubAPI {
@@ -335,11 +350,85 @@ func newFakeGitHubAPI(t *testing.T) *fakeGitHubAPI {
 		case r.Method == "GET" && r.URL.Path == "/repos/o/r":
 			json.NewEncoder(w).Encode(map[string]string{"default_branch": "trunk"})
 		case r.Method == "POST" && r.URL.Path == "/repos/o/r/pulls":
-			var in map[string]string
-			json.NewDecoder(r.Body).Decode(&in)
+			var raw map[string]any
+			json.NewDecoder(r.Body).Decode(&raw)
+			in := map[string]string{}
+			for k, v := range raw {
+				in[k] = fmt.Sprint(v)
+			}
 			f.prs = append(f.prs, in)
 			w.WriteHeader(201)
 			json.NewEncoder(w).Encode(map[string]string{"html_url": fmt.Sprintf("https://github.com/o/r/pull/%d", len(f.prs))})
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/") && strings.Count(r.URL.Path, "/") == 5 && r.Header.Get("Accept") == "application/vnd.github.diff":
+			io.WriteString(w, "diff --git a/x b/x\n+hello\n")
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/files"):
+			n, _ := strconv.Atoi(strings.Split(r.URL.Path, "/")[5])
+			json.NewEncoder(w).Encode(f.files[n])
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/repos/o/r/issues/") && strings.HasSuffix(r.URL.Path, "/comments"):
+			n, _ := strconv.Atoi(strings.Split(r.URL.Path, "/")[5])
+			json.NewEncoder(w).Encode(f.comments[n])
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/reviews"):
+			var in map[string]string
+			json.NewDecoder(r.Body).Decode(&in)
+			f.posted = append(f.posted, strings.Split(r.URL.Path, "/")[5]+":"+in["event"]+":"+in["body"])
+			json.NewEncoder(w).Encode(map[string]any{"id": 1})
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/") && strings.Count(r.URL.Path, "/") == 5:
+			n, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/repos/o/r/pulls/"))
+			if pr, ok := f.pulls[n]; ok {
+				json.NewEncoder(w).Encode(pr)
+				return
+			}
+			http.NotFound(w, r)
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/repos/o/r/commits/") && strings.HasSuffix(r.URL.Path, "/check-runs"):
+			sha := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/repos/o/r/commits/"), "/check-runs")
+			all := f.checks[sha]
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			if page < 1 {
+				page = 1
+			}
+			lo, hi := (page-1)*100, page*100
+			if lo > len(all) {
+				lo = len(all)
+			}
+			if hi > len(all) {
+				hi = len(all)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"total_count": len(all), "check_runs": all[lo:hi]})
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/repos/o/r/commits/") && strings.HasSuffix(r.URL.Path, "/status"):
+			sha := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/repos/o/r/commits/"), "/status")
+			all := f.statuses[sha]
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			if page < 1 {
+				page = 1
+			}
+			lo, hi := (page-1)*100, page*100
+			if lo > len(all) {
+				lo = len(all)
+			}
+			if hi > len(all) {
+				hi = len(all)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"statuses": all[lo:hi]})
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/reviews"):
+			n, _ := strconv.Atoi(strings.Split(r.URL.Path, "/")[5])
+			json.NewEncoder(w).Encode(f.reviews[n])
+		case r.Method == "PUT" && strings.HasSuffix(r.URL.Path, "/merge"):
+			var in map[string]string
+			json.NewDecoder(r.Body).Decode(&in)
+			f.merges = append(f.merges, strings.Split(r.URL.Path, "/")[5]+":"+in["merge_method"])
+			json.NewEncoder(w).Encode(map[string]any{"merged": true})
+		case r.Method == "PUT" && strings.HasSuffix(r.URL.Path, "/update-branch"):
+			n, _ := strconv.Atoi(strings.Split(r.URL.Path, "/")[5])
+			f.updates = append(f.updates, n)
+			w.WriteHeader(202)
+			json.NewEncoder(w).Encode(map[string]string{"message": "Updating pull request branch."})
+		case r.Method == "POST" && r.URL.Path == "/graphql":
+			var in struct {
+				Variables map[string]string `json:"variables"`
+			}
+			json.NewDecoder(r.Body).Decode(&in)
+			f.gql = append(f.gql, in.Variables["id"])
+			json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{}})
 		default:
 			http.NotFound(w, r)
 		}

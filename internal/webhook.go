@@ -2,6 +2,7 @@ package internal
 
 import (
 	"crypto/hmac"
+	"crypto/sha1"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -37,16 +38,23 @@ func (v *HMACVerifier) Verify(source string, body []byte, signature string) erro
 	if !ok {
 		return fmt.Errorf("no secret for source: %s", source)
 	}
-	sig := strings.TrimPrefix(signature, "sha256=")
-	sig = strings.TrimPrefix(sig, "sha1=")
-	expectedSig, err := hex.DecodeString(sig)
+	// The prefix names the algorithm: sha1= is HMAC-SHA1 (GitHub's legacy
+	// X-Hub-Signature), sha256= or a bare hex digest is HMAC-SHA256.
+	newHash := sha256.New
+	sig := signature
+	switch {
+	case strings.HasPrefix(signature, "sha1="):
+		newHash, sig = sha1.New, strings.TrimPrefix(signature, "sha1=")
+	case strings.HasPrefix(signature, "sha256="):
+		sig = strings.TrimPrefix(signature, "sha256=")
+	}
+	got, err := hex.DecodeString(sig)
 	if err != nil {
 		return fmt.Errorf("invalid signature format: %w", err)
 	}
-	mac := hmac.New(sha256.New, secret)
+	mac := hmac.New(newHash, secret)
 	mac.Write(body)
-	expected := mac.Sum(nil)
-	if !hmac.Equal(expectedSig, expected) {
+	if !hmac.Equal(got, mac.Sum(nil)) { // constant time
 		return fmt.Errorf("signature mismatch")
 	}
 	return nil
@@ -65,13 +73,25 @@ type DBTrigger struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
+// githubPRIgnoredOnce logs once per process that unauthenticated PR webhooks are skipped.
+var githubPRIgnoredOnce sync.Once
+
 type WebhookHandler struct {
-	store     *Store
-	orch      *Orchestrator
-	registry  *TemplateRegistry
-	mu        sync.RWMutex
-	verifiers map[string]Verifier
-	secretKey []byte
+	store       *Store
+	orch        *Orchestrator
+	registry    *TemplateRegistry
+	mu          sync.RWMutex
+	verifiers   map[string]Verifier
+	secretKey   []byte
+	prs         *PRTracker         // GitHub PR state; nil leaves source github on the generic path
+	workstreams *WorkstreamManager // webhook automations; nil disables them
+}
+
+// SetWorkstreams lets generic deliveries fire workstream webhook automations.
+func (h *WebhookHandler) SetWorkstreams(w *WorkstreamManager) {
+	h.mu.Lock()
+	h.workstreams = w
+	h.mu.Unlock()
 }
 
 func NewWebhookHandler(store *Store, orch *Orchestrator, registry *TemplateRegistry) *WebhookHandler {
@@ -81,6 +101,14 @@ func NewWebhookHandler(store *Store, orch *Orchestrator, registry *TemplateRegis
 		registry:  registry,
 		verifiers: make(map[string]Verifier),
 	}
+}
+
+// SetPRTracker routes GitHub pull request deliveries (source "github") to the
+// PR state tracker.
+func (h *WebhookHandler) SetPRTracker(t *PRTracker) {
+	h.mu.Lock()
+	h.prs = t
+	h.mu.Unlock()
 }
 
 func (h *WebhookHandler) RegisterVerifier(source string, v Verifier) {
@@ -166,16 +194,64 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.Body.Close()
 
-	if err := h.verifySignature(source, body, r); err != nil {
+	// The source-wide verifier (template trigger secrets) does not gate workstream
+	// webhook automations: each checks its own secret. A delivery that fails it
+	// may only reach them, never the PR stream or template triggers.
+	sigErr := h.verifySignature(source, body, r)
+	eventType := h.extractEventType(source, r)
+
+	h.mu.RLock()
+	wsm := h.workstreams
+	prs := h.prs
+	_, hasVerifier := h.verifiers[source]
+	h.mu.RUnlock()
+
+	if sigErr != nil {
+		fired := 0
+		if wsm != nil {
+			fired, _ = wsm.FireWebhookAutomations(source, eventType, body, r.Header)
+		}
+		if fired > 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"automations_fired": fired})
+			return
+		}
 		writeJSONError(w, "Signature verification failed", http.StatusUnauthorized)
 		return
 	}
 
+	if source == "github" && prs != nil {
+		// PR state is only refreshed for deliveries that were actually
+		// authenticated, which needs a configured github secret.
+		if !hasVerifier {
+			githubPRIgnoredOnce.Do(func() {
+				log.Printf("webhook: github pull request deliveries are ignored until a github webhook secret is configured (the poller still updates PRs)")
+			})
+		}
+		if h.serveGitHubPR(w, r, prs, body, hasVerifier) {
+			return
+		}
+	}
+
 	eventID := h.extractEventID(source, r)
 
-	eventType := h.extractEventType(source, r)
+	// Workstream webhook automations see the delivery after the PR stream
+	// (above) and before the template triggers.
+	fired, rejected := 0, 0
+	if wsm != nil {
+		fired, rejected = wsm.FireWebhookAutomations(source, eventType, body, r.Header)
+	}
 
 	tmpl := h.resolveTemplate(source, eventType)
+	if tmpl == nil && fired > 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"automations_fired": fired})
+		return
+	}
+	if tmpl == nil && rejected > 0 {
+		// Automations listen on this source but the delivery was not signed
+		// with any of their secrets.
+		writeJSONError(w, "Signature verification failed", http.StatusUnauthorized)
+		return
+	}
 	if tmpl == nil {
 		writeJSONError(w, fmt.Sprintf("no template for source=%s event=%s", source, eventType), http.StatusNotFound)
 		return
@@ -538,4 +614,73 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// serveGitHubPR handles ping and PR-state deliveries for source "github" and
+// reports whether it answered. Other event types fall through to the generic
+// trigger path. State-changing deliveries need authenticated=true (a github
+// verifier is configured and the signature matched); a ping is harmless.
+func (h *WebhookHandler) serveGitHubPR(w http.ResponseWriter, r *http.Request, prs *PRTracker, body []byte, authenticated bool) bool {
+	event := r.Header.Get("X-GitHub-Event")
+	if event == "ping" {
+		writeJSON(w, http.StatusOK, map[string]any{"pong": true})
+		return true
+	}
+	if !authenticated {
+		return false // no github secret: an unsigned body must not drive PR state
+	}
+	switch event {
+	case "pull_request", "pull_request_review", "check_suite", "check_run", "status":
+	default:
+		return false
+	}
+	var p struct {
+		Number     int    `json:"number"`
+		SHA        string `json:"sha"`
+		Repository struct {
+			FullName string `json:"full_name"`
+		} `json:"repository"`
+		PullRequest struct {
+			Number int `json:"number"`
+		} `json:"pull_request"`
+		CheckSuite struct {
+			PullRequests []struct {
+				Number int `json:"number"`
+			} `json:"pull_requests"`
+		} `json:"check_suite"`
+		CheckRun struct {
+			HeadSHA      string `json:"head_sha"`
+			PullRequests []struct {
+				Number int `json:"number"`
+			} `json:"pull_requests"`
+		} `json:"check_run"`
+	}
+	if err := json.Unmarshal(body, &p); err != nil {
+		writeJSONError(w, "Invalid JSON", http.StatusBadRequest)
+		return true
+	}
+	var nums []int
+	add := func(n int) {
+		if n > 0 {
+			nums = append(nums, n)
+		}
+	}
+	add(p.PullRequest.Number)
+	if p.PullRequest.Number == 0 {
+		add(p.Number)
+	}
+	for _, x := range p.CheckSuite.PullRequests {
+		add(x.Number)
+	}
+	for _, x := range p.CheckRun.PullRequests {
+		add(x.Number)
+	}
+	n, err := prs.HandleWebhook(r.Context(), p.Repository.FullName, nums, p.SHA)
+	if err != nil {
+		log.Printf("webhook: github %s: %v", event, err)
+		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+		return true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"handled": n > 0, "refreshed": n})
+	return true
 }
