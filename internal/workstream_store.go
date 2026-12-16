@@ -131,7 +131,7 @@ func (s *Store) migrateWorkstreams() error {
 		}
 	}
 	for _, col := range []string{
-		"workstream_id TEXT", "role TEXT", "task_id TEXT", "last_activity_at TEXT",
+		"workstream_id TEXT", "role TEXT", "task_id TEXT", "last_activity_at TEXT", "resume_message TEXT",
 	} {
 		name := col[:len(col)-len(" TEXT")]
 		var count int
@@ -424,4 +424,19 @@ func (i ExecutionWorkstreamInfo) Label() string {
 		l += " " + i.TaskID
 	}
 	return l
+}
+
+// SetResumeMessage records the message a resumed (answered or woken) turn is
+// running on, so recovery can redo that turn if the orchestrator restarts
+// before it ends. transition clears it when the execution leaves the run.
+func (s *Store) SetResumeMessage(execID, message string) error {
+	_, err := s.db.Exec(`UPDATE executions SET resume_message = ? WHERE id = ?`, message, execID)
+	return err
+}
+
+// ResumeMessage returns the message of the resumed turn in flight, or "".
+func (s *Store) ResumeMessage(execID string) string {
+	var m sql.NullString
+	s.db.QueryRow(`SELECT resume_message FROM executions WHERE id = ?`, execID).Scan(&m)
+	return m.String
 }

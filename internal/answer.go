@@ -164,9 +164,11 @@ func (o *Orchestrator) AnswerExecution(ctx context.Context, ex *Execution, answe
 		return fmt.Errorf("maximum continuations (%d) reached", n)
 	}
 
+	msg := answerMessage(pa.Question, answer)
+	o.store.SetResumeMessage(ex.ID, msg)
 	wait := &answerWait{done: make(chan struct{})}
 	o.answerWaits.Store(ex.ID, wait)
-	if _, err := o.resumeExecution(ctx, ex, answerMessage(pa.Question, answer)); err != nil {
+	if _, err := o.resumeExecution(ctx, ex, msg); err != nil {
 		o.answerWaits.Delete(ex.ID)
 		revert("answer failed: " + err.Error())
 		return fmt.Errorf("resume: %w", err)

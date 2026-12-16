@@ -199,6 +199,14 @@ func (o *Orchestrator) transition(ex *Execution, to ExecutionState, reason strin
 		return ErrStateConflict
 	}
 
+	switch to {
+	case StateCompleted, StateFailed, StateDeadLetter, StateRejected, StateTimedOut, StateRetrying, StateQueued:
+		// The resumed turn, if there was one, is over.
+		if _, err := tx.Exec(`UPDATE executions SET resume_message = '' WHERE id = ?`, ex.ID); err != nil {
+			return fmt.Errorf("clear resume message: %w", err)
+		}
+	}
+
 	if to == StateExecuting {
 		// Silence is measured from the moment the run starts or resumes.
 		if _, err := tx.Exec(`UPDATE executions SET last_activity_at = ? WHERE id = ?`,
@@ -1179,6 +1187,7 @@ func (o *Orchestrator) resumeCompletedWorkstreamAgent(ctx context.Context, ex *E
 	if err := o.transition(ex, StateExecuting, "woken by workstream events", &Execution{StartedAt: &restart}); err != nil {
 		return ResumeTarget{}, err
 	}
+	o.store.SetResumeMessage(ex.ID, message)
 	wait := &answerWait{done: make(chan struct{}), settleOnError: true}
 	o.answerWaits.Store(ex.ID, wait)
 	target, err := o.resume(ctx, ex, message, nil)

@@ -110,6 +110,14 @@ func (o *Orchestrator) recoverExecuting(ctx context.Context, ex *Execution) {
 		return
 	}
 
+	// An answered or woken turn was in flight: its driver died with the
+	// process. Redo the turn from the preserved session instead of requeuing
+	// the execution, which would run the whole assignment again.
+	if msg := o.store.ResumeMessage(ex.ID); msg != "" && ex.SessionPath != "" {
+		o.recoverResumedTurn(ctx, ex, msg)
+		return
+	}
+
 	if ex.SandboxID == "" || ex.SessionID == "" {
 		log.Printf("recovery: exec %s missing sandbox/session, re-queuing", ex.ID)
 		o.recoverProvisioning(ctx, ex)
@@ -162,6 +170,58 @@ func (o *Orchestrator) recoverExecuting(ctx context.Context, ex *Execution) {
 	}
 }
 
+// recoverResumedTurn redoes a resumed turn that was cut off by a restart: the
+// half-finished continuation container is cleared, the turn runs again from
+// the session saved before it began, and finishAnswered completes it as it
+// would have. A lead whose redo cannot start settles back to completed so
+// later events can wake it; anything else is failed as a normal error.
+func (o *Orchestrator) recoverResumedTurn(ctx context.Context, ex *Execution, msg string) {
+	log.Printf("recovery: exec %s lost a resumed turn, redoing it", ex.ID[:8])
+	if ex.SandboxID != "" {
+		if sb, _ := o.store.GetSandbox(ex.SandboxID); sb != nil && sb.ContainerID != "" {
+			o.manager.ForceRemoveContainer(sb.ContainerID)
+		}
+	}
+	o.manager.ForceRemoveContainer("sc-" + ex.ID)
+
+	role, _ := o.store.ExecutionRoleWorkstream(ex.ID)
+	wait := &answerWait{done: make(chan struct{}), settleOnError: role == RoleLead}
+	o.answerWaits.Store(ex.ID, wait)
+	if _, err := o.resume(ctx, ex, msg, nil); err != nil {
+		o.answerWaits.Delete(ex.ID)
+		log.Printf("recovery: exec %s redo failed: %v", ex.ID[:8], err)
+		if wait.settleOnError {
+			o.transition(ex, StateCompleted, "recovery: redo failed: "+err.Error(), nil)
+		} else {
+			o.handleExecutionError(ex, fmt.Errorf("recovery: redo resumed turn: %w", err))
+		}
+		return
+	}
+	go o.finishAnswered(ex.ID, wait)
+}
+
+// finishedAssistantTurn reports whether the session's last message is an
+// assistant reply that has finished, and so the turn is over. An earlier
+// finished reply does not count: after a resume the prompt is the last
+// message until the agent answers it. A reply that ended in a model error
+// comes back as that error.
+func finishedAssistantTurn(msgs []SessionMessagesResponse) (SessionMessagesResponse, bool, error) {
+	if len(msgs) == 0 {
+		return SessionMessagesResponse{}, false, nil
+	}
+	last := msgs[len(msgs)-1]
+	if last.Info.Role != "assistant" {
+		return SessionMessagesResponse{}, false, nil
+	}
+	if err := last.Info.turnError(); err != nil {
+		return SessionMessagesResponse{}, false, err
+	}
+	if last.Info.Time != nil && last.Info.Time.Completed == 0 {
+		return SessionMessagesResponse{}, false, nil
+	}
+	return last, true, nil
+}
+
 func (o *Orchestrator) resumePolling(ctx context.Context, ex *Execution, oc AgentClient, addr string) error {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -183,8 +243,12 @@ func (o *Orchestrator) resumePolling(ctx context.Context, ex *Execution, oc Agen
 			}
 				continue
 			}
-			if len(msgs) >= 2 {
-				last := msgs[len(msgs)-1]
+			last, finished, turnErr := finishedAssistantTurn(msgs)
+			if turnErr != nil {
+				o.handleExecutionError(ex, fmt.Errorf("recovery: agent turn failed: %w", turnErr))
+				return turnErr
+			}
+			if finished {
 				output := map[string]interface{}{
 					"message_id": last.Info.ID,
 					"parts":      last.Parts,
