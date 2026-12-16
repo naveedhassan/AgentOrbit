@@ -273,6 +273,22 @@ func TestWakeWorkerEndingWithoutReportIsReportedForIt(t *testing.T) {
 	}
 }
 
+func TestWakeRejectedWorkerIsReportedToTheLead(t *testing.T) {
+	w := newWakeEnv(t)
+	w.clock.release()
+	ex := w.newExec(t, RoleWorker, StateAwaitingApproval)
+	w.store.SetExecutionWorkstream(ex.ID, w.wsID, RoleWorker, "TASK-1")
+
+	if err := w.o.transition(ex, StateRejected, "operator rejected", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "lead told", func() bool { return len(w.resumer.messages()) == 1 })
+	msg := w.resumer.messages()[0]
+	if !strings.Contains(msg, "TASK-1 failed") || !strings.Contains(msg, "rejected") {
+		t.Errorf("rejection not reported to the lead: %s", msg)
+	}
+}
+
 // ---- report_status tool ----
 
 func TestBuiltinMCPReportStatusMovesTaskToReviewAndWakes(t *testing.T) {

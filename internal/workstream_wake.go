@@ -260,6 +260,10 @@ func (w *WorkstreamManager) onExecutionTransition(ex *Execution, to ExecutionSta
 			}
 		case StateDeadLetter, StateFailed:
 			w.onEvent(wsID, EventFailed, eventPayload{ExecutionID: ex.ID, TaskID: taskID, Summary: "worker " + string(to) + ": " + ex.Error})
+		case StateRejected:
+			// The operator turned the worker's gate down; without this the
+			// task would sit in_progress and the lead would never hear.
+			w.onEvent(wsID, EventFailed, eventPayload{ExecutionID: ex.ID, TaskID: taskID, Summary: "worker rejected by the operator"})
 		}
 	}
 }
