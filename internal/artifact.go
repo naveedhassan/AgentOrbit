@@ -211,20 +211,26 @@ func cleanupSessionDirectories(store *Store, cfg *Config) {
 		log.Printf("session gc: query: %v", err)
 		return
 	}
-	defer rows.Close()
-
+	// Read everything first: the store has a single connection, so running
+	// an UPDATE while the cursor is open would wait on itself forever.
+	type staleSession struct{ id, path string }
+	var stale []staleSession
 	for rows.Next() {
 		var id, sessionPath, updatedAt string
 		if err := rows.Scan(&id, &sessionPath, &updatedAt); err != nil {
 			log.Printf("session gc: scan: %v", err)
 			continue
 		}
+		stale = append(stale, staleSession{id, sessionPath})
+	}
+	rows.Close()
 
-		if err := os.RemoveAll(sessionPath); err != nil {
-			log.Printf("session gc: remove %s: %v", sessionPath, err)
+	for _, st := range stale {
+		if err := os.RemoveAll(st.path); err != nil {
+			log.Printf("session gc: remove %s: %v", st.path, err)
 		}
 
-		store.DB().Exec(`UPDATE executions SET session_path = '' WHERE id = ?`, id)
-		log.Printf("session gc: cleaned session for exec %s", id[:8])
+		store.DB().Exec(`UPDATE executions SET session_path = '' WHERE id = ?`, st.id)
+		log.Printf("session gc: cleaned session for exec %s", st.id[:8])
 	}
 }

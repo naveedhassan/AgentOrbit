@@ -97,3 +97,34 @@ func TestArtifactHandlersResolveSandboxToExecutionDir(t *testing.T) {
 		t.Errorf("download = %d %q", rec.Code, rec.Body.String())
 	}
 }
+
+// Regression: the session GC used to run an UPDATE while its SELECT cursor was
+// still open. With the store's single connection that deadlocked the whole
+// orchestrator (every later query blocked) as soon as one stale session existed.
+func TestSessionGCDoesNotDeadlockOnStaleSession(t *testing.T) {
+	e := newTestEnv(t)
+	ex := e.newExec(t, "auto", StateCompleted)
+	dir := filepath.Join(e.dataDir, "sessions", ex.ID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := e.clock.Now().Add(-48 * time.Hour).Format(timeFormat)
+	e.store.db.Exec(`UPDATE executions SET session_path = ?, updated_at = ? WHERE id = ?`, dir, old, ex.ID)
+	e.cfg.SessionRetention = "24h"
+
+	done := make(chan struct{})
+	go func() { cleanupSessionDirectories(e.store, e.cfg); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cleanupSessionDirectories deadlocked")
+	}
+	if _, err := os.Stat(dir); err == nil {
+		t.Error("stale session dir should be removed")
+	}
+	var path string
+	e.store.db.QueryRow(`SELECT session_path FROM executions WHERE id = ?`, ex.ID).Scan(&path)
+	if path != "" {
+		t.Errorf("session_path = %q, want cleared", path)
+	}
+}
