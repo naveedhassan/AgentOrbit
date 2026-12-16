@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"time"
 )
 
 // ContainerRuntime is the subset of container operations the Orchestrator,
-// Executor, and recovery code call. *Manager implements it.
+// Executor, servers, pool, and proxies call. It must not assume Docker: agent
+// address, exec, copy, and sandbox identity are all runtime concerns, so a
+// Kubernetes implementation can satisfy it. LocalDocker (*Manager) implements it.
 type ContainerRuntime interface {
 	CreateContainer(name, sandboxPassword, execID, templateID string, dataSources []string) (containerID string, containerIP string, err error)
 	CreateContainerSuspended(name, sandboxPassword, execID, templateID string, dataSources []string) (containerID string, containerIP string, err error)
@@ -18,10 +22,53 @@ type ContainerRuntime interface {
 	ContainerExists(id string) bool
 
 	// Seams over the remaining docker exec / docker cp calls.
-	SetupEnvironment(ctx context.Context, containerName string) error
+	SetupEnvironment(ctx context.Context, containerName string, cfg AgentConfig) error
 	StartAgent(ctx context.Context, containerName string) error
 	PreserveSession(ctx context.Context, ex *Execution, containerName, dataRoot string) error
 	RestoreSession(ctx context.Context, ex *Execution, containerName, dataRoot string) error
+
+	// AgentAddr returns the host:port the OpenCode API of sandbox id answers on.
+	AgentAddr(id string) (string, error)
+	// Exec runs cmd inside the sandbox and returns its combined output.
+	Exec(ctx context.Context, id string, cmd []string, opts ExecOpts) ([]byte, error)
+	// CopyIn copies hostSrc into the sandbox at ctrDst; CopyOut the reverse.
+	CopyIn(ctx context.Context, id, hostSrc, ctrDst string) error
+	CopyOut(ctx context.Context, id, ctrSrc, hostDst string) error
+	// Identify maps an incoming proxy request to the sandbox that made it. The
+	// token (X-Sandbox-Token, issued when the sandbox was created) is the
+	// identity for sandboxes on remote hosts, whose source address says
+	// nothing; with an empty token the source address is used (local Docker).
+	Identify(remoteAddr, token string) (SandboxRef, bool)
+
+	PauseContainer(id string) error
+	UnpauseContainer(id string) error
+	BuildImage(tag, dockerfileDir string) error
+	ListContainers(prefixes ...string) ([]DockerContainer, error)
+}
+
+// ExecOpts are the optional parts of ContainerRuntime.Exec.
+type ExecOpts struct {
+	Stdin io.Reader // piped to the command when non-nil
+	User  string    // run as this user (e.g. "0" for root); empty = image default
+}
+
+// SandboxRef identifies a sandbox without exposing runtime details.
+type SandboxRef struct {
+	ID          string // sandboxes.id
+	ContainerID string
+	TemplateID  string
+}
+
+// LocalDocker is the Docker CLI implementation of ContainerRuntime.
+type LocalDocker = Manager
+
+// agentAddr resolves a sandbox's agent address through the runtime.
+func agentAddr(rt ContainerRuntime, id string) string {
+	addr, err := rt.AgentAddr(id)
+	if err != nil {
+		log.Printf("agent addr for %s: %v", id, err)
+	}
+	return addr
 }
 
 // AgentClient is the subset of the OpenCode HTTP API the Orchestrator and
@@ -38,6 +85,8 @@ type AgentClient interface {
 	SubscribeEvents(ctx context.Context, addr string, gateCh chan<- *PermissionEvent, idleCh chan<- struct{}) error
 	WaitForAssistantReply(ctx context.Context, addr, sessionID string, timeout time.Duration) ([]SessionMessagesResponse, error)
 	RespondPermission(ctx context.Context, addr, sessionID, permissionID, response string) error
+	// AbortSession stops the session's running turn (POST /session/{id}/abort).
+	AbortSession(ctx context.Context, addr, sessionID string) error
 }
 
 // ErrPromptAsyncUnsupported means the sandbox's OpenCode answered 404 or 405 to

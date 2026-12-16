@@ -50,7 +50,7 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, execID st
 
 	oc := NewOpenCodeClient(sb.Password)
 	containerName := containerNameFrom(ex, sb)
-	containerAddr := fmt.Sprintf("%s:4096", containerName)
+	containerAddr := agentAddr(s.manager, containerName)
 
 	if err := oc.RespondPermission(r.Context(), containerAddr, ex.SessionID, ex.PendingAction.PermissionID, "once"); err != nil {
 		log.Printf("approve %s: respond permission: %v", execID, err)
@@ -178,7 +178,7 @@ func (s *Server) handleApproveWithEdit(w http.ResponseWriter, r *http.Request, e
 
 	oc := NewOpenCodeClient(sb.Password)
 	containerName := containerNameFrom(ex, sb)
-	containerAddr := fmt.Sprintf("%s:4096", containerName)
+	containerAddr := agentAddr(s.manager, containerName)
 
 	if err := oc.RespondPermission(r.Context(), containerAddr, ex.SessionID, ex.PendingAction.PermissionID, "once"); err != nil {
 		log.Printf("approve-with-edit %s: respond permission: %v", execID, err)
@@ -230,7 +230,7 @@ func (s *Server) handleReject(w http.ResponseWriter, r *http.Request, execID str
 		if err == nil && sb != nil {
 			oc := NewOpenCodeClient(sb.Password)
 			containerName := containerNameFrom(ex, sb)
-			containerAddr := fmt.Sprintf("%s:4096", containerName)
+			containerAddr := agentAddr(s.manager, containerName)
 			oc.RespondPermission(r.Context(), containerAddr, ex.SessionID, ex.PendingAction.PermissionID, "reject")
 		}
 	}
@@ -295,7 +295,7 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request, execID strin
 		if err == nil && sb != nil {
 			oc := NewOpenCodeClient(sb.Password)
 			containerName := containerNameFrom(ex, sb)
-			containerAddr := fmt.Sprintf("%s:4096", containerName)
+			containerAddr := agentAddr(s.manager, containerName)
 			if err := oc.DeleteSession(r.Context(), containerAddr, ex.SessionID); err != nil {
 				log.Printf("stop %s: delete session: %v", execID, err)
 			}

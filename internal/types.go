@@ -86,6 +86,7 @@ type Execution struct {
 	Priority       string          `json:"priority,omitempty"`
 	SessionPath    string          `json:"session_path,omitempty"`
 	Conversation   json.RawMessage `json:"conversation,omitempty"`
+	AgentConfig    *AgentConfig    `json:"-"` // set only when submitting; stored in executions.agent_config
 	Template       *AgentTemplate  `json:"-"` // runtime-only, not persisted
 	PoolPS         *PoolSandbox    `json:"-"` // runtime-only, not persisted
 }

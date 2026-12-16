@@ -72,6 +72,11 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if IsHostCredential(service) {
+		// Host credentials (SSH keys, TLS material) are never served to a sandbox.
+		writeJSONError(w, "no credential for service: "+service, http.StatusNotFound)
+		return
+	}
 	cred, err := p.credStore.GetCredential(service)
 	if err != nil {
 		log.Printf("mcp proxy: get credential %s: %v", service, err)

@@ -86,6 +86,8 @@ All configuration is via environment variables. The `docker-compose.yml` covers 
 | `SANDBOX_IMAGE` | `af-sandbox:latest` | Docker image used for sandboxes. |
 | `DOCKER_NETWORK` | `af-network` | Docker bridge network for sandbox communication. |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | LLM provider base URL. |
+| `HOST_BIND_MOUNTS` | `false` | Host-run mode: when running the orchestrator outside compose, set `true` so sandboxes bind-mount `$DATA_ROOT/artifacts/<exec>` and `$DATA_ROOT/workstreams/<ws>` instead of named-volume subpaths (which only exist inside the compose stack). Leave unset under compose. |
+| `NOTIFY_ALLOW_PRIVATE_WEBHOOKS` | `false` | Workstream notification webhooks refuse loopback, private (RFC1918, fc00::/7), link-local (169.254.0.0/16 incl. the cloud metadata address, fe80::/10) and unspecified targets, checked at validation and again when connecting. Set `true` only if your receiver is on an internal address. Does not affect template delivery webhooks. |
 | `SHARED_TEMPLATES_VOLUME` | — | Docker volume name for shared template files. |
 | `SHARED_TEMPLATES_DIR` | — | Mount path for shared templates inside the container. |
 

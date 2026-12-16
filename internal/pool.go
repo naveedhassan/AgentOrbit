@@ -2,11 +2,11 @@ package internal
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -35,12 +35,12 @@ type PoolManager struct {
 	pools     map[string]*TemplatePool
 	mu        sync.RWMutex
 	store     *Store
-	manager   *Manager
+	manager   ContainerRuntime
 	templates *TemplateRegistry
 	cfg       *Config
 }
 
-func NewPoolManager(store *Store, manager *Manager, templates *TemplateRegistry, cfg *Config) *PoolManager {
+func NewPoolManager(store *Store, manager ContainerRuntime, templates *TemplateRegistry, cfg *Config) *PoolManager {
 	return &PoolManager{
 		pools:     make(map[string]*TemplatePool),
 		store:     store,
@@ -192,10 +192,9 @@ func (pm *PoolManager) rewriteMCPURLs(containerName, templateID string) error {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 
-	cmd := exec.Command("docker", "exec", "-i", containerName, "sh", "-c",
-		"cat > /home/agent/.config/opencode/opencode.json")
-	cmd.Stdin = bytes.NewReader(modified)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := pm.manager.Exec(context.Background(), containerName,
+		[]string{"sh", "-c", "cat > /home/agent/.config/opencode/opencode.json"},
+		ExecOpts{Stdin: bytes.NewReader(modified)}); err != nil {
 		return fmt.Errorf("docker exec: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 

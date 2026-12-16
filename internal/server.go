@@ -71,11 +71,12 @@ func init() {
 }
 
 type Server struct {
+	heartbeat      time.Duration // SSE comment interval for workstream streams; 0 = default
 	cfg            *Config
 	store          *Store
 	orchestrator   *Orchestrator
 	templates      *TemplateRegistry
-	manager        *Manager
+	manager        ContainerRuntime
 	broker         *SSEBroker
 	mcpProxy       *MCPProxy
 	gitProxy       *GitProxy
@@ -85,10 +86,16 @@ type Server struct {
 	webhookHandler *WebhookHandler
 	chatRelay      *ChatRelay
 	workstreams    *WorkstreamManager
+	prPage         PRPageSource
+	prTracker      *PRTracker
+	hosts          *HostService
 	mux            *http.ServeMux
 }
 
-func NewServer(cfg *Config, store *Store, orch *Orchestrator, tmpls *TemplateRegistry, mgr *Manager, broker *SSEBroker, mcpProxy *MCPProxy, llmProxy *LLMProxy, redactEngine *RedactionEngine, pool *PoolManager, webhookHandler *WebhookHandler, chatRelay *ChatRelay) *Server {
+func NewServer(cfg *Config, store *Store, orch *Orchestrator, tmpls *TemplateRegistry, mgr ContainerRuntime, broker *SSEBroker, mcpProxy *MCPProxy, llmProxy *LLMProxy, redactEngine *RedactionEngine, pool *PoolManager, webhookHandler *WebhookHandler, chatRelay *ChatRelay) *Server {
+	if mgr == nil && orch != nil {
+		mgr = orch.manager
+	}
 	s := &Server{
 		cfg:            cfg,
 		store:          store,
@@ -408,7 +415,7 @@ func (s *Server) handleExecutions(w http.ResponseWriter, r *http.Request) {
 			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 			defer cancel()
 			oc := NewOpenCodeClient(sb.Password)
-			si, err := oc.GetSession(ctx, sb.ContainerID+":4096", ex.SessionID)
+			si, err := oc.GetSession(ctx, agentAddr(s.manager, sb.ContainerID), ex.SessionID)
 			if err == nil {
 				sessionDirectory = si.Directory
 			}
@@ -820,7 +827,7 @@ func (s *Server) handleSandboxProxy(w http.ResponseWriter, r *http.Request, subd
 
 	s.store.UpdateSandboxLastActive(sb.ID)
 
-	targetURL, _ := url.Parse(fmt.Sprintf("http://%s:4096", sb.ContainerID))
+	targetURL, _ := url.Parse("http://" + agentAddr(s.manager, sb.ContainerID))
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)

@@ -96,7 +96,7 @@ func (o *Orchestrator) recoverExecuting(ctx context.Context, ex *Execution) {
 		if ex.SandboxID != "" && ex.SessionID != "" {
 			sb, _ := o.store.GetSandbox(ex.SandboxID)
 			if sb != nil && o.manager.IsRunning(sb.ContainerID) {
-				containerAddr := fmt.Sprintf("%s:4096", sb.ContainerID)
+				containerAddr := agentAddr(o.manager, sb.ContainerID)
 				if o.chatRelay != nil {
 					o.chatRelay.StartRelay(ex.ID, containerAddr, sb.Password, ex.SessionID)
 				}
@@ -151,7 +151,7 @@ func (o *Orchestrator) recoverExecuting(ctx context.Context, ex *Execution) {
 
 	oc := o.newAgent(sb.Password)
 	containerName := "sb-" + ex.ID
-	containerAddr := fmt.Sprintf("%s:4096", containerName)
+	containerAddr := agentAddr(o.manager, containerName)
 
 	resumeCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()

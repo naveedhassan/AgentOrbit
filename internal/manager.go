@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,7 +31,10 @@ type Manager struct {
 	orchestratorBaseURL string
 
 	workstreamsVol string
+	bindMounts     bool
 	workstreamFor  func(execID string) string
+	agentConfigFor func(execID string) AgentConfig
+	sandboxLookup  func(containerIP string) (*Sandbox, error)
 }
 
 func NewManager(image, network, dataRoot, artifactsVol, templatesDir, sharedTemplatesDir, sharedTemplatesVol, llmProxyBaseURL, baseURL, orchestratorBaseURL string) *Manager {
@@ -76,6 +80,22 @@ func (m *Manager) SetLimits(l SandboxLimits) {
 // SetWorkstreams enables the per-workstream shared folder: executions that
 // belong to a workstream (looked up by execution ID) get the volume subpath
 // <workstream id> mounted read-write at /home/agent/shared.
+// SetAgentConfigSource lets fresh sandboxes read their per-agent override
+// (model, skills, MCP names) when they are created.
+// SetSandboxLookup sets how Identify maps a source IP on the sandbox network to
+// a sandbox record (the store's container_ip lookup).
+func (m *Manager) SetSandboxLookup(f func(containerIP string) (*Sandbox, error)) {
+	m.sandboxLookup = f
+}
+
+func (m *Manager) SetAgentConfigSource(f func(execID string) AgentConfig) { m.agentConfigFor = f }
+
+// SetBindMounts makes sandboxes bind-mount DataRoot/artifacts/<exec> and
+// DataRoot/workstreams/<ws> from the host filesystem instead of named-volume
+// subpaths. Use it when the orchestrator runs on the host (outside compose),
+// where DataRoot is a host directory the docker daemon can see.
+func (m *Manager) SetBindMounts(on bool) { m.bindMounts = on }
+
 func (m *Manager) SetWorkstreams(volume string, workstreamFor func(execID string) string) {
 	m.workstreamsVol = volume
 	m.workstreamFor = workstreamFor
@@ -103,6 +123,9 @@ func (m *Manager) containerRunArgs(name, sandboxPassword, execID, templateID str
 		"OPENCODE_SERVER_PASSWORD=" + sandboxPassword,
 		"LLM_PROXY_TOKEN=" + LLMProxyToken(sandboxPassword),
 		"TEMPLATE_ID=" + templateID,
+	}
+	if m.agentConfigFor != nil && execID != "" {
+		env = append(env, agentOverrideEnv(m.agentConfigFor(execID))...)
 	}
 	if m.llmProxyBaseURL != "" {
 		env = append(env, "LLM_PROXY_BASE_URL="+m.llmProxyBaseURL)
@@ -140,10 +163,19 @@ func (m *Manager) containerRunArgs(name, sandboxPassword, execID, templateID str
 	for _, v := range volumes {
 		args = append(args, "-v", v)
 	}
-	args = append(args, "--mount",
-		fmt.Sprintf("type=volume,source=%s,target=/home/agent/output,volume-subpath=%s", m.artifactsVol, execID))
-	if m.workstreamsVol != "" && m.workstreamFor != nil && execID != "" {
-		if wsID := m.workstreamFor(execID); wsID != "" {
+	if m.bindMounts {
+		args = append(args, "--mount",
+			fmt.Sprintf("type=bind,source=%s,target=/home/agent/output", m.hostPath("artifacts", execID)))
+	} else {
+		args = append(args, "--mount",
+			fmt.Sprintf("type=volume,source=%s,target=/home/agent/output,volume-subpath=%s", m.artifactsVol, execID))
+	}
+	if (m.workstreamsVol != "" || m.bindMounts) && m.workstreamFor != nil && execID != "" {
+		if wsID := m.workstreamFor(execID); wsID != "" && m.bindMounts {
+			_ = os.MkdirAll(m.hostPath("workstreams", wsID), 0755)
+			args = append(args, "--mount",
+				fmt.Sprintf("type=bind,source=%s,target=/home/agent/shared", m.hostPath("workstreams", wsID)))
+		} else if wsID != "" {
 			args = append(args, "--mount",
 				fmt.Sprintf("type=volume,source=%s,target=/home/agent/shared,volume-subpath=%s", m.workstreamsVol, wsID))
 		}
@@ -153,6 +185,15 @@ func (m *Manager) containerRunArgs(name, sandboxPassword, execID, templateID str
 		args = append(args, "sleep", "infinity")
 	}
 	return args
+}
+
+// hostPath is the absolute host path of DataRoot/<parts...> for bind mounts.
+func (m *Manager) hostPath(parts ...string) string {
+	p := filepath.Join(append([]string{m.dataRoot}, parts...)...)
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
 }
 
 func (m *Manager) runContainer(name, sandboxPassword, execID, templateID string, dataSources []string, suspended bool) (containerID string, containerIP string, err error) {
@@ -222,6 +263,7 @@ func (m *Manager) IsRunning(id string) bool {
 type DockerContainer struct {
 	Name   string
 	Status string // "running", "paused", "exited", etc.
+	Host   string // host id; empty for the local daemon
 }
 
 // ListContainers returns all containers whose names start with any of the given prefixes.
@@ -338,8 +380,102 @@ func (m *Manager) BuildImage(tag, dockerfileDir string) error {
 }
 
 // SetupEnvironment writes the OpenCode config inside a freshly created container.
-func (m *Manager) SetupEnvironment(ctx context.Context, containerName string) error {
-	script := `
+func (m *Manager) SetupEnvironment(ctx context.Context, containerName string, cfg AgentConfig) error {
+	script := setupEnvScript + agentOverrideScript
+	args := []string{"exec"}
+	for _, e := range agentOverrideEnv(cfg) {
+		args = append(args, "-e", e)
+	}
+	args = append(args, containerName, "bash", "-c", script)
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("setup container env: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// StartAgent launches the OpenCode web server inside the container.
+func (m *Manager) StartAgent(ctx context.Context, containerName string) error {
+	cmd := exec.CommandContext(ctx, "docker", "exec", "-d", containerName, "/home/agent/.opencode/bin/opencode", "web")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("start opencode: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// PreserveSession copies the OpenCode session store out of the container.
+func (m *Manager) PreserveSession(ctx context.Context, ex *Execution, containerName, dataRoot string) error {
+	return preserveSession(ctx, m, ex, containerName, dataRoot)
+}
+
+// RestoreSession copies a preserved session store into the container.
+func (m *Manager) RestoreSession(ctx context.Context, ex *Execution, containerName, dataRoot string) error {
+	return restoreSession(ctx, m, ex, containerName, dataRoot)
+}
+
+// AgentAddr is the container's Docker DNS name on the sandbox network.
+func (m *Manager) AgentAddr(id string) (string, error) {
+	return id + ":4096", nil
+}
+
+// Exec runs cmd in the container with docker exec.
+func (m *Manager) Exec(ctx context.Context, id string, cmd []string, opts ExecOpts) ([]byte, error) {
+	args := []string{"exec"}
+	if opts.Stdin != nil {
+		args = append(args, "-i")
+	}
+	if opts.User != "" {
+		args = append(args, "-u", opts.User)
+	}
+	args = append(args, id)
+	args = append(args, cmd...)
+	c := exec.CommandContext(ctx, "docker", args...)
+	if opts.Stdin != nil {
+		c.Stdin = opts.Stdin
+	}
+	return c.CombinedOutput()
+}
+
+// CopyIn copies a host path into the container with docker cp.
+func (m *Manager) CopyIn(ctx context.Context, id, hostSrc, ctrDst string) error {
+	out, err := exec.CommandContext(ctx, "docker", "cp", hostSrc, id+":"+ctrDst).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("docker cp in: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// CopyOut copies a container path to the host with docker cp.
+func (m *Manager) CopyOut(ctx context.Context, id, ctrSrc, hostDst string) error {
+	out, err := exec.CommandContext(ctx, "docker", "cp", id+":"+ctrSrc, hostDst).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("docker cp out: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// Identify maps a request's source IP on the sandbox network to its sandbox.
+func (m *Manager) Identify(remoteAddr, token string) (SandboxRef, bool) {
+	if token != "" || m.sandboxLookup == nil {
+		return SandboxRef{}, false
+	}
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	if host == "" {
+		return SandboxRef{}, false
+	}
+	sb, err := m.sandboxLookup(host)
+	if err != nil || sb == nil {
+		return SandboxRef{}, false
+	}
+	return SandboxRef{ID: sb.ID, ContainerID: sb.ContainerID, TemplateID: sb.TemplateID}, true
+}
+
+// setupEnvScript writes the OpenCode config inside a freshly created sandbox.
+// Both runtimes run it (followed by agentOverrideScript) inside the container.
+const setupEnvScript = `
 set -e
 mkdir -p /home/agent/.config/opencode /home/agent/output /home/agent/.local/state /home/agent/.local/share
 
@@ -390,28 +526,3 @@ fi
 sed -i "s|OPENROUTER_API_KEY_PLACEHOLDER|${LLM_PROXY_TOKEN:-${OPENROUTER_API_KEY:-sk-placeholder}}|g" /home/agent/.config/opencode/opencode.json
 sed -i "s|OPENROUTER_MODEL_PLACEHOLDER|${OPENROUTER_MODEL:-openrouter/anthropic/claude-haiku-4.5}|g" /home/agent/.config/opencode/opencode.json
 `
-	cmd := exec.CommandContext(ctx, "docker", "exec", containerName, "bash", "-c", script)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("setup container env: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
-}
-
-// StartAgent launches the OpenCode web server inside the container.
-func (m *Manager) StartAgent(ctx context.Context, containerName string) error {
-	cmd := exec.CommandContext(ctx, "docker", "exec", "-d", containerName, "/home/agent/.opencode/bin/opencode", "web")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("start opencode: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
-}
-
-// PreserveSession copies the OpenCode session store out of the container.
-func (m *Manager) PreserveSession(ctx context.Context, ex *Execution, containerName, dataRoot string) error {
-	return preserveSession(ctx, ex, containerName, dataRoot)
-}
-
-// RestoreSession copies a preserved session store into the container.
-func (m *Manager) RestoreSession(ctx context.Context, ex *Execution, containerName, dataRoot string) error {
-	return restoreSession(ctx, ex, containerName, dataRoot)
-}

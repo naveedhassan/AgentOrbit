@@ -201,7 +201,7 @@ func (o *Orchestrator) answerGate(ctx context.Context, ex *Execution, approved b
 		return errors.New("sandbox not found")
 	}
 	oc := o.newAgent(sb.Password)
-	addr := fmt.Sprintf("%s:4096", containerNameFrom(ex, sb))
+	addr := agentAddr(o.manager, containerNameFrom(ex, sb))
 	resp := "once"
 	if !approved {
 		resp = "reject"

@@ -19,6 +19,9 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 		}
 		out := make([]map[string]interface{}, 0, len(creds))
 		for _, c := range creds {
+			if IsHostCredential(c.ServiceName) {
+				continue // host credentials are managed only through /api/hosts
+			}
 			out = append(out, map[string]interface{}{
 				"service_name":      c.ServiceName,
 				"auth_type":         c.AuthType,
@@ -46,6 +49,10 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, "service_name required", http.StatusBadRequest)
 			return
 		}
+		if IsHostCredential(req.ServiceName) {
+			writeJSONError(w, "the host: prefix is reserved for hosts", http.StatusBadRequest)
+			return
+		}
 		if req.AuthType == "" {
 			req.AuthType = "None"
 		}
@@ -68,6 +75,10 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 	case "DELETE":
 		if service == "" {
 			writeJSONError(w, "service name required", http.StatusBadRequest)
+			return
+		}
+		if IsHostCredential(service) {
+			writeJSONError(w, "host credentials are managed through /api/hosts", http.StatusBadRequest)
 			return
 		}
 		if err := s.mcpProxy.CredStore().DeleteCredential(service); err != nil {

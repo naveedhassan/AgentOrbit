@@ -26,7 +26,8 @@ func newTestServer(t *testing.T) *Server {
 		store,
 		nil, // orchestrator
 		templates,
-		nil, nil, nil, nil, nil,
+		newFakeRuntime(), // runtime
+		nil, nil, nil, nil,
 		nil, // pool
 		nil, // webhookHandler
 		nil, // chatRelay

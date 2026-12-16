@@ -88,7 +88,7 @@ func (s *Server) handleAssistSession(w http.ResponseWriter, r *http.Request) {
 			password = ps.Password
 
 			oc := NewOpenCodeClient(ps.Password)
-			containerAddr := fmt.Sprintf("%s:4096", ps.ContainerID)
+			containerAddr := agentAddr(s.manager, ps.ContainerID)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()

@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -71,9 +74,19 @@ type fakeRuntime struct {
 	// seam calls, recorded as "<op>:<container>"
 	calls       []string
 	setupErr    error
+	setupCfgs   []AgentConfig
 	startErr    error
 	restoreErr  error
 	preserveErr error
+
+	// seams added in phase 16
+	execs      []string          // "<container>:<cmd joined>"
+	execStdin  map[string]string // container -> last stdin
+	copies     []string          // "in|out:<container>:<src>-><dst>"
+	identities map[string]SandboxRef
+	tokens     map[string]SandboxRef // identity token -> sandbox
+	identified []string
+	listed     []DockerContainer
 }
 
 func newFakeRuntime() *fakeRuntime {
@@ -141,8 +154,11 @@ func (r *fakeRuntime) record(op, name string) {
 	r.mu.Unlock()
 }
 
-func (r *fakeRuntime) SetupEnvironment(ctx context.Context, name string) error {
+func (r *fakeRuntime) SetupEnvironment(ctx context.Context, name string, cfg AgentConfig) error {
 	r.record("setup", name)
+	r.mu.Lock()
+	r.setupCfgs = append(r.setupCfgs, cfg)
+	r.mu.Unlock()
 	return r.setupErr
 }
 
@@ -163,6 +179,62 @@ func (r *fakeRuntime) PreserveSession(ctx context.Context, ex *Execution, name, 
 func (r *fakeRuntime) RestoreSession(ctx context.Context, ex *Execution, name, dataRoot string) error {
 	r.record("restore", name)
 	return r.restoreErr
+}
+
+func (r *fakeRuntime) AgentAddr(id string) (string, error) { return id + ":4096", nil }
+
+func (r *fakeRuntime) Exec(ctx context.Context, id string, cmd []string, opts ExecOpts) ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.execs = append(r.execs, id+":"+strings.Join(cmd, " "))
+	if opts.Stdin != nil {
+		b, _ := io.ReadAll(opts.Stdin)
+		if r.execStdin == nil {
+			r.execStdin = map[string]string{}
+		}
+		r.execStdin[id] = string(b)
+	}
+	return nil, nil
+}
+
+func (r *fakeRuntime) CopyIn(ctx context.Context, id, src, dst string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.copies = append(r.copies, "in:"+id+":"+src+"->"+dst)
+	return nil
+}
+
+func (r *fakeRuntime) CopyOut(ctx context.Context, id, src, dst string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.copies = append(r.copies, "out:"+id+":"+src+"->"+dst)
+	return nil
+}
+
+// Identify keys identities by the host part of the remote address.
+func (r *fakeRuntime) Identify(remoteAddr, token string) (SandboxRef, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.identified = append(r.identified, remoteAddr)
+	if token != "" {
+		ref, ok := r.tokens[token]
+		return ref, ok
+	}
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	ref, ok := r.identities[host]
+	return ref, ok
+}
+
+func (r *fakeRuntime) PauseContainer(id string) error   { r.record("pause", id); return nil }
+func (r *fakeRuntime) UnpauseContainer(id string) error { r.record("unpause", id); return nil }
+func (r *fakeRuntime) BuildImage(tag, dir string) error { r.record("build", tag); return nil }
+func (r *fakeRuntime) ListContainers(prefixes ...string) ([]DockerContainer, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]DockerContainer(nil), r.listed...), nil
 }
 
 func (r *fakeRuntime) callList() []string {
@@ -216,6 +288,8 @@ type fakeAgent struct {
 	passwords []string // passwords the factory was called with
 	sent      []sentMessage
 	permResp  []string
+	aborted   []sentMessage // AbortSession calls (Prompt unused)
+	abortErr  error
 	sessions  int
 }
 
@@ -320,6 +394,19 @@ func (a *fakeAgent) RespondPermission(ctx context.Context, addr, sessionID, perm
 	defer a.mu.Unlock()
 	a.permResp = append(a.permResp, permissionID+":"+response)
 	return nil
+}
+
+func (a *fakeAgent) AbortSession(ctx context.Context, addr, sessionID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.aborted = append(a.aborted, sentMessage{Addr: addr, SessionID: sessionID})
+	return a.abortErr
+}
+
+func (a *fakeAgent) abortList() []sentMessage {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]sentMessage(nil), a.aborted...)
 }
 
 func (a *fakeAgent) sentPrompts() []string {

@@ -2,10 +2,12 @@ package internal
 
 import (
 	"database/sql"
+	"encoding/base64"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -141,12 +143,62 @@ func (s *Store) GetSandboxByContainerIP(ip string) (*Sandbox, error) {
 	))
 }
 
-func (s *Store) ResolveSandboxFromRequest(r *http.Request) (*Sandbox, error) {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+// SetIdentifier wires the runtime's Identify (ContainerRuntime.Identify) as how
+// proxies map a request to its sandbox. Unset, the store falls back to the
+// source-IP lookup, which is what the Docker runtime does.
+func (s *Store) SetIdentifier(f func(remoteAddr, token string) (SandboxRef, bool)) {
+	s.identify = f
+}
+
+// IdentifySandbox resolves the sandbox a request's remote address belongs to
+// (nil, nil when none does). It carries no token; see IdentifyRequest.
+func (s *Store) IdentifySandbox(remoteAddr string) (*Sandbox, error) {
+	return s.identifySandbox(remoteAddr, "")
+}
+
+func (s *Store) identifySandbox(remoteAddr, token string) (*Sandbox, error) {
+	if s.identify != nil {
+		ref, ok := s.identify(remoteAddr, token)
+		if !ok {
+			return nil, nil
+		}
+		return s.GetSandbox(ref.ID)
+	}
+	if token != "" {
+		return nil, nil
+	}
+	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		return nil, fmt.Errorf("extract remote addr: %w", err)
 	}
 	return s.GetSandboxByContainerIP(host)
+}
+
+// RequestIdentityToken reads the sandbox identity token of a request: the
+// X-Sandbox-Token header, or the password of Proxy-Authorization: Basic (how an
+// HTTP proxy URL with credentials presents it). Empty when there is none.
+func RequestIdentityToken(r *http.Request) string {
+	if t := strings.TrimSpace(r.Header.Get(IdentityTokenHeader)); t != "" {
+		return t
+	}
+	if h := r.Header.Get("Proxy-Authorization"); strings.HasPrefix(h, "Basic ") {
+		if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(h[len("Basic "):])); err == nil {
+			if _, pw, ok := strings.Cut(string(raw), ":"); ok {
+				return pw
+			}
+		}
+	}
+	return ""
+}
+
+// IdentifyRequest resolves the sandbox behind a request, by its identity token
+// when it carries one and by source address otherwise.
+func (s *Store) IdentifyRequest(r *http.Request) (*Sandbox, error) {
+	return s.identifySandbox(r.RemoteAddr, RequestIdentityToken(r))
+}
+
+func (s *Store) ResolveSandboxFromRequest(r *http.Request) (*Sandbox, error) {
+	return s.IdentifyRequest(r)
 }
 
 // proxySandbox resolves the sandbox a proxy request came from. When it cannot,

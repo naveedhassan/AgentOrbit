@@ -10,51 +10,53 @@ import (
 )
 
 type Config struct {
-	BaseDomain               string
-	Scheme                   string
-	ExternalPort             string
-	AdminUsername            string
-	AdminPassword            string
-	ListenAddr               string
-	DBPath                   string
-	SandboxImage             string
-	DockerNetwork            string
-	OpenRouterAPIKey         string
-	OpenRouterBaseURL        string
-	TemplatesDir             string
-	SharedTemplatesDir       string
-	SharedTemplatesVolume    string
-	DataRoot                 string
-	ExecutionTimeout         time.Duration
-	IdleTimeout              time.Duration
-	GCInterval               time.Duration
-	MaxConcurrentProvisions  int
-	MaxAttempts              int
-	InitialBackoff           time.Duration
-	MaxBackoff               time.Duration
-	BackoffMultiplier        float64
-	CredentialMasterKey      string
-	SSEEnabled               bool
-	PoolDefaultSize          int
-	RedactStripFields        string
-	RedactPatterns           string
-	LLMProviderBaseURL       string
-	ArtifactsVolume          string
-	WorkerCap                int    // default parallel workers per workstream
-	WorkstreamsVolume        string // docker volume holding per-workstream shared folders (mounted at DataRoot/workstreams)
-	ArtifactMaxDownloadSize  int64
-	ArtifactRetentionDefault string
-	SessionRetention         string
-	PoolAcquireTimeout       time.Duration
-	OrchestratorInternalURL  string
-	GitHubBaseURL            string   // git host the git proxy forwards to
-	GitHubAPIURL             string   // GitHub REST API base used by open_pr
-	EgressProxyAddr          string   // listen address of the CONNECT proxy; empty disables it
-	EgressProxyURL           string   // proxy URL as seen from inside a sandbox
-	EgressDefaultAllow       []string // domains allowed for every template
-	SandboxMemory            string
-	SandboxCPUs              string
-	SandboxPidsLimit         int
+	BaseDomain                 string
+	Scheme                     string
+	ExternalPort               string
+	AdminUsername              string
+	AdminPassword              string
+	ListenAddr                 string
+	DBPath                     string
+	SandboxImage               string
+	DockerNetwork              string
+	OpenRouterAPIKey           string
+	OpenRouterBaseURL          string
+	TemplatesDir               string
+	SharedTemplatesDir         string
+	SharedTemplatesVolume      string
+	DataRoot                   string
+	ExecutionTimeout           time.Duration
+	IdleTimeout                time.Duration
+	GCInterval                 time.Duration
+	MaxConcurrentProvisions    int
+	MaxAttempts                int
+	InitialBackoff             time.Duration
+	MaxBackoff                 time.Duration
+	BackoffMultiplier          float64
+	CredentialMasterKey        string
+	SSEEnabled                 bool
+	PoolDefaultSize            int
+	RedactStripFields          string
+	RedactPatterns             string
+	LLMProviderBaseURL         string
+	ArtifactsVolume            string
+	WorkerCap                  int    // default parallel workers per workstream
+	NotifyAllowPrivateWebhooks bool   // NOTIFY_ALLOW_PRIVATE_WEBHOOKS: notification webhooks may target private addresses
+	HostBindMounts             bool   // host-run mode: bind-mount DataRoot/{artifacts,workstreams} instead of named volumes
+	WorkstreamsVolume          string // docker volume holding per-workstream shared folders (mounted at DataRoot/workstreams)
+	ArtifactMaxDownloadSize    int64
+	ArtifactRetentionDefault   string
+	SessionRetention           string
+	PoolAcquireTimeout         time.Duration
+	OrchestratorInternalURL    string
+	GitHubBaseURL              string   // git host the git proxy forwards to
+	GitHubAPIURL               string   // GitHub REST API base used by open_pr
+	EgressProxyAddr            string   // listen address of the CONNECT proxy; empty disables it
+	EgressProxyURL             string   // proxy URL as seen from inside a sandbox
+	EgressDefaultAllow         []string // domains allowed for every template
+	SandboxMemory              string
+	SandboxCPUs                string
+	SandboxPidsLimit           int
 }
 
 func (c *Config) SandboxURL(subdomain string) string {
@@ -112,6 +114,9 @@ func LoadConfig() (*Config, error) {
 		SandboxCPUs:              getEnv("SANDBOX_CPUS", DefaultSandboxLimits.CPUs),
 		SandboxPidsLimit:         DefaultSandboxLimits.PidsLimit,
 	}
+
+	cfg.HostBindMounts, _ = strconv.ParseBool(os.Getenv("HOST_BIND_MOUNTS"))
+	cfg.NotifyAllowPrivateWebhooks, _ = strconv.ParseBool(os.Getenv("NOTIFY_ALLOW_PRIVATE_WEBHOOKS"))
 
 	if v := os.Getenv("SANDBOX_PIDS_LIMIT"); v != "" {
 		n, err := strconv.Atoi(v)

@@ -77,7 +77,7 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad remote address", http.StatusBadRequest)
 		return
 	}
-	sb, _ := p.store.GetSandboxByContainerIP(srcHost)
+	sb, _ := p.store.IdentifyRequest(r)
 	if sb == nil {
 		log.Printf("egress proxy: deny %s -> %s: unknown source", srcHost, r.Host)
 		http.Error(w, "unknown sandbox", http.StatusForbidden)

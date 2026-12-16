@@ -2,7 +2,6 @@ package internal
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -55,7 +54,7 @@ func (s *Server) getContainerStatus(ex *Execution) (alive bool, addr string, pas
 	containerName := "sb-" + ex.ID
 	alive = s.manager.IsRunning(containerName)
 	if alive {
-		addr = fmt.Sprintf("%s:4096", containerName)
+		addr = agentAddr(s.manager, containerName)
 		if ex.SandboxID != "" {
 			sb, _ := s.store.GetSandbox(ex.SandboxID)
 			if sb != nil {
