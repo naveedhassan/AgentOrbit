@@ -36,3 +36,32 @@ func TestSharedResourcesAreAdminOnly(t *testing.T) {
 		}
 	}
 }
+
+// PUT /api/triggers/{id} used to 404 for every id: the handler looked for the
+// id one path segment too far along.
+func TestUpdateTriggerFindsItsTrigger(t *testing.T) {
+	_, e, _ := newAuthServer(t)
+	proxy := NewMCPProxy(&memCredStore{creds: map[string]*Credential{}}, e.store, nil, e.cfg)
+	s := NewServer(e.cfg, e.store, e.o, e.tmpls, nil, e.broker, proxy, nil, nil, nil, NewWebhookHandler(e.store, e.o, e.tmpls), nil)
+
+	w := do(s, "POST", "/api/triggers", "tok-admin", `{"source":"hooksrc","template_id":"auto"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create trigger = %d %s", w.Code, w.Body)
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	decodeData(t, w.Body.Bytes(), &created)
+
+	w = do(s, "PUT", "/api/triggers/"+created.ID, "tok-admin", `{"enabled":false,"event_filter":["push"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("update trigger = %d %s", w.Code, w.Body)
+	}
+	got, err := e.store.GetTrigger(created.ID)
+	if err != nil || got == nil || got.Enabled || got.EventFilter != `["push"]` {
+		t.Errorf("trigger after update = %+v (err %v)", got, err)
+	}
+	if c := do(s, "PUT", "/api/triggers/missing", "tok-admin", `{"enabled":false}`).Code; c != http.StatusNotFound {
+		t.Errorf("update of an unknown trigger = %d, want 404", c)
+	}
+}

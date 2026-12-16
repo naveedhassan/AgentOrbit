@@ -138,11 +138,11 @@ func (s *Server) handleUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 	}
 
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) < 4 || parts[2] != "triggers" {
+	if len(parts) != 3 || parts[0] != "api" || parts[1] != "triggers" { // api triggers <id>
 		http.NotFound(w, r)
 		return
 	}
-	id := parts[3]
+	id := parts[2]
 
 	existing, err := s.store.GetTrigger(id)
 	if err != nil {
