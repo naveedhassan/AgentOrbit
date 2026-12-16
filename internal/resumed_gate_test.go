@@ -2,8 +2,10 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A worker whose answered turn asks for a tool permission parks in
@@ -101,5 +103,108 @@ func TestResumedWorkerTurnUsesPromptAsync(t *testing.T) {
 	w.agent.mu.Unlock()
 	if calls != 1 {
 		t.Errorf("PromptAsync calls = %d, want 1", calls)
+	}
+}
+
+// A lead woken by workstream events is completed between turns. If its turn
+// asks for a tool permission it must park like any other gate, not be
+// refused: it runs as executing for the turn, parks in awaiting_approval, and
+// approving lets it finish and settle back to completed.
+func TestWokenLeadTurnParksOnPermissionGateAndApprovalCompletesIt(t *testing.T) {
+	w := newWSEnv(t)
+	user := newTestAccount(t, w.store, "alice", "tok-a", false)
+	ws, err := w.ws.CreateWorkstream(user.ID, "Ship it", "", "goal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead := w.get(t, ws.LeadExecutionID)
+	w.setState(t, lead, StateCompleted, map[string]any{
+		"session_id": "ses-old", "session_path": "/backup/lead",
+		"started_at": w.clock.Now().Add(-3 * time.Hour).Format(timeFormat),
+		"chat_log":   string(chatLogJSON(t, ChatMessage{Role: "user", Content: "t"}, ChatMessage{Role: "assistant", Content: "started a worker"})),
+	})
+	lead = w.get(t, lead.ID)
+
+	w.agent.asyncFn = func(ctx context.Context) error { return nil }
+	w.agent.gate = &PermissionEvent{ID: "per_L", ToolType: "bash", Title: "git status"}
+	if _, err := w.o.resumeExecution(context.Background(), lead, "1 update(s) from your workstream"); err != nil {
+		t.Fatal(err)
+	}
+
+	gated := waitForState(t, w.testEnv, lead.ID, StateAwaitingApproval)
+	if gated.PendingAction == nil || gated.PendingAction.Tool != "bash" || gated.PendingAction.PermissionID != "per_L" {
+		t.Fatalf("pending action = %+v", gated.PendingAction)
+	}
+	if gated.StartedAt == nil || w.clock.Now().Sub(*gated.StartedAt) > time.Minute {
+		t.Errorf("a woken lead's clock still runs from its first turn (started_at %v): the 1h ceiling would kill it", gated.StartedAt)
+	}
+
+	w.agent.idleOnSub = true
+	w.agent.messages = []SessionMessagesResponse{userMsg("q"), assistantReply("checked")}
+	if err := w.o.AnswerExecution(context.Background(), gated, "", true); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, w.testEnv, lead.ID, StateCompleted)
+}
+
+// A woken lead with no gate runs as executing for its turn and ends completed.
+func TestWokenLeadTurnRunsAsExecutingAndSettlesCompleted(t *testing.T) {
+	w := newWSEnv(t)
+	user := newTestAccount(t, w.store, "alice", "tok-a", false)
+	ws, _ := w.ws.CreateWorkstream(user.ID, "Ship it", "", "goal")
+	lead := w.get(t, ws.LeadExecutionID)
+	w.setState(t, lead, StateCompleted, map[string]any{
+		"session_id": "ses-old", "session_path": "/backup/lead",
+		"chat_log": string(chatLogJSON(t, ChatMessage{Role: "user", Content: "t"}, ChatMessage{Role: "assistant", Content: "ok"})),
+	})
+	lead = w.get(t, lead.ID)
+	w.agent.asyncFn = func(ctx context.Context) error { return nil }
+	w.agent.idleOnSub = true
+	w.agent.messages = []SessionMessagesResponse{userMsg("q"), assistantReply("reviewed")}
+
+	if _, err := w.o.resumeExecution(context.Background(), lead, "update"); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, w.testEnv, lead.ID, StateCompleted)
+	states := w.states(t, lead.ID)
+	if !containsState(states, StateExecuting) {
+		t.Errorf("transitions %v never went through executing", states)
+	}
+}
+
+func containsState(ss []ExecutionState, want ExecutionState) bool {
+	for _, s := range ss {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// A woken lead whose turn fails goes back to completed so later events can
+// wake it again; it is not retried from scratch like a failed first run.
+func TestWokenLeadTurnErrorSettlesCompletedNotRetried(t *testing.T) {
+	w := newWSEnv(t)
+	user := newTestAccount(t, w.store, "alice", "tok-a", false)
+	ws, _ := w.ws.CreateWorkstream(user.ID, "Ship it", "", "goal")
+	lead := w.get(t, ws.LeadExecutionID)
+	w.setState(t, lead, StateCompleted, map[string]any{
+		"session_id": "ses-old", "session_path": "/backup/lead",
+		"chat_log": string(chatLogJSON(t, ChatMessage{Role: "user", Content: "t"}, ChatMessage{Role: "assistant", Content: "ok"})),
+	})
+	lead = w.get(t, lead.ID)
+	w.agent.asyncFn = func(ctx context.Context) error { return errors.New("model unavailable") }
+
+	if _, err := w.o.resumeExecution(context.Background(), lead, "update"); err != nil {
+		t.Fatal(err)
+	}
+	got := waitForState(t, w.testEnv, lead.ID, StateCompleted)
+	if got.Attempt != 1 {
+		t.Errorf("attempt = %d: the failed wake restarted the lead", got.Attempt)
+	}
+	for _, s := range w.states(t, lead.ID) {
+		if s == StateRetrying || s == StateFailed {
+			t.Errorf("failed wake went through %s", s)
+		}
 	}
 }

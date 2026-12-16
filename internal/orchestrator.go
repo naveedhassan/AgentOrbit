@@ -1163,7 +1163,34 @@ func (o *Orchestrator) ContinueExecution(ctx context.Context, ex *Execution, mes
 // resumeExecution is the browser-free resume core: pending restore, session
 // restore, live container send, then replay. It applies no continuation cap.
 func (o *Orchestrator) resumeExecution(ctx context.Context, ex *Execution, message string) (ResumeTarget, error) {
+	if ex.State == StateCompleted && o.store.ExecutionWorkstreamID(ex.ID) != "" {
+		return o.resumeCompletedWorkstreamAgent(ctx, ex, message)
+	}
 	return o.resume(ctx, ex, message, nil)
+}
+
+// resumeCompletedWorkstreamAgent wakes a workstream agent (the lead) that sits
+// completed between turns. Its turn runs as executing, like an answered turn,
+// so a tool permission gate has a live state to park in; the turn settles
+// back to completed when it ends. The clock restarts, or a lead woken hours
+// after its first turn would be killed at once by the 1h ceiling.
+func (o *Orchestrator) resumeCompletedWorkstreamAgent(ctx context.Context, ex *Execution, message string) (ResumeTarget, error) {
+	restart := o.now()
+	if err := o.transition(ex, StateExecuting, "woken by workstream events", &Execution{StartedAt: &restart}); err != nil {
+		return ResumeTarget{}, err
+	}
+	wait := &answerWait{done: make(chan struct{}), settleOnError: true}
+	o.answerWaits.Store(ex.ID, wait)
+	target, err := o.resume(ctx, ex, message, nil)
+	if err != nil {
+		o.answerWaits.Delete(ex.ID)
+		if rerr := o.transition(ex, StateCompleted, "wake failed: "+err.Error(), nil); rerr != nil {
+			log.Printf("exec %s: settle after failed wake: %v", ex.ID[:8], rerr)
+		}
+		return target, err
+	}
+	go o.finishAnswered(ex.ID, wait)
+	return target, nil
 }
 
 func (o *Orchestrator) resume(ctx context.Context, ex *Execution, message string, relayReady <-chan struct{}) (ResumeTarget, error) {

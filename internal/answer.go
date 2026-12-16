@@ -28,6 +28,9 @@ type answerWait struct {
 	done chan struct{}
 	err  error
 	mu   sync.Mutex
+	// settleOnError: a failed turn leaves the execution completed (a woken
+	// lead) instead of failing or retrying it as a first run would.
+	settleOnError bool
 }
 
 // askUser is the ask_user tool: it records the question as a pending action
@@ -263,6 +266,11 @@ func (o *Orchestrator) finishAnswered(execID string, w *answerWait) {
 	turnErr := w.err
 	w.mu.Unlock()
 	if turnErr != nil {
+		if w.settleOnError {
+			log.Printf("exec %s: resumed turn failed, settling completed: %v", ex.ID[:8], turnErr)
+			o.transition(ex, StateCompleted, "resumed turn failed: "+turnErr.Error(), nil)
+			return
+		}
 		o.handleExecutionError(ex, fmt.Errorf("resume send: %w", turnErr))
 		return
 	}
