@@ -528,14 +528,23 @@ func (w *WorkstreamManager) recordLeadReply(wsID, execID string) {
 	if text == "" {
 		return
 	}
+	w.recordLeadText(wsID, execID, text, true)
+}
+
+// recordLeadText adds one piece of the lead's text to the feed and tells an
+// open chat to refresh. With skipSame, a text equal to the lead's previous one
+// is dropped: the closing message of a turn was usually written live already.
+func (w *WorkstreamManager) recordLeadText(wsID, execID, text string, skipSame bool) {
 	if r := []rune(text); len(r) > maxLeadReply {
 		text = string(r[:maxLeadReply]) + "..."
 	}
-	var last string
-	w.store.db.QueryRow(`SELECT summary FROM activity WHERE execution_id = ? AND kind = ? AND name = 'message'
-		ORDER BY id DESC LIMIT 1`, execID, ActivityEvent).Scan(&last)
-	if last == text {
-		return
+	if skipSame {
+		var last string
+		w.store.db.QueryRow(`SELECT summary FROM activity WHERE execution_id = ? AND kind = ? AND name = 'message'
+			ORDER BY id DESC LIMIT 1`, execID, ActivityEvent).Scan(&last)
+		if last == text {
+			return
+		}
 	}
 	if _, err := w.store.InsertActivity(Activity{WorkstreamID: wsID, ExecutionID: execID, Role: RoleLead,
 		Kind: ActivityEvent, Name: "message", Summary: text, CreatedAt: w.clock.Now()}); err == nil {

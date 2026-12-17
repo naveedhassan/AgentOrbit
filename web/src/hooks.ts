@@ -32,6 +32,8 @@ export function invalidateForChange(qc: QueryClient, wsId: string, change: Works
   if (change.kind === 'tasks') keys.push('waiting')
   // Token usage moves with agent turns, which always write activity rows.
   if (change.kind === 'activity') keys.push('usage')
+  // An execution's state change (a lead turn ending) arrives as "waiting"; the agent list carries the state.
+  if (change.kind === 'waiting') keys.push('agents')
   // File content views are keyed 'file', next to the 'files' listing.
   if (change.kind === 'files') keys.push('file')
   for (const k of keys) qc.invalidateQueries({ queryKey: ['workstream', wsId, k] })

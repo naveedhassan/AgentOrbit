@@ -109,6 +109,39 @@ describe('ChatPanel', () => {
     expect(screen.queryByText(/Queued/)).toBeNull()
   })
 
+  it('says the orchestrator is working while the lead runs a turn, and stops when it does not', async () => {
+    const idle = { ...lead, state: 'completed' }
+    const feedKey = 'GET /api/workstreams/ws-1/activity?limit=100'
+    stubApi({ [feedKey]: [], 'GET /api/workstreams/ws-1/agents': [lead] })
+    const first = renderWithQuery(<ChatPanel wsId="ws-1" />)
+    expect(await screen.findByRole('status')).toHaveTextContent('Orchestrator is working')
+    first.unmount()
+    stubApi({ [feedKey]: [], 'GET /api/workstreams/ws-1/agents': [idle] })
+    renderWithQuery(<ChatPanel wsId="ws-1" />)
+    await screen.findByText('deepseek-v4-flash')
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('keeps the newest message in view, until the reader scrolls up', async () => {
+    const feedKey = 'GET /api/workstreams/ws-1/activity?limit=100'
+    stubApi({ [feedKey]: [row(1, 'human_message', 'hi', 'human')] })
+    const { qc } = renderWithQuery(<ChatPanel wsId="ws-1" />)
+    const list = (await screen.findByLabelText('Messages')) as HTMLUListElement
+    // jsdom does no layout: give the list a size so scrolling means something.
+    Object.defineProperty(list, 'scrollHeight', { configurable: true, value: 1000 })
+    Object.defineProperty(list, 'clientHeight', { configurable: true, value: 400 })
+    list.scrollTop = 600
+    fireEvent.scroll(list)
+    qc.setQueryData(['workstream', 'ws-1', 'activity'], [row(2, 'event', 'more'), row(1, 'human_message', 'hi', 'human')])
+    await waitFor(() => expect(list.scrollTop).toBe(1000))
+    // The reader scrolls up to read: new text must not drag them down.
+    list.scrollTop = 100
+    fireEvent.scroll(list)
+    qc.setQueryData(['workstream', 'ws-1', 'activity'], [row(3, 'event', 'even more'), row(2, 'event', 'more'), row(1, 'human_message', 'hi', 'human')])
+    await screen.findByText('even more')
+    expect(list.scrollTop).toBe(100)
+  })
+
   it('sends with Cmd+Enter and Ctrl+Enter but not with plain Enter', async () => {
     const calls = stubApi({
       'GET /api/workstreams/ws-1/activity?limit=100': [],

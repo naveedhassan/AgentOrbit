@@ -110,6 +110,7 @@ func (w *WorkstreamManager) SetLauncher(l ExecutionLauncher, templates *Template
 	}
 	if o, ok := l.(*Orchestrator); ok {
 		o.SetWorkstreamHooks(w.onExecutionTransition, w.onResumeDone)
+		o.narrator = w.leadNarrator
 		o.resumeNote = func(execID string) string {
 			if role, wsID := w.store.ExecutionRoleWorkstream(execID); role == RoleLead && wsID != "" {
 				return w.prStateNote(wsID)

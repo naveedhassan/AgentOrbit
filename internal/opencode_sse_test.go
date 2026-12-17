@@ -68,3 +68,16 @@ func TestPermissionAskedFromOpenCode119FillsToolAndTitle(t *testing.T) {
 		t.Fatal("no gate event")
 	}
 }
+
+func TestSSEEventHookSeesEveryTypedEvent(t *testing.T) {
+	var got []string
+	ctx := withEventHook(context.Background(), func(typ, props string) { got = append(got, typ+" "+props) })
+	stream := "data: {\"payload\":{\"type\":\"message.updated\",\"properties\":{\"info\":{\"id\":\"m1\",\"role\":\"assistant\"}}}}\n\n" +
+		"event: session.idle\ndata: {}\n\n" +
+		"data: not json\n\n"
+	c := NewOpenCodeClient("x")
+	c.readSSEEvents(ctx, io.NopCloser(strings.NewReader(stream)), make(chan *PermissionEvent, 1), make(chan struct{}, 1), nil)
+	if len(got) != 2 || !strings.HasPrefix(got[0], "message.updated {") || got[1] != "session.idle {}" {
+		t.Fatalf("hook saw %q", got)
+	}
+}

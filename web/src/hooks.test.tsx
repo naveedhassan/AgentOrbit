@@ -39,7 +39,10 @@ describe('useWorkstreamEvents', () => {
     expect(keys).toContainEqual(['workstream', 'ws-1', 'tasks'])
     expect(keys).toContainEqual(['workstream', 'ws-1', 'waiting'])
     es.emit('change', { kind: 'waiting' })
-    expect(spy.mock.calls.map((c) => (c[0] as { queryKey: unknown[] }).queryKey)).toContainEqual(['workstream', 'ws-1', 'waiting'])
+    const after = spy.mock.calls.map((c) => (c[0] as { queryKey: unknown[] }).queryKey)
+    expect(after).toContainEqual(['workstream', 'ws-1', 'waiting'])
+    // A lead turn ending is a state change; the agent list (and the "working" note) must follow.
+    expect(after).toContainEqual(['workstream', 'ws-1', 'agents'])
     unmount()
     expect(es.closed).toBe(true)
   })

@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api'
 import { useActivity, useAgents, useWaiting, useWorkstream } from '../hooks'
@@ -67,6 +67,9 @@ export function ChatPanel({ wsId }: { wsId: string }) {
   const agents = useAgents(wsId)
   const waiting = useWaiting(wsId)
   const [text, setText] = useState('')
+  // Follow new messages while the reader is at the bottom; leave them alone once they scroll up.
+  const listRef = useRef<HTMLUListElement>(null)
+  const atBottom = useRef(true)
   const send = useMutation({
     mutationFn: (t: string) => api.sendMessage(wsId, t),
     onSuccess: () => {
@@ -77,6 +80,11 @@ export function ChatPanel({ wsId }: { wsId: string }) {
   })
   // The API is newest-first; a chat reads oldest-first.
   const blocks = toBlocks([...(feed.data ?? [])].reverse())
+  const working0 = agents.data?.find((a) => a.role === 'lead')?.state === 'executing'
+  useEffect(() => {
+    const el = listRef.current
+    if (el && atBottom.current) el.scrollTop = el.scrollHeight
+  }, [feed.data, working0])
   const submit = (e?: FormEvent) => {
     e?.preventDefault()
     const t = text.trim()
@@ -89,10 +97,21 @@ export function ChatPanel({ wsId }: { wsId: string }) {
   const question = waiting.data?.approvals.find((a) => a.role === 'lead' && a.kind === 'question')
   const autonomy = ws.data?.settings?.autonomy ?? 'low'
   // Settings carry no model; the lead agent reports the one it runs with.
-  const leadModel = agents.data?.find((a) => a.role === 'lead')?.model
+  const leadAgent = agents.data?.find((a) => a.role === 'lead')
+  const leadModel = leadAgent?.model
+  // A lead turn runs as "executing"; say so, or a quiet minute reads as a hang.
+  const working = leadAgent?.state === 'executing'
   return (
     <>
-      <ul className="msgs" aria-label="Messages">
+      <ul
+        className="msgs"
+        aria-label="Messages"
+        ref={listRef}
+        onScroll={(e) => {
+          const el = e.currentTarget
+          atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+        }}
+      >
         {feed.isLoading && <li className="none">Loading...</li>}
         {!feed.isLoading && blocks.length === 0 && <li className="none">No messages yet.</li>}
         {blocks.map((b) =>
@@ -119,6 +138,12 @@ export function ChatPanel({ wsId }: { wsId: string }) {
               )}
             </li>
           ),
+        )}
+        {working && (
+          <li className="working" role="status">
+            <span className="dots" aria-hidden="true" />
+            Orchestrator is working...
+          </li>
         )}
       </ul>
       <form className="comp" onSubmit={submit}>

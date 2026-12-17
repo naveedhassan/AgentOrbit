@@ -322,6 +322,7 @@ func (c *OpenCodeClient) readSSEEvents(ctx context.Context, body io.ReadCloser, 
 	scanner := bufio.NewScanner(body)
 	var eventType string
 	var dataBuf strings.Builder
+	onEvent := eventHookFrom(ctx)
 
 	for scanner.Scan() {
 		select {
@@ -347,6 +348,9 @@ func (c *OpenCodeClient) readSSEEvents(ctx context.Context, body io.ReadCloser, 
 				// ({"payload":{"type":...,"properties":{...}}}) and send no
 				// "event:" line.
 				eventType, data = unwrapSSEPayload(data)
+			}
+			if onEvent != nil && eventType != "" {
+				onEvent(eventType, data)
 			}
 			switch eventType {
 			case "permission.updated", "permission.replied", "permission.asked":

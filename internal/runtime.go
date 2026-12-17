@@ -106,6 +106,20 @@ func activityHookFrom(ctx context.Context) func() {
 	return fn
 }
 
+type eventHookKey struct{}
+
+// withEventHook returns a context whose SSE subscription calls fn with the
+// type and properties JSON of every OpenCode event; workstream leads use it to
+// narrate their turn into the activity feed as it happens.
+func withEventHook(ctx context.Context, fn func(typ, props string)) context.Context {
+	return context.WithValue(ctx, eventHookKey{}, fn)
+}
+
+func eventHookFrom(ctx context.Context) func(typ, props string) {
+	fn, _ := ctx.Value(eventHookKey{}).(func(typ, props string))
+	return fn
+}
+
 // AgentClientFactory builds an AgentClient for a sandbox with the given password.
 type AgentClientFactory func(password string) AgentClient
 

@@ -51,6 +51,10 @@ button { font: inherit; color: inherit; }
 .main-pane { flex: 1; min-height: 0; overflow: auto; }
 .msgs { flex: 1; overflow: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; list-style: none; }
 .msgs .none { color: var(--mute); }
+.msgs .working { color: var(--mute); font-size: 13px; display: flex; align-items: center; gap: 8px; }
+.msgs .working .dots { width: 8px; height: 8px; border-radius: 50%; background: var(--teal); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .msgs .working .dots { animation: none; } }
 .you { align-self: flex-end; max-width: 85%; background: var(--bg); border-radius: 10px; padding: 9px 12px; }
 .bot { max-width: 92%; }
 .bot p { margin-top: 6px; }

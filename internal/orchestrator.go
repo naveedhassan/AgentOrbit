@@ -55,6 +55,8 @@ type Orchestrator struct {
 	answerWaits sync.Map // execID -> *answerWait
 	// resumeNote, when set, adds context (the workstream's PR state) to an answered question's resume message.
 	resumeNote func(execID string) string
+	// narrator, when set, returns the event hook for an execution's turn (nil for none).
+	narrator func(execID string) func(typ, props string)
 }
 
 // SetWorkstreamHooks lets the workstream manager follow execution state and
@@ -846,6 +848,11 @@ func (o *Orchestrator) runAgentWithGates(ctx context.Context, oc AgentClient, ad
 
 	subCtx, subCancel := context.WithCancel(withActivityHook(ctx, o.activityToucher(ex.ID)))
 	defer subCancel()
+	if o.narrator != nil {
+		if hook := o.narrator(ex.ID); hook != nil {
+			subCtx = withEventHook(subCtx, hook)
+		}
+	}
 
 	// SubscribeEvents blocks on client.Do until the server sends its first SSE byte,
 	// which only happens after agent activity starts. Run it concurrently so
