@@ -337,6 +337,7 @@ func (w *WorkstreamManager) onExecutionTransition(ex *Execution, to ExecutionSta
 	switch role {
 	case RoleLead:
 		if to == StateCompleted {
+			w.recordLeadReply(wsID, ex.ID)
 			if pending, _ := w.store.UndeliveredEvents(wsID); len(pending) > 0 {
 				w.scheduleWake(wsID)
 			}
@@ -450,4 +451,57 @@ func (w *WorkstreamManager) Waiting(wsID string) (*WaitingOnYou, error) {
 		}
 	}
 	return out, nil
+}
+
+// maxLeadReply caps a lead reply stored in the feed (activity summaries stop at 500).
+const maxLeadReply = 4000
+
+// leadReplyText is the last text part of an execution's output: the closing
+// message of the turn. Earlier text parts are the agent thinking aloud between
+// tool calls, which the chat should not show as its answer.
+func leadReplyText(output json.RawMessage) string {
+	var o struct {
+		Parts []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"parts"`
+	}
+	if json.Unmarshal(output, &o) != nil {
+		return ""
+	}
+	for i := len(o.Parts) - 1; i >= 0; i-- {
+		p := o.Parts[i]
+		if t := strings.TrimSpace(p.Text); t != "" && (p.Type == "text" || p.Type == "") {
+			return t
+		}
+	}
+	return ""
+}
+
+// recordLeadReply puts the lead's closing message of a turn into the activity
+// feed, so the chat shows what it said and not only the tools it called. A
+// turn that settles without new output (a failed resume) repeats the previous
+// reply, which is skipped.
+func (w *WorkstreamManager) recordLeadReply(wsID, execID string) {
+	ex, err := w.store.GetExecution(execID)
+	if err != nil || ex == nil {
+		return
+	}
+	text := leadReplyText(ex.Output)
+	if text == "" {
+		return
+	}
+	if r := []rune(text); len(r) > maxLeadReply {
+		text = string(r[:maxLeadReply]) + "..."
+	}
+	var last string
+	w.store.db.QueryRow(`SELECT summary FROM activity WHERE execution_id = ? AND kind = ? AND name = 'message'
+		ORDER BY id DESC LIMIT 1`, execID, ActivityEvent).Scan(&last)
+	if last == text {
+		return
+	}
+	if _, err := w.store.InsertActivity(Activity{WorkstreamID: wsID, ExecutionID: execID, Role: RoleLead,
+		Kind: ActivityEvent, Name: "message", Summary: text, CreatedAt: w.clock.Now()}); err == nil {
+		w.publish(wsID, WorkstreamChange{Kind: "activity"}) // an open chat refreshes
+	}
 }

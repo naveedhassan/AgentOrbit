@@ -118,6 +118,14 @@ func truncateActivity(s string) string {
 	return s
 }
 
+// summarizeActivity cuts a row's summary; a lead's reply is the one row kept longer.
+func summarizeActivity(a Activity) string {
+	if a.Kind == ActivityEvent && a.Name == "message" {
+		return a.Summary // already capped by recordLeadReply
+	}
+	return truncateActivity(a.Summary)
+}
+
 // InsertActivity appends a row to the workstream's activity feed.
 func (s *Store) InsertActivity(a Activity) (int64, error) {
 	if a.CreatedAt.IsZero() {
@@ -125,7 +133,7 @@ func (s *Store) InsertActivity(a Activity) (int64, error) {
 	}
 	res, err := s.db.Exec(`INSERT INTO activity (workstream_id, execution_id, role, kind, name, summary, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`, a.WorkstreamID, a.ExecutionID, a.Role, a.Kind, a.Name,
-		truncateActivity(a.Summary), a.CreatedAt.UTC().Format(timeFormat))
+		summarizeActivity(a), a.CreatedAt.UTC().Format(timeFormat))
 	if err != nil {
 		return 0, err
 	}

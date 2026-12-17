@@ -162,3 +162,48 @@ func TestActivityRoutePagingAndOwner(t *testing.T) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+func TestLeadReplyLandsInTheFeedOncePerTurn(t *testing.T) {
+	w := newWSEnv(t)
+	ws, _ := w.newWorkstream(t, "10.0.0.2")
+	lead := w.get(t, ws.LeadExecutionID)
+	long := strings.Repeat("x", 900)
+	ch := w.ws.Subscribe(ws.ID)
+
+	reply := func(text string) {
+		w.setState(t, lead, StateCompleted, map[string]any{
+			"output": `{"parts":[{"type":"step-start"},{"type":"text","text":"Let me check."},{"type":"text","text":"` + text + `"},{"type":"step-finish","text":""}]}`})
+		w.ws.onExecutionTransition(w.get(t, lead.ID), StateCompleted)
+	}
+	reply("All three tasks are done.")
+	// An open chat is told to refresh (the transition itself publishes "waiting" first).
+	for got := false; !got; {
+		select {
+		case c := <-ch:
+			got = c.Kind == "activity"
+		case <-time.After(time.Second):
+			t.Fatal("no activity change published for the reply")
+		}
+	}
+	reply("All three tasks are done.") // a turn that settled without new output
+	reply(long)
+
+	var msgs []Activity
+	for _, a := range activityRows(t, w.store, ws.ID) {
+		if a.Kind == ActivityEvent && a.Name == "message" {
+			msgs = append(msgs, a)
+		}
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("message rows = %d, want 2: %+v", len(msgs), msgs)
+	}
+	if msgs[0].Role != RoleLead || msgs[0].Summary != "All three tasks are done." {
+		t.Errorf("first reply = %+v", msgs[0])
+	}
+	if strings.Contains(msgs[0].Summary, "Let me check") {
+		t.Errorf("reply carries the agent's earlier thinking: %q", msgs[0].Summary)
+	}
+	if msgs[1].Summary != long {
+		t.Errorf("long reply cut to %d chars, want 900", len(msgs[1].Summary))
+	}
+}
