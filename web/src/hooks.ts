@@ -24,8 +24,28 @@ export const useAutomations = (id: string) =>
 export const useWaiting = (id: string) =>
   useQuery({ queryKey: ['workstream', id, 'waiting'], queryFn: () => api.waiting(id) })
 
+export interface Draft {
+  id: string
+  text: string
+}
+
+/** The lead's message while it is still being written (not stored; the feed gets it when it ends). */
+export const useDraft = (id: string) =>
+  useQuery<Draft | null>({
+    queryKey: ['workstream', id, 'draft'],
+    queryFn: () => null,
+    enabled: false,
+    initialData: null,
+    staleTime: Infinity,
+  })
+
 /** Maps a server change notification to the query keys it makes stale. */
 export function invalidateForChange(qc: QueryClient, wsId: string, change: WorkstreamChange) {
+  if (change.kind === 'draft') {
+    // Kept in the cache, not refetched: the server only pushes it.
+    qc.setQueryData<Draft | null>(['workstream', wsId, 'draft'], change.text ? { id: change.id ?? '', text: change.text } : null)
+    return
+  }
   const keys: string[] = [change.kind]
   // kind "activity" maps to the ['workstream', id, 'activity'] key directly.
   // Task status drives "waiting" (in_review) and the derived agents/PR views.
@@ -65,6 +85,7 @@ export function useWorkstreamEvents(
     es.addEventListener('ready', () => {
       if (dropped) {
         dropped = false
+        qc.setQueryData(['workstream', id, 'draft'], null) // a draft sent while away is gone
         qc.invalidateQueries({ queryKey: ['workstream', id] })
       }
     })

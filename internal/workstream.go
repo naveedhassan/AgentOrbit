@@ -19,7 +19,10 @@ import (
 type WorkstreamChange struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id,omitempty"`
-	Seq  int64  `json:"-"` // per-workstream sequence, set by publish; the SSE event id
+	// Text is the full text so far of the lead's open message (kind "draft");
+	// empty clears it. Drafts are not sequenced or replayed: each one stands alone.
+	Text string `json:"text,omitempty"`
+	Seq  int64  `json:"-"` // per-workstream sequence, set by publish; the SSE event id (0 for a draft)
 }
 
 // changeRingSize bounds the per-workstream replay buffer for Last-Event-ID.
@@ -741,6 +744,21 @@ func (w *WorkstreamManager) publish(wsID string, c WorkstreamChange) {
 		select {
 		case ch <- c:
 		default: // slow client; it refetches on its next event
+		}
+	}
+}
+
+// publishDraft sends the lead's half-written message to open chats. It has no
+// sequence number and is not kept for replay: a reconnecting client refetches
+// the feed, and the next draft carries the whole text again.
+func (w *WorkstreamManager) publishDraft(wsID, partID, text string) {
+	c := WorkstreamChange{Kind: "draft", ID: partID, Text: text}
+	w.subM.Lock()
+	defer w.subM.Unlock()
+	for ch := range w.subs[wsID] {
+		select {
+		case ch <- c:
+		default: // a slow client gets the next, longer draft
 		}
 	}
 }

@@ -58,6 +58,7 @@ button { font: inherit; color: inherit; }
 .you { align-self: flex-end; max-width: 85%; background: var(--bg); border-radius: 10px; padding: 9px 12px; }
 .bot { max-width: 92%; }
 .bot p { margin-top: 6px; }
+.bot.draft p { margin-top: 0; white-space: pre-wrap; }
 .bot .who { font: 11px var(--font-mono); color: var(--mute); margin-right: 6px; }
 .act { font: 12px var(--font-mono); color: var(--mute); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: #f7f9f8; }
 .act div { padding: 2px 0; overflow-wrap: anywhere; }

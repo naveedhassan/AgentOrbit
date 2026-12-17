@@ -363,7 +363,7 @@ func (s *Server) handleWorkstreamEvents(w http.ResponseWriter, r *http.Request, 
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		case c := <-ch:
-			if c.Seq <= sent {
+			if c.Seq != 0 && c.Seq <= sent {
 				continue // already replayed
 			}
 			writeChange(w, c)
@@ -374,6 +374,10 @@ func (s *Server) handleWorkstreamEvents(w http.ResponseWriter, r *http.Request, 
 
 func writeChange(w http.ResponseWriter, c WorkstreamChange) {
 	data, _ := json.Marshal(c)
+	if c.Seq == 0 { // a draft: no id, so Last-Event-ID keeps pointing at the last real change
+		fmt.Fprintf(w, "event: change\ndata: %s\n\n", data)
+		return
+	}
 	fmt.Fprintf(w, "id: %d\nevent: change\ndata: %s\n\n", c.Seq, data)
 }
 

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api'
-import { useActivity, useAgents, useWaiting, useWorkstream } from '../hooks'
+import { useActivity, useAgents, useDraft, useWaiting, useWorkstream } from '../hooks'
 import type { Activity } from '../types'
 
 type Block =
@@ -66,6 +66,7 @@ export function ChatPanel({ wsId }: { wsId: string }) {
   const ws = useWorkstream(wsId)
   const agents = useAgents(wsId)
   const waiting = useWaiting(wsId)
+  const draft = useDraft(wsId).data
   const [text, setText] = useState('')
   // Follow new messages while the reader is at the bottom; leave them alone once they scroll up.
   const listRef = useRef<HTMLUListElement>(null)
@@ -84,7 +85,7 @@ export function ChatPanel({ wsId }: { wsId: string }) {
   useEffect(() => {
     const el = listRef.current
     if (el && atBottom.current) el.scrollTop = el.scrollHeight
-  }, [feed.data, working0])
+  }, [feed.data, working0, draft?.text])
   const submit = (e?: FormEvent) => {
     e?.preventDefault()
     const t = text.trim()
@@ -138,6 +139,11 @@ export function ChatPanel({ wsId }: { wsId: string }) {
               )}
             </li>
           ),
+        )}
+        {draft && (
+          <li className="bot draft" aria-label="Orchestrator is writing">
+            <p>{draft.text}</p>
+          </li>
         )}
         {working && (
           <li className="working" role="status">

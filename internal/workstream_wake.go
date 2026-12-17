@@ -532,9 +532,12 @@ func (w *WorkstreamManager) recordLeadReply(wsID, execID string) {
 }
 
 // recordLeadText adds one piece of the lead's text to the feed and tells an
-// open chat to refresh. With skipSame, a text equal to the lead's previous one
-// is dropped: the closing message of a turn was usually written live already.
+// open chat to refresh. With skipSame, a text equal to (or ending in) the lead's
+// previous one is dropped: the closing message of a turn was usually written live already.
 func (w *WorkstreamManager) recordLeadText(wsID, execID, text string, skipSame bool) {
+	if text = cleanNarration(text, true); text == "" {
+		return
+	}
 	if r := []rune(text); len(r) > maxLeadReply {
 		text = string(r[:maxLeadReply]) + "..."
 	}
@@ -542,7 +545,10 @@ func (w *WorkstreamManager) recordLeadText(wsID, execID, text string, skipSame b
 		var last string
 		w.store.db.QueryRow(`SELECT summary FROM activity WHERE execution_id = ? AND kind = ? AND name = 'message'
 			ORDER BY id DESC LIMIT 1`, execID, ActivityEvent).Scan(&last)
-		if last == text {
+		// The closing message can carry a lead-in the live text did not
+		// ("Let me do both." + the part already written), so a long enough
+		// last message found inside it counts as the same text.
+		if last == text || (len(last) >= 20 && strings.Contains(text, last)) {
 			return
 		}
 	}

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { invalidateForChange } from '../hooks'
 import { ChatPanel, proseText, toBlocks } from './ChatPanel'
 import { renderWithQuery, stubApi } from './testutil'
 
@@ -186,5 +187,24 @@ describe('ChatPanel', () => {
     expect(proseText({ name: '', summary: '{"task_id":"TASK-1","summary":"PR #6: mergeable clean"}' })).toBe('PR #6: mergeable clean')
     expect(proseText({ name: '', summary: '{"odd":1}' })).toBe('{"odd":1}')
     expect(proseText({ name: '', summary: 'plain text' })).toBe('plain text')
+  })
+
+  it('shows the lead message as it is written, then drops it when the stored message arrives', async () => {
+    stubApi({
+      'GET /api/workstreams/ws-1/activity?limit=100': [row(1, 'human_message', 'status?', 'human')],
+      'GET /api/workstreams/ws-1/agents': [lead],
+    })
+    const { qc } = renderWithQuery(<ChatPanel wsId="ws-1" />)
+    await screen.findByText('status?')
+    expect(screen.queryByLabelText('Orchestrator is writing')).toBeNull()
+
+    act(() => invalidateForChange(qc, 'ws-1', { kind: 'draft', id: 'p1', text: 'Creating the' }))
+    expect(within(await screen.findByLabelText('Orchestrator is writing')).getByText('Creating the')).toBeTruthy()
+    act(() => invalidateForChange(qc, 'ws-1', { kind: 'draft', id: 'p1', text: 'Creating the tasks.' }))
+    expect(await screen.findByText('Creating the tasks.')).toBeTruthy()
+    expect(screen.queryByText('Creating the')).toBeNull()
+
+    act(() => invalidateForChange(qc, 'ws-1', { kind: 'draft', id: 'p1', text: '' }))
+    await waitFor(() => expect(screen.queryByLabelText('Orchestrator is writing')).toBeNull())
   })
 })

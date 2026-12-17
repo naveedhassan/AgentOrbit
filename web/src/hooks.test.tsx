@@ -25,6 +25,23 @@ function Probe({ es }: { es: FakeES }) {
 }
 
 describe('useWorkstreamEvents', () => {
+  it('keeps a draft in the cache without refetching anything, and clears it on reconnect', () => {
+    const qc = new QueryClient()
+    const spy = vi.spyOn(qc, 'invalidateQueries')
+    const es = new FakeES()
+    render(
+      <QueryClientProvider client={qc}>
+        <Probe es={es} />
+      </QueryClientProvider>,
+    )
+    es.emit('change', { kind: 'draft', id: 'p1', text: 'Working on' })
+    expect(qc.getQueryData(['workstream', 'ws-1', 'draft'])).toEqual({ id: 'p1', text: 'Working on' })
+    expect(spy).not.toHaveBeenCalled()
+    es.onerror?.()
+    es.emit('ready')
+    expect(qc.getQueryData(['workstream', 'ws-1', 'draft'])).toBeNull()
+  })
+
   it('invalidates the query matching the event kind', () => {
     const qc = new QueryClient()
     const spy = vi.spyOn(qc, 'invalidateQueries')

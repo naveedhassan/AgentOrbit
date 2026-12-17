@@ -69,6 +69,8 @@ export interface Waiting {
 export interface WorkstreamChange {
   kind: string
   id?: string
+  /** kind "draft": the lead's open message so far; empty clears it. */
+  text?: string
 }
 
 export interface FileEntry {
