@@ -1,7 +1,7 @@
 import { useState, type FormEvent, type KeyboardEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api'
-import { useActivity, useAgents, useWorkstream } from '../hooks'
+import { useActivity, useAgents, useWaiting, useWorkstream } from '../hooks'
 import type { Activity } from '../types'
 
 type Block =
@@ -65,12 +65,14 @@ export function ChatPanel({ wsId }: { wsId: string }) {
   const feed = useActivity(wsId)
   const ws = useWorkstream(wsId)
   const agents = useAgents(wsId)
+  const waiting = useWaiting(wsId)
   const [text, setText] = useState('')
   const send = useMutation({
     mutationFn: (t: string) => api.sendMessage(wsId, t),
     onSuccess: () => {
       setText('')
       qc.invalidateQueries({ queryKey: ['workstream', wsId, 'activity'] })
+      qc.invalidateQueries({ queryKey: ['workstream', wsId, 'waiting'] })
     },
   })
   // The API is newest-first; a chat reads oldest-first.
@@ -83,6 +85,8 @@ export function ChatPanel({ wsId }: { wsId: string }) {
   const onKey = (e: KeyboardEvent) => {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit()
   }
+  // A lead parked on ask_user reads no inbox; the next message is its answer.
+  const question = waiting.data?.approvals.find((a) => a.role === 'lead' && a.kind === 'question')
   const autonomy = ws.data?.settings?.autonomy ?? 'low'
   // Settings carry no model; the lead agent reports the one it runs with.
   const leadModel = agents.data?.find((a) => a.role === 'lead')?.model
@@ -134,7 +138,18 @@ export function ChatPanel({ wsId }: { wsId: string }) {
             Send
           </button>
         </div>
-        {send.isSuccess && <p className="muted note-line">Queued. The lead reads it when its current turn ends.</p>}
+        {question && !send.isSuccess && (
+          <p className="muted note-line">
+            The lead is waiting for your answer: {question.question}. Your next message answers it.
+          </p>
+        )}
+        {send.isSuccess && (
+          <p className="muted note-line">
+            {send.data?.answered
+              ? 'Sent as your answer. The lead is picking it up.'
+              : 'Queued. The lead reads it when its current turn ends.'}
+          </p>
+        )}
         {send.isError && <p className="error">{(send.error as Error).message}</p>}
       </form>
     </>

@@ -66,6 +66,49 @@ describe('ChatPanel', () => {
     await waitFor(() => expect(box.value).toBe(''))
   })
 
+  it('says the lead is waiting on a question and that the next message answers it', async () => {
+    stubApi({
+      'GET /api/workstreams/ws-1/activity?limit=100': [],
+      'GET /api/workstreams/ws-1/waiting': {
+        approvals: [
+          { execution_id: 'w1', role: 'worker', kind: 'question', question: 'worker asks', gated_at: 'x' },
+          { execution_id: 'l1', role: 'lead', kind: 'question', question: 'Merge PR 12 and 13?', gated_at: 'x' },
+        ],
+        in_review: [],
+      },
+    })
+    renderWithQuery(<ChatPanel wsId="ws-1" />)
+    expect(await screen.findByText(/The lead is waiting for your answer: Merge PR 12 and 13\?/)).toBeTruthy()
+    expect(screen.getByText(/Your next message answers it/)).toBeTruthy()
+    expect(screen.queryByText(/worker asks/)).toBeNull()
+  })
+
+  it('says nothing about a question when the lead is not waiting', async () => {
+    stubApi({
+      'GET /api/workstreams/ws-1/activity?limit=100': [],
+      'GET /api/workstreams/ws-1/waiting': {
+        approvals: [{ execution_id: 'l1', role: 'lead', kind: 'tool_gate', title: 'bash', gated_at: 'x' }],
+        in_review: [],
+      },
+    })
+    renderWithQuery(<ChatPanel wsId="ws-1" />)
+    await screen.findByText('No messages yet.')
+    expect(screen.queryByText(/waiting for your answer/)).toBeNull()
+  })
+
+  it('tells the user when the message was taken as the answer', async () => {
+    stubApi({
+      'GET /api/workstreams/ws-1/activity?limit=100': [],
+      'POST /api/workstreams/ws-1/messages': { queued: false, answered: true },
+    })
+    renderWithQuery(<ChatPanel wsId="ws-1" />)
+    await screen.findByText('No messages yet.')
+    fireEvent.change(screen.getByLabelText('Message the orchestrator'), { target: { value: 'yes merge' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    expect(await screen.findByText(/Sent as your answer/)).toBeTruthy()
+    expect(screen.queryByText(/Queued/)).toBeNull()
+  })
+
   it('sends with Cmd+Enter and Ctrl+Enter but not with plain Enter', async () => {
     const calls = stubApi({
       'GET /api/workstreams/ws-1/activity?limit=100': [],

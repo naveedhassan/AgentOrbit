@@ -50,6 +50,7 @@ type WorkstreamManager struct {
 	debounce  time.Duration
 	resumer   executionResumer
 	asker     executionAsker
+	answerer  executionAnswerer
 	ctl       executionController
 	wakeMu    sync.Mutex
 	scheduled map[string]bool // a wake is waiting out its debounce
@@ -100,6 +101,9 @@ func (w *WorkstreamManager) SetLauncher(l ExecutionLauncher, templates *Template
 	}
 	if a, ok := l.(executionAsker); ok {
 		w.asker = a
+	}
+	if a, ok := l.(executionAnswerer); ok {
+		w.answerer = a
 	}
 	if c, ok := l.(executionController); ok {
 		w.ctl = c

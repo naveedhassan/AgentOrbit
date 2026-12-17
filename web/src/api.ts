@@ -58,7 +58,7 @@ export const api = {
   setState: (id: string, state: 'active' | 'paused' | 'archived') =>
     request<Workstream>(`/api/workstreams/${id}/state`, json({ state })),
   sendMessage: (id: string, text: string) =>
-    request<{ queued: boolean }>(`/api/workstreams/${id}/messages`, json({ text, queue: true })),
+    request<{ queued: boolean; answered?: boolean }>(`/api/workstreams/${id}/messages`, json({ text, queue: true })),
   activity: (id: string, limit = 100) => request<Activity[]>(`/api/workstreams/${id}/activity?limit=${limit}`),
   interrupt: (id: string, execId: string) =>
     request<{ interrupted: string }>(`/api/workstreams/${id}/agents/${encodeURIComponent(execId)}/interrupt`, {

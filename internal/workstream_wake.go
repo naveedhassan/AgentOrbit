@@ -43,6 +43,12 @@ type executionAsker interface {
 	askUser(execID, question string) error
 }
 
+// executionAnswerer answers the question an execution is parked on.
+// *Orchestrator implements it.
+type executionAnswerer interface {
+	AnswerExecution(ctx context.Context, ex *Execution, answer string, approved bool) error
+}
+
 // eventPayload is the JSON stored in events.payload.
 type eventPayload struct {
 	ExecutionID string `json:"execution_id,omitempty"`
@@ -53,18 +59,24 @@ type eventPayload struct {
 	Path        string `json:"path,omitempty"`
 }
 
-// SendMessage is the human route to the lead: the text joins the inbox as a
-// human_message event and the lead is woken after a short debounce. A busy
-// lead keeps it queued until its turn ends.
-func (w *WorkstreamManager) SendMessage(wsID, userID, text string) error {
+// SendMessage is the human route to the lead. When the lead is parked on a
+// question it asked (ask_user), the text is the answer: the lead resumes with
+// it at once, since a parked lead reads no inbox. Otherwise the text joins the
+// inbox as a human_message event and the lead is woken after a short debounce;
+// a busy lead keeps it queued until its turn ends. It reports whether the
+// text answered a question.
+func (w *WorkstreamManager) SendMessage(wsID, userID, text string) (answered bool, err error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return fmt.Errorf("%w: text is required", ErrInvalidWorkstream)
+		return false, fmt.Errorf("%w: text is required", ErrInvalidWorkstream)
 	}
-	b, _ := json.Marshal(eventPayload{Text: text, UserID: userID})
 	now := w.clock.Now().UTC()
-	if _, err := w.store.InsertEvent(wsID, EventHumanMessage, string(b), now); err != nil {
-		return err
+	answered = w.answerLeadQuestion(wsID, text)
+	if !answered {
+		b, _ := json.Marshal(eventPayload{Text: text, UserID: userID})
+		if _, err := w.store.InsertEvent(wsID, EventHumanMessage, string(b), now); err != nil {
+			return false, err
+		}
 	}
 	if _, err := w.store.InsertActivity(Activity{WorkstreamID: wsID, Kind: ActivityHumanMessage,
 		Name: EventHumanMessage, Summary: text, CreatedAt: now}); err != nil {
@@ -72,8 +84,33 @@ func (w *WorkstreamManager) SendMessage(wsID, userID, text string) error {
 	}
 	w.publish(wsID, WorkstreamChange{Kind: "events"})
 	w.publish(wsID, WorkstreamChange{Kind: "activity"})
-	w.scheduleWake(wsID)
-	return nil
+	if !answered {
+		w.scheduleWake(wsID)
+	}
+	return answered, nil
+}
+
+// answerLeadQuestion answers the lead's pending ask_user question with text.
+// It reports false, leaving the text for the inbox, when the lead is not
+// waiting on a question or the answer could not be delivered.
+func (w *WorkstreamManager) answerLeadQuestion(wsID, text string) bool {
+	if w.answerer == nil {
+		return false
+	}
+	ws, err := w.store.GetWorkstream(wsID)
+	if err != nil || ws == nil || ws.LeadExecutionID == "" {
+		return false
+	}
+	ex, err := w.store.GetExecution(ws.LeadExecutionID)
+	if err != nil || ex == nil || ex.State != StateAwaitingApproval ||
+		ex.PendingAction == nil || ex.PendingAction.Kind != PendingKindQuestion {
+		return false
+	}
+	if err := w.answerer.AnswerExecution(context.Background(), ex, text, true); err != nil {
+		log.Printf("workstream %s: chat message as answer: %v", wsID, err)
+		return false
+	}
+	return true
 }
 
 // wakeDelay is the debounce for the next wake: short when a human message

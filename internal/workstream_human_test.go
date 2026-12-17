@@ -9,7 +9,7 @@ import (
 
 func (w *wakeEnv) say(t *testing.T, text string) {
 	t.Helper()
-	if err := w.ws.SendMessage(w.wsID, "u1", text); err != nil {
+	if _, err := w.ws.SendMessage(w.wsID, "u1", text); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -117,5 +117,93 @@ func TestHumanMessageRouteOwnerAndValidation(t *testing.T) {
 	pending, _ := e.store.UndeliveredEvents(ws.ID)
 	if len(pending) != 1 || pending[0].Kind != EventHumanMessage || !strings.Contains(pending[0].Payload, "hello lead") {
 		t.Errorf("pending = %+v", pending)
+	}
+}
+
+// parkLead makes the workstream's lead ask a question and wait, the way the
+// ask_user tool leaves it.
+func parkLead(t *testing.T, w *wsEnv, ws *Workstream, question string) *Execution {
+	t.Helper()
+	lead := w.get(t, ws.LeadExecutionID)
+	lead.ChatLog = chatLogJSON(t,
+		ChatMessage{Role: "user", Content: "goal"},
+		ChatMessage{Role: "assistant", Content: "I need to know something"})
+	w.setState(t, lead, StateExecuting, map[string]any{
+		"session_id": "ses-old", "session_path": "/backup/path", "chat_log": string(lead.ChatLog),
+	})
+	if err := w.o.askUser(lead.ID, question); err != nil {
+		t.Fatal(err)
+	}
+	return w.get(t, lead.ID)
+}
+
+func TestMessageWhileLeadAsksAnswersTheQuestion(t *testing.T) {
+	w := newWSEnv(t)
+	ws, err := w.ws.CreateWorkstream("", "Ship it", "", "goal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead := parkLead(t, w, ws, "Merge PR 12 and 13?")
+	w.agent.messages = []SessionMessagesResponse{userMsg("q"), assistantReply("ok")}
+
+	answered, err := w.ws.SendMessage(ws.ID, "u1", "summarize what was done")
+	if err != nil || !answered {
+		t.Fatalf("answered=%v err=%v", answered, err)
+	}
+	waitForState(t, w.testEnv, lead.ID, StateCompleted)
+	// The lead resumed with the question and the text as its answer.
+	prompts := w.agent.sentPrompts()
+	if len(prompts) != 1 || !strings.Contains(prompts[0], "Merge PR 12 and 13?") ||
+		!strings.Contains(prompts[0], "The user's answer: summarize what was done") {
+		t.Fatalf("prompts = %v", prompts)
+	}
+	// It is shown once, and does not wait in the inbox for a second delivery.
+	if pending, _ := w.store.UndeliveredEvents(ws.ID); len(pending) != 0 {
+		t.Errorf("inbox = %+v, want empty", pending)
+	}
+	var human int
+	for _, a := range activityRows(t, w.store, ws.ID) {
+		if a.Kind == ActivityHumanMessage {
+			human++
+		}
+	}
+	if human != 1 {
+		t.Errorf("human_message rows = %d, want 1", human)
+	}
+}
+
+func TestMessageToABusyLeadStaysQueued(t *testing.T) {
+	w := newWSEnv(t)
+	ws, err := w.ws.CreateWorkstream("", "Ship it", "", "goal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.setState(t, w.get(t, ws.LeadExecutionID), StateExecuting, nil)
+
+	answered, err := w.ws.SendMessage(ws.ID, "u1", "hello")
+	if err != nil || answered {
+		t.Fatalf("answered=%v err=%v", answered, err)
+	}
+	if pending, _ := w.store.UndeliveredEvents(ws.ID); len(pending) != 1 || pending[0].Kind != EventHumanMessage {
+		t.Errorf("inbox = %+v, want the message queued", pending)
+	}
+}
+
+func TestMessageIsNotTheAnswerToAToolApproval(t *testing.T) {
+	w := newWSEnv(t)
+	ws, err := w.ws.CreateWorkstream("", "Ship it", "", "goal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead := w.get(t, ws.LeadExecutionID)
+	w.setState(t, lead, StateAwaitingApproval, map[string]any{
+		"pending_action": `{"tool":"bash","title":"rm -rf x","permission_id":"p1","expires_at":"2999-01-01T00:00:00Z"}`})
+
+	answered, err := w.ws.SendMessage(ws.ID, "u1", "yes go")
+	if err != nil || answered {
+		t.Fatalf("answered=%v err=%v", answered, err)
+	}
+	if got := w.get(t, lead.ID); got.State != StateAwaitingApproval {
+		t.Errorf("a chat message must not approve a tool; state = %s", got.State)
 	}
 }

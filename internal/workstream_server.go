@@ -92,7 +92,7 @@ func (s *Server) handleWorkstreams(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, "Invalid request body", http.StatusBadRequest)
 			return
 		}
-		err := s.workstreams.SendMessage(ws.ID, userFrom(r).ID, req.Text)
+		answered, err := s.workstreams.SendMessage(ws.ID, userFrom(r).ID, req.Text)
 		switch {
 		case errors.Is(err, ErrInvalidWorkstream):
 			writeJSONError(w, "text is required", http.StatusBadRequest)
@@ -100,7 +100,7 @@ func (s *Server) handleWorkstreams(w http.ResponseWriter, r *http.Request) {
 			log.Printf("workstream message %s: %v", ws.ID, err)
 			writeJSONError(w, "Internal error", http.StatusInternalServerError)
 		default:
-			writeJSON(w, http.StatusAccepted, map[string]any{"queued": true})
+			writeJSON(w, http.StatusAccepted, map[string]any{"queued": !answered, "answered": answered})
 		}
 	case len(parts) == 4 && r.Method == http.MethodGet && parts[3] == "agents":
 		ws, ok := s.loadWorkstream(w, r, parts[2])
