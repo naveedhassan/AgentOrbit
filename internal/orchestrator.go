@@ -53,6 +53,8 @@ type Orchestrator struct {
 	// answerWaits: executions whose answered question is being resumed; the
 	// resume goroutine closes the channel when its turn ends (answer.go).
 	answerWaits sync.Map // execID -> *answerWait
+	// resumeNote, when set, adds context (the workstream's PR state) to an answered question's resume message.
+	resumeNote func(execID string) string
 }
 
 // SetWorkstreamHooks lets the workstream manager follow execution state and

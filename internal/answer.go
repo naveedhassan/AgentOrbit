@@ -165,6 +165,9 @@ func (o *Orchestrator) AnswerExecution(ctx context.Context, ex *Execution, answe
 	}
 
 	msg := answerMessage(pa.Question, answer)
+	if o.resumeNote != nil {
+		msg += o.resumeNote(ex.ID)
+	}
 	o.store.SetResumeMessage(ex.ID, msg)
 	wait := &answerWait{done: make(chan struct{})}
 	o.answerWaits.Store(ex.ID, wait)

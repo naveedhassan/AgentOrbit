@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -205,5 +206,78 @@ func TestMessageIsNotTheAnswerToAToolApproval(t *testing.T) {
 	}
 	if got := w.get(t, lead.ID); got.State != StateAwaitingApproval {
 		t.Errorf("a chat message must not approve a tool; state = %s", got.State)
+	}
+}
+
+func seedPR(t *testing.T, s *Store, wsID, task string, n int, state, mergeable, checks string) {
+	t.Helper()
+	if err := s.UpsertPRState(PRState{WorkstreamID: wsID, TaskID: task, Number: n, State: state,
+		Mergeable: mergeable, Checks: checks, ReviewState: "none", UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWakeMessageCarriesThePRState(t *testing.T) {
+	w := newWakeEnv(t)
+	seedPR(t, w.store, w.wsID, "TASK-1", 11, PROpen, "mergeable", "success")
+	seedPR(t, w.store, w.wsID, "TASK-2", 12, PRMerged, "unknown", "success")
+	w.say(t, "status?")
+	w.clock.release()
+	waitFor(t, "resume", func() bool { return len(w.resumer.messages()) == 1 })
+	msg := w.resumer.messages()[0]
+	for _, want := range []string{
+		"#11 (TASK-1): open, mergeable, checks success, review none",
+		"#12 (TASK-2): merged\n", // a merged PR carries no mergeable/checks detail
+		"only if it is listed as merged",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message lacks %q:\n%s", want, msg)
+		}
+	}
+}
+
+func TestWakeMessageHasNoPRSectionWithoutPRs(t *testing.T) {
+	w := newWakeEnv(t)
+	w.say(t, "hello")
+	w.clock.release()
+	waitFor(t, "resume", func() bool { return len(w.resumer.messages()) == 1 })
+	if msg := w.resumer.messages()[0]; strings.Contains(msg, "Pull requests right now") {
+		t.Errorf("unexpected PR section:\n%s", msg)
+	}
+}
+
+func TestAnsweredLeadQuestionResumesWithThePRState(t *testing.T) {
+	w := newWSEnv(t)
+	ws, err := w.ws.CreateWorkstream("", "Ship it", "", "goal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead := parkLead(t, w, ws, "Merge PR 11?")
+	seedPR(t, w.store, ws.ID, "TASK-1", 11, PROpen, "mergeable", "success")
+	w.agent.messages = []SessionMessagesResponse{userMsg("q"), assistantReply("ok")}
+
+	// Answered through the execution route, as the Waiting panel does, not chat.
+	if err := w.o.AnswerExecution(context.Background(), w.get(t, lead.ID), "reviewed", true); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, w.testEnv, lead.ID, StateCompleted)
+	prompts := w.agent.sentPrompts()
+	if len(prompts) != 1 || !strings.Contains(prompts[0], "The user's answer: reviewed") ||
+		!strings.Contains(prompts[0], "#11 (TASK-1): open, mergeable") {
+		t.Fatalf("prompts = %v", prompts)
+	}
+}
+
+func TestWorkerAnswerGetsNoPRState(t *testing.T) {
+	e := newTestEnv(t)
+	e.agent.messages = []SessionMessagesResponse{userMsg("q"), assistantReply("ok")}
+	ex := askedExec(t, e, "auto", "q?")
+	NewWorkstreamManager(e.store, e.cfg).SetLauncher(e.o, e.tmpls)
+	if err := e.o.AnswerExecution(context.Background(), ex, "a", true); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, e, ex.ID, StateCompleted)
+	if p := e.agent.sentPrompts(); len(p) != 1 || strings.Contains(p[0], "Pull requests") {
+		t.Fatalf("prompts = %v", p)
 	}
 }

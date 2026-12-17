@@ -477,3 +477,28 @@ func (t *PRTracker) HandleWebhook(ctx context.Context, fullName string, numbers 
 	}
 	return refreshed, nil
 }
+
+// prStateNote is the pull request table as the orchestrator holds it, for the
+// lead's resume messages. The lead cannot see GitHub, so without it a PR it
+// has not watched merge gets reported as merged. Empty when there are no PRs.
+func (w *WorkstreamManager) prStateNote(wsID string) string {
+	prs, err := w.store.ListPRStates(wsID)
+	if err != nil || len(prs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\nPull requests right now (from GitHub through the orchestrator):\n")
+	for _, p := range prs {
+		fmt.Fprintf(&b, "- #%d", p.Number)
+		if p.TaskID != "" {
+			fmt.Fprintf(&b, " (%s)", p.TaskID)
+		}
+		fmt.Fprintf(&b, ": %s", p.State)
+		if p.State == PROpen || p.State == PRDraft {
+			fmt.Fprintf(&b, ", %s, checks %s, review %s", p.Mergeable, p.Checks, p.ReviewState)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("Call a PR merged only if it is listed as merged here. The user approves merges.")
+	return b.String()
+}

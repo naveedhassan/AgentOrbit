@@ -274,7 +274,7 @@ func (w *WorkstreamManager) wake(wsID string, sessionWaits int) {
 		return
 	}
 	w.reopen(wsID) // a late event on a completed workstream: back to active
-	if _, err := w.resumer.resumeExecution(context.Background(), lead, summarizeEvents(events)); err != nil {
+	if _, err := w.resumer.resumeExecution(context.Background(), lead, summarizeEvents(events)+w.prStateNote(wsID)); err != nil {
 		log.Printf("workstream %s: resume lead: %v", wsID, err)
 		w.store.UnmarkEventsDelivered(ids)
 		release()
