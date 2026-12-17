@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -49,6 +50,8 @@ type fakeResumer struct {
 	msgs []string
 	ids  []string
 	err  error
+	// failTimes makes the next N resumes fail, then lets them succeed.
+	failTimes int
 }
 
 func (r *fakeResumer) resumeExecution(ctx context.Context, ex *Execution, message string) (ResumeTarget, error) {
@@ -56,6 +59,10 @@ func (r *fakeResumer) resumeExecution(ctx context.Context, ex *Execution, messag
 	defer r.mu.Unlock()
 	if r.err != nil {
 		return ResumeTarget{}, r.err
+	}
+	if r.failTimes > 0 {
+		r.failTimes--
+		return ResumeTarget{}, fmt.Errorf("opencode ready: %w", context.DeadlineExceeded)
 	}
 	r.msgs = append(r.msgs, message)
 	r.ids = append(r.ids, ex.ID)

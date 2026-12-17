@@ -58,6 +58,7 @@ type WorkstreamManager struct {
 	wakeMu    sync.Mutex
 	scheduled map[string]bool // a wake is waiting out its debounce
 	leadBusy  map[string]bool // a resumed lead turn is running
+	wakeFails map[string]int  // consecutive failed lead resumes, for the retry limit
 
 	notifyChannels map[string]NotifyChannel // outbound adapters by name (workstream_notify.go)
 	notifyWG       sync.WaitGroup
@@ -82,6 +83,7 @@ func NewWorkstreamManager(store *Store, cfg *Config) *WorkstreamManager {
 		debounce:   DefaultWakeDebounce,
 		scheduled:  map[string]bool{},
 		leadBusy:   map[string]bool{},
+		wakeFails:  map[string]int{},
 
 		notifyChannels: defaultNotifyChannels(),
 	}

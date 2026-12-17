@@ -278,9 +278,57 @@ func (w *WorkstreamManager) wake(wsID string, sessionWaits int) {
 		log.Printf("workstream %s: resume lead: %v", wsID, err)
 		w.store.UnmarkEventsDelivered(ids)
 		release()
+		w.leadResumeFailed(wsID, err)
 		return
 	}
+	w.wakeMu.Lock()
+	delete(w.wakeFails, wsID)
+	w.wakeMu.Unlock()
 	w.publish(wsID, WorkstreamChange{Kind: "agents", ID: lead.ID})
+}
+
+// maxWakeRetries is how many times a failed lead resume is retried by itself
+// (after the first attempt); wakeRetryBackoff is the wait before each retry.
+const maxWakeRetries = 3
+
+var wakeRetryBackoff = []time.Duration{15 * time.Second, 45 * time.Second, 2 * time.Minute}
+
+// leadResumeFailed handles a lead that could not be woken (its restore
+// container did not become ready, for example). The events stay in the inbox;
+// the chat says what happened, and the wake is tried again after a backoff.
+// After the last retry the events wait for the next message or update.
+func (w *WorkstreamManager) leadResumeFailed(wsID string, err error) {
+	w.wakeMu.Lock()
+	w.wakeFails[wsID]++
+	n := w.wakeFails[wsID]
+	retry := n <= maxWakeRetries
+	if !retry {
+		delete(w.wakeFails, wsID) // a later message starts the count again
+	}
+	w.wakeMu.Unlock()
+
+	reason := "the lead's container did not become ready in time"
+	if !strings.Contains(err.Error(), "deadline exceeded") {
+		reason = truncateActivity(err.Error())
+	}
+	msg := fmt.Sprintf("Could not wake the lead (attempt %d of %d): %s.", n, maxWakeRetries+1, reason)
+	var backoff time.Duration
+	if retry {
+		backoff = wakeRetryBackoff[min(n-1, len(wakeRetryBackoff)-1)]
+		msg += fmt.Sprintf(" Trying again in %s.", backoff)
+	} else {
+		msg += " Giving up for now; your messages are kept, and the next message or update tries again."
+	}
+	if _, ierr := w.store.InsertActivity(Activity{WorkstreamID: wsID, Role: "system", Kind: ActivityStateChange,
+		Name: "lead_resume_failed", Summary: msg, CreatedAt: w.clock.Now()}); ierr == nil {
+		w.publish(wsID, WorkstreamChange{Kind: "activity"})
+	}
+	if retry {
+		go func() {
+			<-w.clock.After(backoff)
+			w.wake(wsID, 0)
+		}()
+	}
 }
 
 // summarizeEvents is the one message the lead gets for a batch.

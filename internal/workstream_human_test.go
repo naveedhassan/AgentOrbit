@@ -281,3 +281,59 @@ func TestWorkerAnswerGetsNoPRState(t *testing.T) {
 		t.Fatalf("prompts = %v", p)
 	}
 }
+
+func failureRows(t *testing.T, w *wakeEnv) []string {
+	t.Helper()
+	var out []string
+	for _, a := range activityRows(t, w.store, w.wsID) {
+		if a.Name == "lead_resume_failed" {
+			out = append(out, a.Summary)
+		}
+	}
+	return out
+}
+
+func TestFailedLeadResumeIsRetriedAndSaysSo(t *testing.T) {
+	w := newWakeEnv(t)
+	w.resumer.failTimes = 2
+	w.say(t, "status please")
+	w.clock.release() // debounce and every retry wait fire at once
+
+	waitFor(t, "the third attempt to resume the lead", func() bool { return len(w.resumer.messages()) == 1 })
+	if msg := w.resumer.messages()[0]; !strings.Contains(msg, "The user wrote: status please") {
+		t.Errorf("the message was lost across retries: %s", msg)
+	}
+	rows := failureRows(t, w)
+	if len(rows) != 2 || !strings.Contains(rows[0], "attempt 1 of 4") || !strings.Contains(rows[0], "did not become ready in time") ||
+		!strings.Contains(rows[0], "Trying again in 15s") || !strings.Contains(rows[1], "Trying again in 45s") {
+		t.Errorf("failure rows = %q", rows)
+	}
+	if pending, _ := w.store.UndeliveredEvents(w.wsID); len(pending) != 0 {
+		t.Errorf("inbox = %+v, want delivered after the retry", pending)
+	}
+}
+
+func TestLeadResumeGivesUpAfterTheRetriesAndTheNextMessageStartsAgain(t *testing.T) {
+	w := newWakeEnv(t)
+	w.resumer.failTimes = 100
+	w.say(t, "hello")
+	w.clock.release()
+	waitFor(t, "four failed attempts", func() bool { return len(failureRows(t, w)) == 4 })
+	rows := failureRows(t, w)
+	if !strings.Contains(rows[3], "attempt 4 of 4") || !strings.Contains(rows[3], "Giving up for now") {
+		t.Errorf("last row = %q", rows[3])
+	}
+	if pending, _ := w.store.UndeliveredEvents(w.wsID); len(pending) == 0 {
+		t.Error("the user's message must stay in the inbox")
+	}
+
+	// The next message tries again, and now it works.
+	w.resumer.mu.Lock()
+	w.resumer.failTimes = 0
+	w.resumer.mu.Unlock()
+	w.say(t, "are you there?")
+	waitFor(t, "the resume after the next message", func() bool { return len(w.resumer.messages()) == 1 })
+	if msg := w.resumer.messages()[0]; !strings.Contains(msg, "hello") || !strings.Contains(msg, "are you there?") {
+		t.Errorf("message = %s, want both user messages", msg)
+	}
+}
