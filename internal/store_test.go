@@ -270,3 +270,35 @@ func TestListIdleSandboxWithNonTerminalExecution(t *testing.T) {
 		t.Fatalf("expected 0 idle (protected by non-terminal exec), got %d", len(idleList))
 	}
 }
+
+// A resumed lead runs in a restore container that no execution row points at.
+// Its sandbox must not be collected as idle while its execution is running.
+func TestIdleSandboxCollectionSkipsARunningResumedExecution(t *testing.T) {
+	w := newWSEnv(t)
+	ex := w.newExec(t, RoleLead, StateExecuting)
+	old := now().Add(-40 * time.Minute)
+	sb := &Sandbox{ID: "scbox002", Subdomain: "scx-" + ex.ID[:8], ContainerID: "sc-" + ex.ID, ContainerIP: "10.0.0.9",
+		TemplateID: RoleLead, Password: "pw", Status: "running", LastActive: old, CreatedAt: old}
+	if err := w.store.CreateSandbox(sb); err != nil {
+		t.Fatal(err)
+	}
+	idle := func() bool {
+		list, err := w.store.ListIdleSandboxes(30 * time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range list {
+			if s.ID == sb.ID {
+				return true
+			}
+		}
+		return false
+	}
+	if idle() {
+		t.Fatal("the restore container of an executing lead was collected as idle")
+	}
+	w.setState(t, ex, StateCompleted, nil)
+	if !idle() {
+		t.Error("once the turn is over the sandbox is idle and can be collected")
+	}
+}

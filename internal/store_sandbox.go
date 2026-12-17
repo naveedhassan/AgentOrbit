@@ -115,7 +115,14 @@ func (s *Store) ListIdleSandboxes(timeout time.Duration) ([]*Sandbox, error) {
 		 FROM sandboxes s
 		 LEFT JOIN executions e ON e.sandbox_id = s.id
 		     AND e.state NOT IN ('completed', 'failed', 'rejected', 'dead_letter')
-		 WHERE s.last_active < ? AND s.status IN ('running', 'idle') AND e.id IS NULL`, cutoff,
+		 WHERE s.last_active < ? AND s.status IN ('running', 'idle') AND e.id IS NULL
+		   -- A resumed turn runs in a restore container (sc-<exec>) that no
+		   -- execution row points at; it is in use while its execution is.
+		   AND NOT EXISTS (
+		       SELECT 1 FROM executions r
+		       WHERE r.state NOT IN ('completed', 'failed', 'rejected', 'dead_letter')
+		         AND s.container_id IN ('sb-' || r.id, 'sc-' || r.id)
+		   )`, cutoff,
 	)
 	return s.listSandboxRows(rows, err)
 }
