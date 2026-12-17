@@ -25,6 +25,9 @@ var ErrAgentNotRunning = errors.New("agent is not running a turn")
 type executionController interface {
 	// interruptExecution aborts the execution's running turn.
 	interruptExecution(ctx context.Context, execID string) error
+	// endExecution settles a worker that reported done but whose turn did not
+	// end: it aborts the turn and, if that does not end it, completes the execution.
+	endExecution(ctx context.Context, execID string) error
 	// recentMessages returns the text of the last n messages of a live session.
 	recentMessages(ctx context.Context, execID string, n int) ([]string, error)
 }
@@ -67,6 +70,48 @@ func (o *Orchestrator) interruptExecution(ctx context.Context, execID string) er
 		}
 	}
 	return o.store.InsertStateLog(execID, StateExecuting, StateExecuting, "interrupted")
+}
+
+// endStuckWait is how long an aborted turn gets to end by itself before the
+// execution is completed anyway.
+const endStuckWait = 20 * time.Second
+
+// endExecution ends an execution whose agent already said it was done but
+// whose turn is still running (the report is the agent's last word). It does
+// nothing if the execution is no longer executing.
+func (o *Orchestrator) endExecution(ctx context.Context, execID string) error {
+	ex, err := o.store.GetExecution(execID)
+	if err != nil || ex == nil || ex.State != StateExecuting {
+		return err
+	}
+	if _, sb, lerr := o.liveAgent(execID); lerr == nil {
+		actx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		addr := agentAddr(o.manager, containerNameFrom(ex, sb))
+		if aerr := o.newAgent(sb.Password).AbortSession(actx, addr, ex.SessionID); aerr != nil && !errors.Is(aerr, context.DeadlineExceeded) {
+			log.Printf("exec %s: abort after done report: %v", execID[:8], aerr)
+		}
+		cancel()
+		// An aborted turn ends through the normal path; give it a moment.
+		select {
+		case <-o.clock.After(endStuckWait):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		ex, err = o.store.GetExecution(execID)
+		if err != nil || ex == nil || ex.State != StateExecuting {
+			return err
+		}
+	}
+	if ex.SessionID != "" && ex.SandboxID != "" {
+		if err := o.manager.PreserveSession(ctx, ex, o.containerNameFor(ex), o.cfg.DataRoot); err != nil {
+			log.Printf("exec %s: preserve session after done report: %v", execID[:8], err)
+		}
+	}
+	if err := o.transition(ex, StateCompleted, "ended after its done report", nil); err != nil {
+		return err
+	}
+	o.cleanupContainer(ex)
+	return nil
 }
 
 func (o *Orchestrator) recentMessages(ctx context.Context, execID string, n int) ([]string, error) {

@@ -277,6 +277,17 @@ func (e *Executor) processTimedOut(ctx context.Context) {
 		default:
 			continue
 		}
+		// A workstream worker that already reported done did its work; only
+		// its turn failed to end. Complete it: failing it would tell the lead
+		// the work was lost and show it as failed.
+		if role == RoleWorker {
+			if wsID := e.store.ExecutionWorkstreamID(ex.ID); wsID != "" && e.store.HasEventFrom(wsID, EventDone, ex.ID) {
+				if err := e.orchestrator.transition(ex, StateCompleted, "timeout after its done report", nil); err == nil {
+					e.orchestrator.cleanupContainer(ex)
+					continue
+				}
+			}
+		}
 		e.orchestrator.transition(ex, StateTimedOut, "execution timeout", &Execution{Error: reason})
 		e.orchestrator.cleanupContainer(ex)
 

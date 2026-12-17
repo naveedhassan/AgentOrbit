@@ -1,9 +1,12 @@
 package internal
 
 import (
+	"context"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // runningWorker is a worker mid-turn with a session, plus its MCP sandbox.
@@ -179,5 +182,136 @@ func TestMessageLeadFromWorkerReachesInbox(t *testing.T) {
 	msg := summarizeEvents(events)
 	if !strings.Contains(msg, "agent_message") || !strings.Contains(msg, "API key env var") {
 		t.Errorf("summary = %s", msg)
+	}
+}
+
+// ---- a worker that reported done ----
+
+type endRecorder struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (r *endRecorder) interruptExecution(context.Context, string) error { return nil }
+func (r *endRecorder) recentMessages(context.Context, string, int) ([]string, error) {
+	return nil, nil
+}
+func (r *endRecorder) endExecution(_ context.Context, id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ids = append(r.ids, id)
+	return nil
+}
+func (r *endRecorder) ended() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.ids...)
+}
+
+func TestDoneReportSchedulesEndingTheWorkerButProgressDoesNot(t *testing.T) {
+	w := newWSEnv(t)
+	ws, lead := w.newWorkstream(t, "10.0.0.2")
+	ex, _ := w.runningWorker(t, ws, lead)
+	task := w.store.ExecutionTaskID(ex.ID)
+	rec := &endRecorder{}
+	w.ws.ctl = rec
+	w.ws.clock = w.clock // waits fire at once; the test reads what was waited
+
+	if err := w.ws.ReportStatus(ws.ID, ex.ID, task, EventProgress, "halfway"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if len(rec.ended()) != 0 {
+		t.Fatalf("a progress report ended the worker: %v", rec.ended())
+	}
+	if err := w.ws.ReportStatus(ws.ID, ex.ID, task, EventDone, "all done"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the worker to be ended after its done report", func() bool { return len(rec.ended()) == 1 })
+	if rec.ended()[0] != ex.ID {
+		t.Errorf("ended %v, want %s", rec.ended(), ex.ID)
+	}
+	var graced bool
+	for _, d := range w.clock.Waits() {
+		graced = graced || d == workerDoneGrace
+	}
+	if !graced {
+		t.Errorf("waits = %v, want the %s grace", w.clock.Waits(), workerDoneGrace)
+	}
+}
+
+func TestEndExecutionAbortsThenCompletesAWorkerWhoseTurnWontEnd(t *testing.T) {
+	w := newWSEnv(t)
+	ws, lead := w.newWorkstream(t, "10.0.0.2")
+	ex, _ := w.runningWorker(t, ws, lead)
+	_ = ws
+
+	if err := w.o.endExecution(context.Background(), ex.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ab := w.agent.abortList(); len(ab) != 1 || ab[0].SessionID != "ses-w" {
+		t.Fatalf("aborts = %+v", ab)
+	}
+	if got := w.get(t, ex.ID); got.State != StateCompleted {
+		t.Fatalf("state = %s, want completed", got.State)
+	}
+	// Completing it must not tell the lead it failed.
+	for _, ev := range mustEvents(t, w, ws.ID) {
+		if ev.Kind == EventFailed {
+			t.Errorf("unexpected failed event: %+v", ev)
+		}
+	}
+}
+
+func TestEndExecutionLeavesAFinishedWorkerAlone(t *testing.T) {
+	w := newWSEnv(t)
+	ws, lead := w.newWorkstream(t, "10.0.0.2")
+	ex, _ := w.runningWorker(t, ws, lead)
+	w.setState(t, ex, StateCompleted, nil)
+	if err := w.o.endExecution(context.Background(), ex.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.agent.abortList()) != 0 {
+		t.Error("a worker whose turn already ended must not be aborted")
+	}
+}
+
+func mustEvents(t *testing.T, w *wsEnv, wsID string) []WorkstreamEvent {
+	t.Helper()
+	evs, err := w.store.UndeliveredEvents(wsID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return evs
+}
+
+func TestTimeoutAfterADoneReportCompletesTheWorkerWithoutAFailedEvent(t *testing.T) {
+	w := newWSEnv(t)
+	ws, _ := w.newWorkstream(t, "10.0.0.2")
+	done := w.timedOutExec(t, RoleWorker, RoleWorker, 31*time.Minute, 31*time.Minute)
+	silent := w.timedOutExec(t, RoleWorker, RoleWorker, 31*time.Minute, 31*time.Minute)
+	for _, ex := range []*Execution{done, silent} {
+		w.store.SetExecutionWorkstream(ex.ID, ws.ID, RoleWorker, "")
+	}
+	if err := w.ws.onEvent(ws.ID, EventDone, eventPayload{ExecutionID: done.ID, Summary: "finished"}); err != nil {
+		t.Fatal(err)
+	}
+
+	newTestExecutor(w.testEnv).processTimedOut(context.Background())
+
+	if got := w.get(t, done.ID); got.State != StateCompleted {
+		t.Errorf("worker that reported done: %s, want completed", got.State)
+	}
+	if got := w.get(t, silent.ID); got.State != StateDeadLetter {
+		t.Errorf("worker that never reported: %s, want dead_letter", got.State)
+	}
+	var failed []string
+	for _, ev := range mustEvents(t, w, ws.ID) {
+		if ev.Kind == EventFailed {
+			failed = append(failed, ev.Payload)
+		}
+	}
+	if len(failed) != 1 || !strings.Contains(failed[0], silent.ID) {
+		t.Errorf("failed events = %v, want one, for the silent worker only", failed)
 	}
 }

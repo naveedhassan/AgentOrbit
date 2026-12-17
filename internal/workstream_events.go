@@ -194,6 +194,12 @@ func (s *Store) UnmarkEventsDelivered(ids []int64) {
 	}
 }
 
+// ExecutionRole returns an execution's workstream role ("" when none).
+func (s *Store) ExecutionRole(execID string) string {
+	role, _ := s.ExecutionRoleWorkstream(execID)
+	return role
+}
+
 // ExecutionRoleWorkstream returns an execution's role and workstream ("" when none).
 func (s *Store) ExecutionRoleWorkstream(execID string) (role, wsID string) {
 	var r, w sql.NullString

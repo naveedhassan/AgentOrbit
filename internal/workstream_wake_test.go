@@ -251,6 +251,7 @@ func TestWakeWorkerEndingWithoutReportIsReportedForIt(t *testing.T) {
 	}
 	silent, reported, dead := mk("TASK-1"), mk("TASK-2"), mk("TASK-3")
 
+	w.ws.ctl = nil // this test ends the workers itself; no ending after the done report
 	w.ws.ReportStatus(ws, reported.ID, "TASK-2", "done", "said so")
 	waitFor(t, "first resume", func() bool { return len(w.resumer.messages()) == 1 })
 	hold := newHoldClock() // keep the next three events in one batch

@@ -160,7 +160,32 @@ func (w *WorkstreamManager) ReportStatus(wsID, execID, taskID, kind, summary str
 			}
 		}
 	}
-	return w.onEvent(wsID, kind, eventPayload{ExecutionID: execID, TaskID: taskID, Summary: summary})
+	if err := w.onEvent(wsID, kind, eventPayload{ExecutionID: execID, TaskID: taskID, Summary: summary}); err != nil {
+		return err
+	}
+	if kind == EventDone {
+		w.endWorkerAfterDone(execID)
+	}
+	return nil
+}
+
+// workerDoneGrace is how long a worker's turn gets to end after it reports
+// done ("report done, then end your turn") before the orchestrator ends it.
+var workerDoneGrace = 2 * time.Minute
+
+// endWorkerAfterDone makes sure a worker that said it is done does not sit
+// executing until the activity timeout kills it as failed. Nothing happens if
+// the turn ended on its own, which is the normal case.
+func (w *WorkstreamManager) endWorkerAfterDone(execID string) {
+	if w.ctl == nil || w.store.ExecutionRole(execID) != RoleWorker {
+		return
+	}
+	go func() {
+		<-w.clock.After(workerDoneGrace)
+		if err := w.ctl.endExecution(context.Background(), execID); err != nil {
+			log.Printf("exec %s: end after done report: %v", execID[:8], err)
+		}
+	}()
 }
 
 // AskUser is the ask_user tool: the asker's execution moves to
