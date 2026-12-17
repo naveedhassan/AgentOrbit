@@ -208,3 +208,33 @@ func TestWokenLeadTurnErrorSettlesCompletedNotRetried(t *testing.T) {
 		}
 	}
 }
+
+// The run page follows a resumed lead live only if the chat relay is running
+// for the resumed turn, as it is for the first one. A plain (non-workstream)
+// resume is left as it was.
+func TestResumedWorkstreamLeadStartsTheRunPageRelay(t *testing.T) {
+	w := newWSEnv(t)
+	w.o.chatRelay = NewChatRelay(w.store, NewSSEBroker())
+	user := newTestAccount(t, w.store, "alice", "tok-a", false)
+	ws, _ := w.ws.CreateWorkstream(user.ID, "Ship it", "", "goal")
+	lead := w.get(t, ws.LeadExecutionID)
+	w.setState(t, lead, StateCompleted, map[string]any{
+		"session_id": "ses-old", "session_path": "/backup/lead",
+		"chat_log": string(chatLogJSON(t, ChatMessage{Role: "user", Content: "t"}, ChatMessage{Role: "assistant", Content: "ok"})),
+	})
+	lead = w.get(t, lead.ID)
+	w.agent.asyncFn = func(ctx context.Context) error { return nil }
+	w.agent.idleOnSub = true
+	w.agent.messages = []SessionMessagesResponse{userMsg("q"), assistantReply("done")}
+
+	if _, err := w.o.resumeExecution(context.Background(), lead, "1 update(s) from your workstream"); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, w.testEnv, lead.ID, StateCompleted)
+	w.o.chatRelay.mu.RLock()
+	_, ok := w.o.chatRelay.relays[lead.ID]
+	w.o.chatRelay.mu.RUnlock()
+	if !ok {
+		t.Error("no relay for the resumed lead: the run page would show nothing until the turn ends")
+	}
+}

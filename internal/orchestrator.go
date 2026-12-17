@@ -1186,10 +1186,19 @@ func (o *Orchestrator) ContinueExecution(ctx context.Context, ex *Execution, mes
 // resumeExecution is the browser-free resume core: pending restore, session
 // restore, live container send, then replay. It applies no continuation cap.
 func (o *Orchestrator) resumeExecution(ctx context.Context, ex *Execution, message string) (ResumeTarget, error) {
+	var target ResumeTarget
+	var err error
 	if ex.State == StateCompleted && o.store.ExecutionWorkstreamID(ex.ID) != "" {
-		return o.resumeCompletedWorkstreamAgent(ctx, ex, message)
+		target, err = o.resumeCompletedWorkstreamAgent(ctx, ex, message)
+	} else {
+		target, err = o.resume(ctx, ex, message, nil)
 	}
-	return o.resume(ctx, ex, message, nil)
+	// Relay the resumed turn to the run page, as the first turn is. Without
+	// this the page shows nothing until the turn is over.
+	if err == nil && o.chatRelay != nil && target.SessionID != "" && o.store.ExecutionWorkstreamID(ex.ID) != "" {
+		o.chatRelay.StartRelay(ex.ID, target.Addr, target.Password, target.SessionID)
+	}
+	return target, err
 }
 
 // resumeCompletedWorkstreamAgent wakes a workstream agent (the lead) that sits

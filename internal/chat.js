@@ -2315,6 +2315,33 @@ function dismissAgentWelcome() {
    Initialization
    ============================================================ */
 
+/* A workstream lead sits "completed" between turns and runs again whenever it
+   is woken. The page connects its live stream only on load, so a turn that
+   starts afterwards would show nothing until it ended. Watch the state and,
+   when a new turn begins, reload the conversation and follow it live. */
+function followResumedTurns(executionID) {
+  var busy = false;
+  setInterval(function() {
+    if (busy || document.hidden || state.restoring) return;
+    var settled = state.currentState === 'completed' || state.currentState === 'failed' || !state.eventSource;
+    if (!settled) return;
+    busy = true;
+    fetch('/api/executions/' + executionID + '/chat')
+      .then(function(res) { return res.json(); })
+      .then(function(body) {
+        var d = body && body.ok ? body.data : null;
+        if (!d || d.state !== 'executing') return;
+        // Skip the relay's old log: the conversation is loaded from history.
+        return loadChatHistory(executionID).then(function() {
+          state.currentState = 'executing';
+          connectSSE(executionID, true);
+        });
+      })
+      .catch(function() {})
+      .then(function() { busy = false; });
+  }, 3000);
+}
+
 function init() {
   var input = document.getElementById('chat-input');
   var sendBtn = document.getElementById('send-btn');
@@ -2323,6 +2350,7 @@ function init() {
 
   if (EXECUTION_ID) {
     state.executionID = EXECUTION_ID;
+    followResumedTurns(EXECUTION_ID);
     _showConnecting('Connecting…');
     loadChatHistory(EXECUTION_ID).then(function(data) {
       var isTerminal = data && (data.state === 'completed' || data.state === 'failed' || data.state === 'dead_letter');
