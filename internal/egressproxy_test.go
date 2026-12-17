@@ -118,6 +118,30 @@ func TestEgressProxyDeniesUnlistedHost(t *testing.T) {
 	}
 }
 
+// The refusal must say it is the sandbox's policy: agents read a bare 403 as
+// "the repository is private".
+func TestEgressDenialSaysWhoBlockedAndWhy(t *testing.T) {
+	e := newEgressEnv(t, []string{"pypi.org"})
+	port := e.echo.Addr().(*net.TCPAddr).Port
+	check := func(target, want string) {
+		t.Helper()
+		resp, _, _ := e.connect(t, target)
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: status = %d", target, resp.StatusCode)
+		}
+		if !strings.Contains(string(body), "Blocked by the sandbox network policy, not by the remote site") ||
+			!strings.Contains(string(body), want) || !strings.Contains(string(body), "do not retry") {
+			t.Errorf("%s: body = %q, want the policy notice naming %q", target, body, want)
+		}
+		if h := resp.Header.Get("X-Egress-Denied"); !strings.Contains(h, want) {
+			t.Errorf("%s: X-Egress-Denied = %q, want %q", target, h, want)
+		}
+	}
+	check("github.com:"+strconv.Itoa(port), "github.com is not on the egress allowlist")
+	check("pypi.org:22", "port 22 is not allowed")
+}
+
 func TestEgressProxyDeniesNoAllowlist(t *testing.T) {
 	e := newEgressEnv(t, nil)
 	port := e.echo.Addr().(*net.TCPAddr).Port

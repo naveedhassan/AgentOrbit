@@ -2,6 +2,7 @@ package internal
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -71,6 +72,17 @@ func isPrivateIP(ip net.IP) bool {
 		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
 }
 
+// denyEgress refuses a CONNECT and says why. The sandbox's tools show this
+// reply as the answer of the site ("403 Forbidden"), so a bare "egress denied"
+// is easily read as the site refusing; the agent must be able to tell that its
+// own sandbox blocked the request, and that retrying or guessing is pointless.
+func denyEgress(w http.ResponseWriter, reason string) {
+	msg := "Blocked by the sandbox network policy, not by the remote site: " + reason +
+		". Outbound access is limited to allowed hosts; do not retry, and tell the user the request was blocked."
+	w.Header().Set("X-Egress-Denied", reason)
+	http.Error(w, msg, http.StatusForbidden)
+}
+
 func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	srcHost, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -108,7 +120,11 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !portOK || !egressHostAllowed(host, allow) {
 		log.Printf("egress proxy: deny sandbox %s (template %s): %s", sb.ID, sb.TemplateID, r.Host)
-		http.Error(w, "egress denied", http.StatusForbidden)
+		reason := fmt.Sprintf("%s is not on the egress allowlist of template %q", host, sb.TemplateID)
+		if !portOK {
+			reason = fmt.Sprintf("port %d is not allowed", port)
+		}
+		denyEgress(w, reason)
 		return
 	}
 
@@ -124,7 +140,7 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for _, ip := range ips {
 			if isPrivateIP(ip) {
 				log.Printf("egress proxy: deny sandbox %s: %s resolves to non-public address %s", sb.ID, host, ip)
-				http.Error(w, "egress denied", http.StatusForbidden)
+				denyEgress(w, host+" resolves to a non-public address")
 				return
 			}
 		}
