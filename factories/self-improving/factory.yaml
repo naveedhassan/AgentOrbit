@@ -1,0 +1,16 @@
+schemaVersion: "0.2.0"
+name: "Self-improving loop"
+description: "Nightly mining of PR comments into patterns, plus daily spec-drift and weekly upkeep checks."
+# Repositories are chosen per workstream in the creation wizard.
+repositories: []
+workerDefaults:
+  model: openrouter/deepseek/deepseek-v4-flash
+x-agentorbit:
+  autonomy: medium
+  workerCap: 2
+  maxOpenPRs: 2
+  goalPrompt: "Name the repository areas and the spec to keep in line with the code."
+  goalHints:
+    - "Say where the spec lives."
+    - "Say which review comments count as recurring."
+    - "Create the nightly, drift and upkeep automations from your starter prompts."

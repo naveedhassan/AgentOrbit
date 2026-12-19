@@ -864,8 +864,9 @@ function handleExecutionComplete(data) {
   if (!dur && state.startTime) {
     dur = Date.now() - state.startTime;
   }
+  var failErr = failed && data.payload && data.payload.error ? data.payload.error : '';
   div.textContent = failed
-    ? 'Execution failed'
+    ? 'Execution failed' + (failErr ? ': ' + failErr : '')
     : 'Execution complete' + (dur ? ' (' + formatDuration(dur) + ')' : '');
   container.appendChild(div);
   document.getElementById('stop-btn').style.display = 'none';
@@ -885,6 +886,18 @@ function handleExecutionComplete(data) {
       showContinueDivider();
     }
   }
+  scrollToBottom();
+}
+
+// showStoredFailure renders a failed run's recorded error (page load).
+function showStoredFailure(errText) {
+  var container = document.getElementById('message-container');
+  var old = container.querySelectorAll('.status-indicator.error');
+  for (var i = 0; i < old.length; i++) { old[i].remove(); }
+  var div = document.createElement('div');
+  div.className = 'status-indicator error';
+  div.innerHTML = '<span>' + escapeHtml('Execution failed' + (errText ? ': ' + errText : '')) + '</span>';
+  container.appendChild(div);
   scrollToBottom();
 }
 
@@ -1327,7 +1340,13 @@ function loadChatHistory(executionID) {
           if (tmpl) { showAgentWelcome(tmpl); welcomeShown = true; }
         }
         // Re-show thinking placeholder if a response is in flight (renderConversation wipes the DOM)
-        if (state.awaitingResponse) {
+        var endedFailed = data.data.state === 'failed' || data.data.state === 'dead_letter';
+        if (endedFailed) {
+          // A run that already failed gets no live events: show why it
+          // stopped instead of a "Starting up" that never ends.
+          _removeConnecting();
+          showStoredFailure(data.data.error);
+        } else if (state.awaitingResponse) {
           _showThinkingPlaceholder();
         } else if (isEmpty && !welcomeShown) {
           // Container ended up blank — restore connecting indicator until SSE tells us the state

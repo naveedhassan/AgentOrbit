@@ -61,15 +61,17 @@ func (c *fakeClock) Waits() []time.Duration {
 // ---- fakeRuntime ----
 
 type fakeRuntime struct {
-	mu        sync.Mutex
-	createErr error
-	created   []string
-	suspended []string
-	stopped   []string
-	removed   []string
-	running   map[string]bool
-	exists    map[string]bool
-	nextIP    int
+	mu sync.Mutex
+	// selfStarting makes every template a runner image (SelfStarting).
+	selfStarting bool
+	createErr    error
+	created      []string
+	suspended    []string
+	stopped      []string
+	removed      []string
+	running      map[string]bool
+	exists       map[string]bool
+	nextIP       int
 
 	// seam calls, recorded as "<op>:<container>"
 	calls       []string
@@ -87,6 +89,18 @@ type fakeRuntime struct {
 	tokens     map[string]SandboxRef // identity token -> sandbox
 	identified []string
 	listed     []DockerContainer
+
+	// execFn, when set, answers Exec; ops is the ordered log of exec and
+	// stop calls ("exec:<container>", "stop:<container>").
+	execFn func(id string, cmd []string) ([]byte, error)
+	ops    []string
+	// exits: containers that exited, with code and output
+	exits map[string]fakeExit
+}
+
+type fakeExit struct {
+	code int
+	logs string
 }
 
 func newFakeRuntime() *fakeRuntime {
@@ -114,6 +128,12 @@ func (r *fakeRuntime) CreateContainer(name, pw, execID, tmpl string, ds []string
 	return r.create(name, false)
 }
 
+func (r *fakeRuntime) SelfStarting(execID, tmpl string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.selfStarting
+}
+
 func (r *fakeRuntime) CreateContainerSuspended(name, pw, execID, tmpl string, ds []string) (string, string, error) {
 	return r.create(name, true)
 }
@@ -122,6 +142,7 @@ func (r *fakeRuntime) StopContainer(id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.stopped = append(r.stopped, id)
+	r.ops = append(r.ops, "stop:"+id)
 	r.running[id] = false
 	r.exists[id] = false
 	return nil
@@ -164,6 +185,15 @@ func (r *fakeRuntime) SetupEnvironment(ctx context.Context, name string, cfg Age
 
 func (r *fakeRuntime) StartAgent(ctx context.Context, name string) error {
 	r.record("start", name)
+	if r.startErr == nil {
+		// A suspended container runs its entrypoint (sleep) all along; once
+		// the agent starts it is plainly running.
+		r.mu.Lock()
+		if r.exists[name] {
+			r.running[name] = true
+		}
+		r.mu.Unlock()
+	}
 	return r.startErr
 }
 
@@ -187,12 +217,16 @@ func (r *fakeRuntime) Exec(ctx context.Context, id string, cmd []string, opts Ex
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.execs = append(r.execs, id+":"+strings.Join(cmd, " "))
+	r.ops = append(r.ops, "exec:"+id)
 	if opts.Stdin != nil {
 		b, _ := io.ReadAll(opts.Stdin)
 		if r.execStdin == nil {
 			r.execStdin = map[string]string{}
 		}
 		r.execStdin[id] = string(b)
+	}
+	if r.execFn != nil {
+		return r.execFn(id, cmd)
 	}
 	return nil, nil
 }
@@ -228,6 +262,19 @@ func (r *fakeRuntime) Identify(remoteAddr, token string) (SandboxRef, bool) {
 	return ref, ok
 }
 
+func (r *fakeRuntime) ContainerExit(id string) (bool, int, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.exits[id]; ok {
+		return true, e.code, e.logs
+	}
+	return false, 0, ""
+}
+
+func (r *fakeRuntime) RemoveWorkspace(execID string) error {
+	r.record("rmworkspace", execID)
+	return nil
+}
 func (r *fakeRuntime) PauseContainer(id string) error   { r.record("pause", id); return nil }
 func (r *fakeRuntime) UnpauseContainer(id string) error { r.record("unpause", id); return nil }
 func (r *fakeRuntime) BuildImage(tag, dir string) error { r.record("build", tag); return nil }
@@ -272,7 +319,9 @@ type sentMessage struct {
 type fakeAgent struct {
 	mu sync.Mutex
 
-	readyErr   error
+	readyErr error
+	// onReady, when set, is called by WaitForReady with the address waited on.
+	onReady    func(addr string)
 	sessionErr error
 	sendFn     func(ctx context.Context, prompt string) (json.RawMessage, error)
 	messages   []SessionMessagesResponse
@@ -283,14 +332,20 @@ type fakeAgent struct {
 	asyncErr   error
 	asyncCalls int
 	idleOnSub  bool // SubscribeEvents sends session.idle once and an activity event
-	activity   int  // activity hook calls made by SubscribeEvents
+	// events are passed to the event hook by SubscribeEvents ({type, props}).
+	events   [][2]string
+	activity int // activity hook calls made by SubscribeEvents
 
 	passwords []string // passwords the factory was called with
 	sent      []sentMessage
 	permResp  []string
 	aborted   []sentMessage // AbortSession calls (Prompt unused)
-	abortErr  error
-	sessions  int
+	// busyFn answers SessionBusy (nil: idle); addrErr fails SendMessage and
+	// PromptAsync for the addresses it returns an error for.
+	busyFn   func(addr string) (bool, error)
+	addrErr  func(addr string) error
+	abortErr error
+	sessions int
 }
 
 func (a *fakeAgent) factory() AgentClientFactory {
@@ -303,6 +358,9 @@ func (a *fakeAgent) factory() AgentClientFactory {
 }
 
 func (a *fakeAgent) WaitForReady(ctx context.Context, addr string, timeout time.Duration) error {
+	if a.onReady != nil {
+		a.onReady(addr)
+	}
 	return a.readyErr
 }
 
@@ -316,8 +374,24 @@ func (a *fakeAgent) CreateSession(ctx context.Context, addr, title string) (stri
 	return fmt.Sprintf("ses-%d", a.sessions), nil
 }
 
+func (a *fakeAgent) SessionBusy(ctx context.Context, addr, sessionID string) (bool, error) {
+	a.mu.Lock()
+	fn := a.busyFn
+	a.mu.Unlock()
+	if fn != nil {
+		return fn(addr)
+	}
+	return false, nil
+}
+
 func (a *fakeAgent) SendMessage(ctx context.Context, addr, sessionID, prompt string) (json.RawMessage, error) {
 	a.mu.Lock()
+	if a.addrErr != nil {
+		if err := a.addrErr(addr); err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+	}
 	a.sent = append(a.sent, sentMessage{addr, sessionID, prompt})
 	fn := a.sendFn
 	a.mu.Unlock()
@@ -332,6 +406,9 @@ func (a *fakeAgent) PromptAsync(ctx context.Context, addr, sessionID, prompt str
 	a.asyncCalls++
 	fn := a.asyncFn
 	err := a.asyncErr
+	if err == nil && a.addrErr != nil {
+		err = a.addrErr(addr)
+	}
 	if err == nil && fn != nil {
 		a.sent = append(a.sent, sentMessage{addr, sessionID, prompt}) // only an accepted prompt reaches the agent
 	}
@@ -372,7 +449,13 @@ func (a *fakeAgent) SubscribeEvents(ctx context.Context, addr string, gateCh cha
 	}
 	a.mu.Lock()
 	idle := a.idleOnSub
+	evs := a.events
 	a.mu.Unlock()
+	if hook := eventHookFrom(ctx); hook != nil {
+		for _, ev := range evs {
+			hook(ev[0], ev[1])
+		}
+	}
 	if idle {
 		select {
 		case idleCh <- struct{}{}:

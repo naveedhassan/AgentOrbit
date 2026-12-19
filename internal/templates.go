@@ -108,33 +108,47 @@ func (r *TemplateRegistry) Resolve(source, eventType string) *AgentTemplate {
 	return nil
 }
 
+// Swap installs (or replaces) a template, then runs the reload hooks. The
+// hooks run after the lock is released: they read the registry (the
+// scheduler lists templates), and calling them under the write lock
+// deadlocks.
 func (r *TemplateRegistry) Swap(id string, tmpl *AgentTemplate) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if existing, ok := r.templates[id]; ok {
 		r.RemoveIndex(existing)
 	}
 	r.templates[id] = tmpl
 	r.indexTriggers(tmpl)
-
-	for _, handler := range r.OnReload {
-		handler()
-	}
+	hooks := r.hooksLocked()
+	r.mu.Unlock()
+	runHooks(hooks)
 }
 
+// Remove marks a template deleted, then runs the reload hooks (unlocked, as Swap).
 func (r *TemplateRegistry) Remove(id string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if existing, ok := r.templates[id]; ok {
 		existing.Deleted = true
 		r.RemoveIndex(existing)
 	}
-	for _, handler := range r.OnReload {
-		handler()
+	hooks := r.hooksLocked()
+	r.mu.Unlock()
+	runHooks(hooks)
+}
+
+func (r *TemplateRegistry) hooksLocked() []func() {
+	return append([]func(){}, r.OnReload...)
+}
+
+func runHooks(hooks []func()) {
+	for _, h := range hooks {
+		h()
 	}
 }
 
 func (r *TemplateRegistry) RegisterOnReload(handler func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.OnReload = append(r.OnReload, handler)
 }
 

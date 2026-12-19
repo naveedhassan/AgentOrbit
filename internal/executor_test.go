@@ -3,9 +3,11 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -372,4 +374,183 @@ func statesToStrings(in []ExecutionState) []string {
 		out[i] = string(s)
 	}
 	return out
+}
+
+// timedOutWorker is a worker of a repo workstream, running in sb-<id>, past
+// its activity timeout.
+func timedOutWorker(t *testing.T) (*wsEnv, *Workstream, *Execution, *Sandbox) {
+	t.Helper()
+	w := newWSEnv(t)
+	ws, lead := w.newWorkstream(t, "10.0.0.2")
+	ex, sb := w.addWorkerSandbox(t, ws, lead, "10.0.0.3")
+	old := w.clock.Now().Add(-31 * time.Minute).Format(timeFormat)
+	w.setState(t, ex, StateExecuting, map[string]any{"started_at": old, "last_activity_at": old})
+	return w, ws, ex, sb
+}
+
+func TestWorkerTimeoutPushesWIPBeforeCleanup(t *testing.T) {
+	w, ws, ex, sb := timedOutWorker(t)
+	w.rt.setLive(sb.ContainerID)
+	var gotCmd []string
+	w.rt.execFn = func(id string, cmd []string) ([]byte, error) {
+		gotCmd = cmd
+		return []byte("WIP_PUSHED\n"), nil
+	}
+
+	runTimeouts(w.testEnv)
+
+	w.rt.mu.Lock()
+	ops := strings.Join(w.rt.ops, " ")
+	w.rt.mu.Unlock()
+	if want := "exec:" + sb.ContainerID + " stop:" + sb.ContainerID; !strings.Contains(ops, want) {
+		t.Fatalf("ops = %q, want the wip push before the stop (%q)", ops, want)
+	}
+	task := w.store.ExecutionTaskID(ex.ID)
+	branch := TaskBranch(ws.ID, task) + "-wip"
+	if len(gotCmd) != 6 || gotCmd[0] != "bash" || gotCmd[2] != agentExecPrelude+wipScript || gotCmd[4] != "timeout" || gotCmd[5] != branch {
+		t.Errorf("wip command = %q", gotCmd)
+	}
+	if got := w.get(t, ex.ID).State; got != StateDeadLetter {
+		t.Errorf("worker = %s, want dead_letter", got)
+	}
+}
+
+func TestWorkerTimeoutWithDeadContainerPushesFromHelper(t *testing.T) {
+	w, _, ex, sb := timedOutWorker(t)
+	// The container is gone: a helper is started under the same name, and the
+	// sandbox row learns its address so the git proxy still knows it.
+	w.rt.execFn = func(id string, cmd []string) ([]byte, error) { return []byte("WIP_CLEAN\n"), nil }
+
+	runTimeouts(w.testEnv)
+
+	w.rt.mu.Lock()
+	suspended, ops := append([]string(nil), w.rt.suspended...), strings.Join(w.rt.ops, " ")
+	w.rt.mu.Unlock()
+	if len(suspended) != 1 || suspended[0] != sb.ContainerID {
+		t.Fatalf("helper containers = %v, want %s", suspended, sb.ContainerID)
+	}
+	if !strings.HasPrefix(ops, "exec:"+sb.ContainerID+" stop:"+sb.ContainerID) {
+		t.Errorf("ops = %q", ops)
+	}
+	_ = ex
+}
+
+func TestNonWorkerTimeoutDoesNotPushWIP(t *testing.T) {
+	w := newWSEnv(t)
+	ws, lead := w.newWorkstream(t, "10.0.0.2")
+	_ = ws
+	w.rt.setLive(lead.ContainerID)
+	old := w.clock.Now().Add(-2 * time.Hour).Format(timeFormat)
+	w.setState(t, w.get(t, ws.LeadExecutionID), StateExecuting, map[string]any{"started_at": old, "last_activity_at": old})
+
+	newTestExecutor(w.testEnv).processTimedOut(context.Background())
+
+	w.rt.mu.Lock()
+	defer w.rt.mu.Unlock()
+	for _, op := range w.rt.ops {
+		if strings.HasPrefix(op, "exec:") {
+			t.Fatalf("lead timeout ran %s", op)
+		}
+	}
+}
+
+func TestWorkerFailurePushesWIPBeforeCleanup(t *testing.T) {
+	w, _, ex, sb := timedOutWorker(t)
+	w.rt.setLive(sb.ContainerID)
+	var reason string
+	w.rt.execFn = func(id string, cmd []string) ([]byte, error) {
+		reason = cmd[4]
+		return []byte("WIP_PUSHED\n"), nil
+	}
+	w.o.handleExecutionError(w.get(t, ex.ID), errors.New("model refused the task"))
+
+	w.rt.mu.Lock()
+	ops := strings.Join(w.rt.ops, " ")
+	w.rt.mu.Unlock()
+	if !strings.Contains(ops, "exec:"+sb.ContainerID+" stop:"+sb.ContainerID) || reason != "failed" {
+		t.Fatalf("ops = %q reason = %q", ops, reason)
+	}
+	if got := w.get(t, ex.ID).State; got != StateFailed {
+		t.Errorf("worker = %s", got)
+	}
+}
+
+// runTimeouts runs one timeout sweep and waits for any WIP pushes it started.
+func runTimeouts(e *testEnv) *Executor {
+	x := newTestExecutor(e)
+	x.processTimedOut(context.Background())
+	x.wipWG.Wait()
+	return x
+}
+
+func TestSlowWIPPushDoesNotBlockTheTick(t *testing.T) {
+	w, _, worker, sb := timedOutWorker(t)
+	w.rt.setLive(sb.ContainerID)
+	release := make(chan struct{})
+	var pushes atomic.Int32
+	w.rt.execFn = func(id string, cmd []string) ([]byte, error) {
+		pushes.Add(1)
+		<-release // a push stuck on the network
+		return []byte("WIP_PUSHED\n"), nil
+	}
+	x := newTestExecutor(w.testEnv)
+
+	done := make(chan struct{})
+	go func() { x.tick(context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tick waited for the WIP push")
+	}
+	if got := w.get(t, worker.ID).State; got != StateExecuting {
+		t.Fatalf("worker = %s while its push runs, want executing (the git proxy needs it running)", got)
+	}
+
+	// The next tick starts another queued execution and leaves the
+	// in-flight worker alone.
+	other := w.newExec(t, "auto", StateReceived)
+	if err := w.o.transition(other, StateQueued, "accepted", nil); err != nil {
+		t.Fatal(err)
+	}
+	x.tick(context.Background())
+	if got := w.get(t, other.ID).State; got == StateQueued {
+		t.Errorf("queued execution not picked up while a WIP push runs")
+	}
+	if n := pushes.Load(); n != 1 {
+		t.Errorf("pushes = %d, want 1 (in-flight worker skipped)", n)
+	}
+
+	close(release)
+	x.wipWG.Wait()
+	if got := w.get(t, worker.ID).State; got != StateDeadLetter {
+		t.Errorf("worker = %s after the push, want dead_letter", got)
+	}
+}
+
+// A runner image whose entrypoint gives up (42: unusable image, 43: setup
+// failed) fails the execution with the entrypoint's message, without the
+// retry a "timeout" would get.
+func TestSandboxSetupExitFailsWithoutRetry(t *testing.T) {
+	for _, c := range []struct {
+		code int
+		logs string
+		want string
+	}{
+		{ExitPreflight, "agentorbit: image lacks: bash glibc. Runner images need glibc, bash and git", "sandbox image cannot run the agent (exit 42): agentorbit: image lacks: bash glibc"},
+		{ExitSetup, "agentorbit: setup 1/1: make deps\nmake: *** No rule\nagentorbit: setup command 1 failed (exit 2): make deps", "a runner setup command failed (exit 43)"},
+	} {
+		e := newTestEnv(t)
+		e.tmpls.templates["auto"].Sandbox = &SandboxSpec{Image: "python:3.12-alpine", SetupCommands: []string{"make deps"}}
+		e.agent.readyErr = errString("context deadline exceeded") // would be retried on its own
+		ex := e.newExec(t, "auto", StateQueued)
+		e.rt.exits = map[string]fakeExit{"sb-" + ex.ID: {code: c.code, logs: c.logs}}
+
+		e.o.provisionSem <- struct{}{}
+		e.o.provisionAndExecute(context.Background(), ex)
+
+		got := e.get(t, ex.ID)
+		if got.State != StateFailed || !strings.Contains(got.Error, c.want) {
+			t.Errorf("exit %d: state %s, error %q", c.code, got.State, got.Error)
+		}
+	}
 }

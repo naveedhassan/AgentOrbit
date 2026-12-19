@@ -1,0 +1,15 @@
+schemaVersion: "0.2.0"
+name: "Workstream without a repository"
+description: "Research, sales, finance or design work whose output is files in the shared folder."
+# Repositories are chosen per workstream in the creation wizard.
+repositories: []
+workerDefaults:
+  model: openrouter/deepseek/deepseek-v4-flash
+x-agentorbit:
+  autonomy: medium
+  workerCap: 2
+  goalPrompt: "Describe the work and the output you want."
+  goalHints:
+    - "Leave the repository empty."
+    - "Say what files or tables to produce."
+    - "Name the person or account the work is for."

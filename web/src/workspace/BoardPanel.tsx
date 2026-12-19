@@ -20,6 +20,14 @@ export function sortColumn(tasks: Task[], status: TaskStatus): Task[] {
     })
 }
 
+/**
+ * Gates of t's current stage that wait for the user's answer. Only the
+ * server's open_gates count: gate_answers also keeps other stages' gates.
+ */
+export function pendingGates(t: Task): string[] {
+  return [...(t.open_gates ?? [])].sort()
+}
+
 /** Dependencies of t that are not done yet. */
 export function blockedBy(t: Task, all: Task[]): string[] {
   return (t.depends_on ?? []).filter((d) => all.find((x) => x.id === d)?.status !== 'done')
@@ -43,9 +51,24 @@ export function BoardPanel({ wsId }: { wsId: string }) {
               <ul className="plain">
                 {items.map((t) => {
                   const blocked = col.status === 'todo' ? blockedBy(t, all) : []
+                  const gates = pendingGates(t)
                   return (
                     <li key={t.id} className="board-task">
                       <strong>{t.id}</strong> {t.title}
+                      {(t.stage || gates.length > 0) && (
+                        <div className="chips">
+                          {t.stage && (
+                            <span className="chip" title="Blueprint stage">
+                              {t.stage}
+                            </span>
+                          )}
+                          {gates.length > 0 && (
+                            <a className="chip a" href="#waiting-on-you" title="Answer the gate under Waiting on you">
+                              Gate {gates.join(', ')} pending
+                            </a>
+                          )}
+                        </div>
+                      )}
                       {blocked.length > 0 && (
                         <div>
                           <span className="num">Blocked by {blocked.join(', ')}</span>

@@ -311,6 +311,13 @@ func (s *Store) TryIncrementContinuation(id string, defaultCap int) (int, bool, 
 	return count, n == 1, err
 }
 
+// RefundContinuation gives back a continuation whose resume never reached
+// the agent, so failed attempts don't use up the cap.
+func (s *Store) RefundContinuation(id string) error {
+	_, err := s.db.Exec(`UPDATE executions SET continuations = continuations - 1 WHERE id = ? AND continuations > 0`, id)
+	return err
+}
+
 // GetContinuations returns how many continuations the execution has used.
 func (s *Store) GetContinuations(id string) (int, error) {
 	var n int
@@ -321,13 +328,5 @@ func (s *Store) GetContinuations(id string) (int, error) {
 // SetContinuationCap stores a per-execution cap (0 restores the default).
 func (s *Store) SetContinuationCap(id string, cap int) error {
 	_, err := s.db.Exec(`UPDATE executions SET continuation_cap = ? WHERE id = ?`, cap, id)
-	return err
-}
-
-// SetExecutionSandboxSession records the sandbox and agent session an
-// execution's current turn runs in (a resumed turn gets new ones).
-func (s *Store) SetExecutionSandboxSession(execID, sandboxID, sessionID string) error {
-	_, err := s.db.Exec(`UPDATE executions SET sandbox_id = ?, session_id = ?, updated_at = ? WHERE id = ?`,
-		sandboxID, sessionID, now().Format(timeFormat), execID)
 	return err
 }

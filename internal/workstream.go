@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"agentorbit/internal/factory"
 )
 
 // WorkstreamChange is what SSE subscribers of a workstream receive: the kind of
@@ -37,9 +39,16 @@ type WorkstreamManager struct {
 	workerCap  int
 	maxAttempt int
 	gitBase    string // orchestrator URL as seen from a sandbox; the git proxy lives under it
+	// removeWorkspace deletes an execution's working tree (the runtime's,
+	// set with the launcher; DataRoot/workspaces/<exec> without one).
+	removeWorkspace func(key string) error
+	// releaseIdle removes an execution's kept idle container (it still
+	// mounts the working tree).
+	releaseIdle func(execID string)
 
 	launcher  ExecutionLauncher // nil until SetLauncher: no lead or worker is started
 	templates *TemplateRegistry
+	factories *factory.Registry // nil: workstreams run the legacy lead/worker templates
 
 	mu     sync.Mutex // serializes task writes with their mirror
 	fileMu sync.Mutex // serializes shared-folder writes
@@ -115,7 +124,12 @@ func (w *WorkstreamManager) SetLauncher(l ExecutionLauncher, templates *Template
 	}
 	if o, ok := l.(*Orchestrator); ok {
 		o.SetWorkstreamHooks(w.onExecutionTransition, w.onResumeDone)
+		o.onResumeFailed = w.onResumeFailed
+		o.SetWIPHook(w.onWIP)
+		w.removeWorkspace = o.manager.RemoveWorkspace
+		w.releaseIdle = o.releaseIdle
 		o.narrator = w.leadNarrator
+		o.onGateAnswer = w.onGateAnswer
 		o.resumeNote = func(execID string) string {
 			if role, wsID := w.store.ExecutionRoleWorkstream(execID); role == RoleLead && wsID != "" {
 				return w.prStateNote(wsID)
@@ -165,11 +179,27 @@ func (w *WorkstreamManager) CreateWorkstream(userID, title, repoURL, goal string
 	return w.CreateWorkstreamWith(userID, title, repoURL, goal, nil)
 }
 
-// CreateWorkstreamWith is CreateWorkstream plus initial settings (a starter's
-// defaults and the wizard's autonomy). They go through the settings validator
-// before anything is created and are stored before the lead starts, so the
-// lead's first prompt sees the chosen autonomy.
+// CreateWorkstreamWith is CreateWorkstream plus initial settings (the
+// wizard's autonomy, say). When factories are enabled the workstream is
+// pinned to the default factory's published version; its x-agentorbit
+// settings are not applied (CreateWorkstreamFrom callers pass them).
 func (w *WorkstreamManager) CreateWorkstreamWith(userID, title, repoURL, goal string, settings map[string]any) (*Workstream, error) {
+	versionID := ""
+	if w.factories != nil {
+		c, err := w.factories.Published(DefaultFactory)
+		if err != nil {
+			return nil, fmt.Errorf("%w: default factory %s: %v", ErrInvalidWorkstream, DefaultFactory, err)
+		}
+		versionID = c.Version.ID
+	}
+	return w.CreateWorkstreamFrom(userID, title, repoURL, goal, versionID, settings)
+}
+
+// CreateWorkstreamFrom creates a workstream pinned to a factory version
+// ("" runs the legacy lead/worker templates). The settings go through the
+// settings validator before anything is created and are stored before the
+// lead starts, so the lead's first prompt sees the chosen autonomy.
+func (w *WorkstreamManager) CreateWorkstreamFrom(userID, title, repoURL, goal, factoryVersionID string, settings map[string]any) (*Workstream, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return nil, fmt.Errorf("%w: title is required", ErrInvalidWorkstream)
@@ -183,7 +213,12 @@ func (w *WorkstreamManager) CreateWorkstreamWith(userID, title, repoURL, goal st
 	ws := &Workstream{
 		ID: uuid.New().String(), UserID: userID, Title: title,
 		RepoURL: strings.TrimSpace(repoURL), Goal: goal, State: WorkstreamActive, WorkerCap: w.workerCap,
-		CreatedAt: t, UpdatedAt: t,
+		FactoryVersionID: factoryVersionID, CreatedAt: t, UpdatedAt: t,
+	}
+	if factoryVersionID != "" {
+		if _, err := w.compiledFor(ws); err != nil {
+			return nil, fmt.Errorf("%w: factory version: %v", ErrInvalidWorkstream, err)
+		}
 	}
 	if err := w.ensureSharedDir(ws.ID); err != nil {
 		return nil, err
@@ -235,8 +270,32 @@ func (w *WorkstreamManager) Delete(u *User, id string) error {
 	if w.store.WorkstreamHasLiveAgents(ws.ID) {
 		return ErrWorkstreamBusy
 	}
+	execIDs, err := w.store.WorkstreamExecutionIDs(ws.ID)
+	if err != nil {
+		return err
+	}
+	// Workspace keys (a task's key is shared by its workers) and the
+	// releases are read before the rows go.
+	keys := map[string]bool{}
+	for _, id := range execIDs {
+		keys[w.store.WorkspaceKey(id)] = true
+		if w.releaseIdle != nil {
+			w.releaseIdle(id)
+		}
+	}
 	if err := w.store.DeleteWorkstream(ws.ID); err != nil {
 		return err
+	}
+	for _, key := range sortedKeys(keys) {
+		var err error
+		if w.removeWorkspace != nil {
+			err = w.removeWorkspace(key)
+		} else {
+			err = removeLocalWorkspace(w.dataRoot, key)
+		}
+		if err != nil {
+			log.Printf("workstream %s: remove workspace %s: %v", ws.ID, key, err)
+		}
 	}
 	if err := os.RemoveAll(w.SharedDir(ws.ID)); err != nil {
 		log.Printf("workstream %s: remove shared folder: %v", ws.ID, err)
@@ -255,7 +314,7 @@ func (w *WorkstreamManager) List(u *User) ([]*Workstream, error) {
 
 func validWorkstreamState(s string) bool {
 	switch s {
-	case WorkstreamActive, WorkstreamPaused, WorkstreamCompleted, WorkstreamArchived:
+	case WorkstreamActive, WorkstreamPaused, WorkstreamCompleted, WorkstreamArchived, WorkstreamFailed:
 		return true
 	}
 	return false
@@ -328,8 +387,11 @@ func (w *WorkstreamManager) CreateTaskWith(wsID, title, notes string, dependsOn 
 	if err != nil {
 		return nil, err
 	}
-	if len(deps) > 0 {
-		t.DependsOn = deps
+	w.initialStage(t)
+	if len(deps) > 0 || t.Stage != "" {
+		if len(deps) > 0 {
+			t.DependsOn = deps
+		}
 		if err := w.store.SaveTask(t); err != nil {
 			return nil, err
 		}
@@ -584,11 +646,28 @@ func (w *WorkstreamManager) GetTask(wsID, id string) (*Task, error) {
 	if err == nil && t == nil {
 		err = ErrTaskNotFound
 	}
+	if t != nil && t.Stage != "" {
+		_, g := w.blueprint(wsID)
+		t.OpenGates = openGates(g, t)
+	}
 	return t, err
 }
 
 func (w *WorkstreamManager) ListTasks(wsID string) ([]*Task, error) {
-	return w.store.ListTasks(wsID)
+	tasks, err := w.store.ListTasks(wsID)
+	var g *factory.StageGraph
+	for _, t := range tasks {
+		if t.Stage == "" {
+			continue
+		}
+		if g == nil {
+			if _, g = w.blueprint(wsID); g == nil {
+				break
+			}
+		}
+		t.OpenGates = openGates(g, t)
+	}
+	return tasks, err
 }
 
 // ---- mirror ----
@@ -792,20 +871,34 @@ func (w *WorkstreamManager) template(id string) error {
 	return nil
 }
 
-// startLead queues the lead execution from the lead template with the goal.
+// startLead queues the lead execution with the goal: from the pinned
+// factory's foreman, or the legacy lead template for an unpinned workstream.
 // Without a launcher it does nothing (workstream data model only).
 func (w *WorkstreamManager) startLead(ws *Workstream) error {
 	if w.launcher == nil {
 		return nil
 	}
-	if err := w.template(RoleLead); err != nil {
+	templateID := RoleLead
+	var c *factory.Compiled
+	if ws.FactoryVersionID != "" {
+		var err error
+		if c, err = w.compiledFor(ws); err != nil {
+			return err
+		}
+		templateID = c.TemplateID(c.Foreman)
+	}
+	if err := w.template(templateID); err != nil {
 		return err
 	}
 	autonomy := AutonomyLow
 	if st, err := w.store.GetSettings(ws.ID); err == nil {
 		autonomy = st.Autonomy
 	}
-	ex, err := w.newExecution(ws, RoleLead, leadPrompt(ws, autonomy))
+	var g *factory.StageGraph
+	if c != nil {
+		g = c.Graph()
+	}
+	ex, err := w.newExecution(ws, templateID, leadPrompt(ws, autonomy)+workerMenu(c)+blueprintGuide(g))
 	if err != nil {
 		return err
 	}
@@ -834,6 +927,27 @@ func leadPrompt(ws *Workstream, autonomy string) string {
 	return b.String()
 }
 
+// workerMenu lists the workers the lead can start when the factory has more
+// than one (with a single worker, start_worker's default is enough).
+func workerMenu(c *factory.Compiled) string {
+	if c == nil {
+		return ""
+	}
+	ws := c.SpawnableWorkers()
+	if len(ws) < 2 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\nWorkers you can start (pass worker to start_worker; default " + c.DefaultWorker() + "):")
+	for _, cw := range ws {
+		fmt.Fprintf(&b, "\n- %s", cw.Worker)
+		if d := strings.TrimSpace(cw.Description); d != "" {
+			fmt.Fprintf(&b, ": %s", d)
+		}
+	}
+	return b.String()
+}
+
 // gitInstructions tells a worker how to reach the repo: only through the git
 // proxy, pushing only its own branch.
 func (w *WorkstreamManager) gitInstructions(ws *Workstream, t *Task) string {
@@ -841,8 +955,9 @@ func (w *WorkstreamManager) gitInstructions(ws *Workstream, t *Task) string {
 	if err != nil || w.gitBase == "" {
 		return ""
 	}
-	return fmt.Sprintf("\n\nGit: clone %s/git-proxy/%s/%s/%s (no credentials needed), work on a branch named %s, push it with `git push origin %s`, then call open_pr. Pushes to any other branch are refused.",
-		w.gitBase, ws.ID, repo.Owner, repo.Name, TaskBranch(ws.ID, t.ID), TaskBranch(ws.ID, t.ID))
+	branch := TaskBranch(ws.ID, t.ID)
+	return fmt.Sprintf("\n\nGit: your repo is already cloned at %s/%s on branch %s (remote origin is %s/git-proxy/%s/%s/%s; no credentials needed). Commit your work and push it with `git push origin %s`, then call open_pr. Pushes to any other branch are refused. %s survives a restart of your sandbox; if you end without pushing, your uncommitted work is pushed to %s-wip for the lead.",
+		WorkspaceMount, repo.Name, branch, w.gitBase, ws.ID, repo.Owner, repo.Name, branch, WorkspaceMount, branch)
 }
 
 func workerPrompt(ws *Workstream, t *Task, brief string) string {
@@ -855,6 +970,10 @@ func workerPrompt(ws *Workstream, t *Task, brief string) string {
 		fmt.Fprintf(&b, "\nRepository: %s\n", ws.RepoURL)
 	}
 	fmt.Fprintf(&b, "\nThe shared folder is /home/agent/shared; your task file is tasks/%s/task.json (read only).", t.ID)
+	fmt.Fprintf(&b, "\n\n%s is %s's working directory, shared by every worker of this task: files an earlier worker or stage of %s left there are still there, and what you leave there reaches the next one.", WorkspaceMount, t.ID, t.ID)
+	if ws.RepoURL == "" {
+		b.WriteString(" Put anything the lead or other tasks need in /home/agent/shared.")
+	}
 	return b.String()
 }
 
@@ -862,29 +981,31 @@ func workerPrompt(ws *Workstream, t *Task, brief string) string {
 // once. The executor starts it when the workstream has a free worker slot (the
 // cap is enforced there, so a fifth worker simply stays queued). The task
 // moves to in_progress and records the execution as its owner.
-func (w *WorkstreamManager) StartWorker(wsID, taskID, brief, templateID string) (*Execution, error) {
-	return w.StartWorkerWith(wsID, taskID, brief, templateID, AgentConfig{})
+func (w *WorkstreamManager) StartWorker(wsID, taskID, brief, worker string) (*Execution, error) {
+	return w.StartWorkerWith(wsID, taskID, brief, worker, AgentConfig{})
 }
 
 // StartWorkerWith is StartWorker with a model, skills and MCP override. Every
 // requested value must be on the workstream's allow-list (settings
 // agent_allow); the default empty list allows none.
-func (w *WorkstreamManager) StartWorkerWith(wsID, taskID, brief, templateID string, cfg AgentConfig) (*Execution, error) {
+//
+// worker names a worker of the workstream's pinned factory version (default:
+// its first spawnable non-foreman worker). An unpinned workstream takes a
+// template id instead (default "worker"), as before factories.
+func (w *WorkstreamManager) StartWorkerWith(wsID, taskID, brief, worker string, cfg AgentConfig) (*Execution, error) {
+	return w.startWorker(wsID, taskID, brief, worker, cfg, false)
+}
+
+// startWorker starts a worker. forStage is a blueprint stage start: the graph
+// chose the worker (spawnableBy does not apply), and a task that left an
+// earlier stage (in_review, or in progress with its worker ended) may get the
+// next stage's worker.
+func (w *WorkstreamManager) startWorker(wsID, taskID, brief, worker string, cfg AgentConfig, forStage bool) (*Execution, error) {
 	if w.launcher == nil {
 		return nil, ErrNoLauncher
 	}
 	if strings.TrimSpace(brief) == "" {
 		return nil, fmt.Errorf("brief is required")
-	}
-	if templateID == "" {
-		templateID = RoleWorker
-	}
-	tmpl := w.templates.Get(templateID)
-	if tmpl == nil {
-		return nil, fmt.Errorf("template %q not found", templateID)
-	}
-	if !hasString(tmpl.CredentialRequirements, "orchestrator") {
-		return nil, fmt.Errorf("template %q cannot run in a workstream", templateID)
 	}
 	ws, err := w.store.GetWorkstream(wsID)
 	if err != nil {
@@ -892,6 +1013,10 @@ func (w *WorkstreamManager) StartWorkerWith(wsID, taskID, brief, templateID stri
 	}
 	if ws == nil {
 		return nil, ErrWorkstreamNotFound
+	}
+	templateID, workerName, err := w.workerTemplate(ws, strings.TrimSpace(worker), forStage)
+	if err != nil {
+		return nil, err
 	}
 	if ws.State != WorkstreamActive {
 		return nil, fmt.Errorf("workstream is %s", ws.State)
@@ -922,10 +1047,14 @@ func (w *WorkstreamManager) StartWorkerWith(wsID, taskID, brief, templateID stri
 	if t == nil {
 		return nil, ErrTaskNotFound
 	}
-	if t.Status != TaskTodo {
+	if forStage {
+		if err := w.stageStartAllowed(t); err != nil {
+			return nil, err
+		}
+	} else if t.Status != TaskTodo {
 		return nil, fmt.Errorf("%s is %s; only a todo task can get a worker", t.ID, t.Status)
 	}
-	if len(t.DependsOn) > 0 {
+	if len(t.DependsOn) > 0 && t.Status == TaskTodo {
 		all, err := w.store.ListTasks(wsID)
 		if err != nil {
 			return nil, err
@@ -944,7 +1073,7 @@ func (w *WorkstreamManager) StartWorkerWith(wsID, taskID, brief, templateID stri
 	if err := w.launcher.SubmitWorkstreamExecution(ex, wsID, RoleWorker, t.ID); err != nil {
 		return nil, fmt.Errorf("start worker: %w", err)
 	}
-	t.Status, t.OwnerExecutionID = TaskInProgress, ex.ID
+	t.Status, t.OwnerExecutionID, t.Worker = TaskInProgress, ex.ID, workerName
 	if err := w.store.SaveTask(t); err != nil {
 		return nil, err
 	}
@@ -952,6 +1081,53 @@ func (w *WorkstreamManager) StartWorkerWith(wsID, taskID, brief, templateID stri
 	w.publish(wsID, WorkstreamChange{Kind: "tasks", ID: t.ID})
 	w.publish(wsID, WorkstreamChange{Kind: "agents", ID: ex.ID})
 	return ex, nil
+}
+
+// workerTemplate resolves the template a new worker runs and the factory
+// worker name ("" for an unpinned workstream).
+func (w *WorkstreamManager) workerTemplate(ws *Workstream, worker string, forStage bool) (templateID, workerName string, err error) {
+	if ws.FactoryVersionID == "" {
+		templateID = worker
+		if templateID == "" {
+			templateID = RoleWorker
+		}
+		tmpl := w.templates.Get(templateID)
+		if tmpl == nil {
+			return "", "", fmt.Errorf("template %q not found", templateID)
+		}
+		if !hasString(tmpl.CredentialRequirements, "orchestrator") {
+			return "", "", fmt.Errorf("template %q cannot run in a workstream", templateID)
+		}
+		return templateID, "", nil
+	}
+	c, err := w.compiledFor(ws)
+	if err != nil {
+		return "", "", err
+	}
+	if worker == "" {
+		worker = c.DefaultWorker()
+		if worker == "" {
+			return "", "", fmt.Errorf("factory %s has no worker the foreman can start", c.Factory.Name)
+		}
+	}
+	cw := c.Workers[worker]
+	if cw == nil {
+		names := make([]string, 0)
+		for _, s := range c.SpawnableWorkers() {
+			names = append(names, s.Worker)
+		}
+		return "", "", fmt.Errorf("no worker %q in factory %s (workers you can start: %s)", worker, c.Factory.Name, strings.Join(names, ", "))
+	}
+	if forStage && cw.Foreman {
+		return "", "", fmt.Errorf("worker %q is the foreman; it is not started as a worker", worker)
+	}
+	if !cw.Spawnable && !forStage {
+		return "", "", fmt.Errorf("worker %q cannot be started by the lead (foreman, or excluded by spawnableBy)", worker)
+	}
+	if w.templates.Get(cw.TemplateID) == nil {
+		return "", "", fmt.Errorf("template %q not found", cw.TemplateID)
+	}
+	return cw.TemplateID, worker, nil
 }
 
 func hasString(list []string, s string) bool {

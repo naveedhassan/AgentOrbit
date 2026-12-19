@@ -6,19 +6,22 @@ import { renderWithQuery, stubApi } from './workspace/testutil'
 
 afterEach(() => vi.unstubAllGlobals())
 
-const starters = [
-  { id: 'feature-work', title: 'Feature work', description: 'Build features.', goal_prompt: 'Describe it', goal_hints: ['Name the files.'], templates: ['lead'], role_group: 'e', settings: { autonomy: 'medium', worker_cap: 4 } },
-  { id: 'research', title: 'Research', description: 'Answer questions.', goal_prompt: 'Q', goal_hints: ['State the decision.'], templates: ['lead'], role_group: 'r', settings: { autonomy: 'high' } },
+const factory = (name: string, title: string, description: string, extra: object) => ({
+  id: `id-${name}`, name, title, description, built_in: true, version: 1, version_id: `v-${name}`, workers: ['lead', 'worker'], ...extra,
+})
+const factories = [
+  factory('feature-work', 'Feature work', 'Build features.', { goal_prompt: 'Describe it', goal_hints: ['Name the files.'], settings: { autonomy: 'medium', worker_cap: 4 } }),
+  factory('research', 'Research', 'Answer questions.', { goal_prompt: 'Q', goal_hints: ['State the decision.'], settings: { autonomy: 'high' } }),
 ]
 const mount = (onCancel = () => {}) => renderWithQuery(<MemoryRouter><SetupWizard onCancel={onCancel} /></MemoryRouter>)
 
 describe('SetupWizard (create modal)', () => {
-  it('is a dialog with the starter heading, option cards and the three field blocks', async () => {
-    stubApi({ 'GET /api/starters': starters })
+  it('is a dialog with the factory heading, option cards and the three field blocks', async () => {
+    stubApi({ 'GET /api/factories': factories })
     mount()
     const dialog = screen.getByRole('dialog')
     expect(dialog).toHaveClass('modal')
-    expect(screen.getByRole('heading', { name: 'Start with a starter' }).querySelector('u')?.textContent).toBe('starter')
+    expect(screen.getByRole('heading', { name: 'Start from a factory' }).querySelector('u')?.textContent).toBe('factory')
     const cards = await screen.findAllByRole('radio', { name: /Feature work|Research/ })
     expect(cards).toHaveLength(2)
     expect(cards[0]).toHaveClass('opt')
@@ -29,16 +32,16 @@ describe('SetupWizard (create modal)', () => {
     expect(screen.getByRole('button', { name: 'Start workstream' })).toBeDisabled()
   })
 
-  it('creates with starter, title, goal, repo and chosen autonomy, in one screen', async () => {
+  it('creates with factory, title, goal, repo and chosen autonomy, in one screen', async () => {
     const calls = stubApi({
-      'GET /api/starters': starters,
+      'GET /api/factories': factories,
       'POST /api/workstreams': { id: 'ws-9', title: 'T' },
     })
     mount()
     fireEvent.click(await screen.findByRole('radio', { name: /Feature work/ }))
     expect(screen.getByRole('radio', { name: /Feature work/ })).toHaveClass('sel')
     expect(screen.getByTestId('goal-hints').textContent).toContain('Name the files.')
-    // Autonomy defaults to the starter's.
+    // Autonomy defaults to the factory's x-agentorbit autonomy.
     expect(screen.getByLabelText('Medium')).toBeChecked()
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'T' } })
     fireEvent.change(screen.getByLabelText('Goal'), { target: { value: 'ship' } })
@@ -47,12 +50,12 @@ describe('SetupWizard (create modal)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Start workstream' }))
     await vi.waitFor(() => expect(calls.some((c) => c.method === 'POST')).toBe(true))
     expect(calls.find((c) => c.method === 'POST')?.body).toEqual({
-      title: 'T', repo_url: 'https://github.com/o/r', goal: 'ship', starter: 'feature-work', autonomy: 'high',
+      title: 'T', repo_url: 'https://github.com/o/r', goal: 'ship', factory: 'feature-work', autonomy: 'high',
     })
   })
 
   it('closes with Cancel, Escape and a backdrop click, but not on a click inside', async () => {
-    stubApi({ 'GET /api/starters': starters })
+    stubApi({ 'GET /api/factories': factories })
     const onCancel = vi.fn()
     mount(onCancel)
     fireEvent.mouseDown(screen.getByRole('dialog'))
@@ -66,7 +69,7 @@ describe('SetupWizard (create modal)', () => {
   })
 
   it('shows the create error', async () => {
-    stubApi({ 'GET /api/starters': starters })
+    stubApi({ 'GET /api/factories': factories })
     mount()
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'T' } })
     fireEvent.click(screen.getByRole('button', { name: 'Start workstream' }))
