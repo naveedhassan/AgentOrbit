@@ -1,0 +1,15 @@
+schemaVersion: "0.2.0"
+name: "Personal review"
+description: "Review every PR sent to you for the checks you care about."
+# Repositories are chosen per workstream in the creation wizard.
+repositories: []
+workerDefaults:
+  model: openrouter/deepseek/deepseek-v4-flash
+x-agentorbit:
+  autonomy: medium
+  workerCap: 2
+  goalPrompt: "Describe the checks to run on each PR."
+  goalHints:
+    - "List the file areas and what to look for."
+    - "Say where findings should be written."
+    - "Create a github automation for PRs opened for review."

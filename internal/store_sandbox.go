@@ -24,7 +24,7 @@ func (s *Store) CreateSandbox(sb *Sandbox) error {
 	// an earlier row for the same container is stale. Retire it (freeing the
 	// unique subdomain and its IP) instead of failing the insert.
 	if _, err := s.db.Exec(
-		`UPDATE sandboxes SET status = 'stopped', container_ip = '', subdomain = subdomain || '~' || id
+		`UPDATE sandboxes SET status = 'stopped', container_ip = '', idle_until = '', subdomain = subdomain || '~' || id
 		 WHERE (subdomain = ? OR (container_id = ? AND container_id != '')) AND id != ?`,
 		sb.Subdomain, sb.ContainerID, sb.ID,
 	); err != nil {
@@ -41,10 +41,10 @@ func (s *Store) CreateSandbox(sb *Sandbox) error {
 
 func scanSandbox(row scannable) (*Sandbox, error) {
 	sb := &Sandbox{}
-	var lastActive, createdAt string
+	var lastActive, createdAt, idleUntil string
 	var userID *string
 	err := row.Scan(&sb.ID, &userID, &sb.Subdomain, &sb.ContainerID, &sb.ContainerIP, &sb.TemplateID,
-		&sb.Password, &sb.Status, &lastActive, &createdAt)
+		&sb.Password, &sb.Status, &lastActive, &createdAt, &idleUntil)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -56,26 +56,29 @@ func scanSandbox(row scannable) (*Sandbox, error) {
 	}
 	sb.LastActive = parseTime(lastActive)
 	sb.CreatedAt = parseTime(createdAt)
+	if idleUntil != "" {
+		sb.IdleUntil = parseTime(idleUntil)
+	}
 	return sb, nil
 }
 
 func (s *Store) GetSandbox(id string) (*Sandbox, error) {
 	return scanSandbox(s.db.QueryRow(
-		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at
+		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at, idle_until
 		 FROM sandboxes WHERE id = ?`, id,
 	))
 }
 
 func (s *Store) GetSandboxByUserID(userID string) (*Sandbox, error) {
 	return scanSandbox(s.db.QueryRow(
-		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at
+		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at, idle_until
 		 FROM sandboxes WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`, userID,
 	))
 }
 
 func (s *Store) GetSandboxBySubdomain(subdomain string) (*Sandbox, error) {
 	return scanSandbox(s.db.QueryRow(
-		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at
+		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at, idle_until
 		 FROM sandboxes WHERE subdomain = ?`, subdomain,
 	))
 }
@@ -111,11 +114,14 @@ func (s *Store) ListIdleSandboxes(timeout time.Duration) ([]*Sandbox, error) {
 	cutoff := now().Add(-timeout).Format(timeFormat)
 	rows, err := s.db.Query(
 		`SELECT s.id, s.user_id, s.subdomain, s.container_id, s.container_ip, s.template_id,
-		        s.password, s.status, s.last_active, s.created_at
+		        s.password, s.status, s.last_active, s.created_at, s.idle_until
 		 FROM sandboxes s
 		 LEFT JOIN executions e ON e.sandbox_id = s.id
 		     AND e.state NOT IN ('completed', 'failed', 'rejected', 'dead_letter')
 		 WHERE s.last_active < ? AND s.status IN ('running', 'idle') AND e.id IS NULL
+		   -- An idle-kept container lives until its idle_until (ListExpiredIdleSandboxes).
+		   AND s.idle_until = ''
+
 		   -- A resumed turn runs in a restore container (sc-<exec>) that no
 		   -- execution row points at; it is in use while its execution is.
 		   AND NOT EXISTS (
@@ -127,6 +133,36 @@ func (s *Store) ListIdleSandboxes(timeout time.Duration) ([]*Sandbox, error) {
 	return s.listSandboxRows(rows, err)
 }
 
+// SetSandboxIdleUntil keeps a sandbox's container alive until t after its
+// execution's turn ended (the zero time clears it: the container is in use).
+func (s *Store) SetSandboxIdleUntil(id string, t time.Time) error {
+	v := ""
+	if !t.IsZero() {
+		v = t.UTC().Format(timeFormat)
+	}
+	_, err := s.db.Exec(`UPDATE sandboxes SET idle_until = ?, last_active = ? WHERE id = ?`,
+		v, now().Format(timeFormat), id)
+	return err
+}
+
+// ListExpiredIdleSandboxes returns idle-kept sandboxes whose idle_until has
+// passed, unless an execution is running in them again.
+func (s *Store) ListExpiredIdleSandboxes(at time.Time) ([]*Sandbox, error) {
+	rows, err := s.db.Query(
+		`SELECT s.id, s.user_id, s.subdomain, s.container_id, s.container_ip, s.template_id,
+		        s.password, s.status, s.last_active, s.created_at, s.idle_until
+		 FROM sandboxes s
+		 WHERE s.idle_until != '' AND s.idle_until < ?`, at.UTC().Format(timeFormat))
+	return s.listSandboxRows(rows, err)
+}
+
+// SetExecutionSandbox points an execution at the sandbox and session its
+// container keeps (a continuation container kept idle after a resumed turn).
+func (s *Store) SetExecutionSandbox(execID, sandboxID, sessionID string) error {
+	_, err := s.db.Exec(`UPDATE executions SET sandbox_id = ?, session_id = ? WHERE id = ?`, sandboxID, sessionID, execID)
+	return err
+}
+
 func (s *Store) DeleteSandbox(id string) error {
 	_, err := s.db.Exec(`DELETE FROM sandboxes WHERE id = ?`, id)
 	return err
@@ -136,7 +172,7 @@ func (s *Store) DeleteSandbox(id string) error {
 func (s *Store) ListSandboxes(u *User) ([]*Sandbox, error) {
 	where, args := ownerClause(u, "user_id")
 	rows, err := s.db.Query(
-		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at
+		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at, idle_until
 		 FROM sandboxes WHERE `+where+` ORDER BY created_at DESC`, args...,
 	)
 	return s.listSandboxRows(rows, err)
@@ -144,7 +180,7 @@ func (s *Store) ListSandboxes(u *User) ([]*Sandbox, error) {
 
 func (s *Store) GetSandboxByContainerIP(ip string) (*Sandbox, error) {
 	return scanSandbox(s.db.QueryRow(
-		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at
+		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at, idle_until
 		 FROM sandboxes WHERE container_ip = ?
 		 ORDER BY (status = 'running') DESC, created_at DESC LIMIT 1`, ip,
 	))

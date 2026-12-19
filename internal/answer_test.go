@@ -210,6 +210,14 @@ func TestAnswerResumeFailureLeavesQuestionWaiting(t *testing.T) {
 	if got.State != StateAwaitingApproval || got.PendingAction == nil || got.PendingAction.Question != "q?" {
 		t.Fatalf("state=%s pa=%+v", got.State, got.PendingAction)
 	}
+	// A failed resume gives its continuation back, so retries can't use up the cap.
+	for i := 0; i < 3; i++ {
+		e.o.AnswerExecution(context.Background(), e.get(t, ex.ID), "a", true)
+	}
+	if n, _ := e.store.GetContinuations(ex.ID); n != 0 {
+		t.Errorf("continuations after failed answers = %d, want 0", n)
+	}
+	got = e.get(t, ex.ID)
 	// The user can answer again once the problem is fixed.
 	e.rt.restoreErr = nil
 	e.agent.messages = []SessionMessagesResponse{userMsg("q"), assistantReply("ok")}
@@ -480,5 +488,49 @@ func TestWaitingEndpointFiltersByUserAndAnswerResumesOnlyThatWorker(t *testing.T
 	decodeData(t, rec.Body.Bytes(), &got)
 	if len(got.Approvals) != 1 || got.Approvals[0].ExecutionID != w2.ID {
 		t.Fatalf("approvals after answer = %+v", got.Approvals)
+	}
+}
+
+// A runner image's restore container starts the agent itself: it is created
+// running, known to the proxies (its sandbox row) from the start, and not
+// given the suspended-container steps (session copy, env setup, agent start).
+func TestAnswerResumesARunnerImageAgentInASelfStartingContainer(t *testing.T) {
+	e := newTestEnv(t)
+	e.rt.selfStarting = true
+	e.agent.messages = []SessionMessagesResponse{userMsg("q"), assistantReply("done")}
+	ex := askedExec(t, e, "auto", "Which one?")
+	name := "sc-" + ex.ID
+	// While OpenCode is awaited, the entrypoint is already bootstrapping and
+	// cloning through the proxies, which know a container only by its row.
+	known := false
+	e.agent.onReady = func(addr string) {
+		if addr != name+":4096" {
+			return
+		}
+		var ip string
+		e.store.db.QueryRow(`SELECT container_ip FROM sandboxes WHERE container_id = ?`, name).Scan(&ip)
+		if sb, _ := e.store.GetSandboxByContainerIP(ip); ip != "" && sb != nil && sb.ContainerID == name {
+			known = true
+		}
+	}
+
+	if err := e.o.AnswerExecution(context.Background(), ex, "the first", true); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, e, ex.ID, StateCompleted)
+	if !known {
+		t.Error("the restore container had no sandbox row while starting: the proxies refuse it")
+	}
+	calls := strings.Join(e.rt.callList(), ",")
+	for _, step := range []string{"restore:", "setup:", "start:"} {
+		if strings.Contains(calls, step+name) {
+			t.Errorf("%s ran on a self-starting container: %s", step, calls)
+		}
+	}
+	if len(e.rt.suspended) != 0 {
+		t.Errorf("suspended containers = %v", e.rt.suspended)
+	}
+	if p := e.agent.sentPrompts(); len(p) != 1 || !strings.Contains(p[0], "The user's answer: the first") {
+		t.Errorf("prompts = %v", p)
 	}
 }

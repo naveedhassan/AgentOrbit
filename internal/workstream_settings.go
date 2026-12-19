@@ -267,6 +267,10 @@ func (w *WorkstreamManager) SetStateFor(u *User, id, state string) (*Workstream,
 	default:
 		return nil, fmt.Errorf("%w: state must be active, paused or archived", ErrInvalidWorkstream)
 	}
+	// A failed workstream has no lead to resume: Retry starts one.
+	if ws.State == WorkstreamFailed && state != WorkstreamArchived {
+		return nil, fmt.Errorf("%w: the lead failed; use Retry to start a new one", ErrInvalidWorkstream)
+	}
 	if err := w.SetState(ws.ID, state); err != nil {
 		return nil, err
 	}

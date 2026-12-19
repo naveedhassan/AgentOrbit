@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -658,5 +659,158 @@ func TestPromptAsyncClientStatusMapping(t *testing.T) {
 	status = http.StatusInternalServerError
 	if err := c.PromptAsync(context.Background(), addr, "ses-1", "hi"); err == nil || err == ErrPromptAsyncUnsupported {
 		t.Errorf("500: err = %v", err)
+	}
+}
+
+func TestWIPPushedReachesTheLead(t *testing.T) {
+	w, ws, ex, sb := timedOutWorker(t)
+	w.rt.setLive(sb.ContainerID)
+	w.rt.execFn = func(string, []string) ([]byte, error) { return []byte("WIP_PUSHED\n"), nil }
+
+	runTimeouts(w.testEnv)
+
+	events, err := w.store.UndeliveredEvents(ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch := TaskBranch(ws.ID, w.store.ExecutionTaskID(ex.ID)) + "-wip"
+	var wip *WorkstreamEvent
+	for i := range events {
+		if events[i].Kind == EventWIPPushed {
+			wip = &events[i]
+		}
+	}
+	if wip == nil {
+		t.Fatalf("no %s event in %+v", EventWIPPushed, events)
+	}
+	var p eventPayload
+	json.Unmarshal([]byte(wip.Payload), &p)
+	if p.Path != branch || p.ExecutionID != ex.ID {
+		t.Errorf("payload = %+v", p)
+	}
+	if msg := summarizeEvents(events); !strings.Contains(msg, "wip_pushed") || !strings.Contains(msg, branch) {
+		t.Errorf("lead message:\n%s", msg)
+	}
+}
+
+func TestWIPPushFailureIsReported(t *testing.T) {
+	w, ws, _, sb := timedOutWorker(t)
+	w.rt.setLive(sb.ContainerID)
+	w.rt.execFn = func(string, []string) ([]byte, error) {
+		return []byte("remote: push rejected\n"), fmt.Errorf("exit status 1")
+	}
+	runTimeouts(w.testEnv)
+	events, _ := w.store.UndeliveredEvents(ws.ID)
+	found := false
+	for _, e := range events {
+		found = found || e.Kind == EventWIPFailed
+		if e.Kind == EventWIPPushed {
+			t.Error("a failed push was reported as pushed")
+		}
+	}
+	if !found {
+		t.Errorf("no %s event in %+v", EventWIPFailed, events)
+	}
+}
+
+// ---- idle keep-alive ----
+
+func TestWakeWithinIdleWindowReusesLeadContainer(t *testing.T) {
+	w := newWSEnv(t)
+	w.ws.clock = newFakeClock() // the debounce fires at once
+	ws, err := w.ws.CreateWorkstream("", "Ship it", "", "goal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead := w.get(t, ws.LeadExecutionID)
+	if lead.TemplateID != w.leadTmpl {
+		t.Fatalf("lead template = %s", lead.TemplateID)
+	}
+	// The first turn ended and its sb- container was kept (compiled lead: 10 minutes).
+	sb := w.newSandbox(t, lead, "10.0.0.8")
+	w.setState(t, lead, StateCompleted, map[string]any{
+		"session_path": "/data/sessions/lead.db", "session_id": "ses-lead", "sandbox_id": sb.ID,
+		"chat_log": `[{"role":"user","content":"goal"},{"role":"assistant","content":"planned"}]`,
+	})
+	w.rt.setLive("sb-" + lead.ID)
+	if err := w.store.SetSandboxIdleUntil(sb.ID, w.clock.Now().Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	w.agent.messages = []SessionMessagesResponse{userMsg("update"), assistantReply("on it")}
+
+	if err := w.ws.ReportStatus(ws.ID, "exec-TASK-1-xxxxxxxx", "TASK-1", "done", "login page built"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the lead turn in its kept container", func() bool {
+		return strings.Contains(strings.Join(w.rt.callList(), ","), "preserve:sb-"+lead.ID)
+	})
+	if len(w.rt.suspended) != 0 {
+		t.Fatalf("wake created a restore container (CreateContainerSuspended): %v", w.rt.suspended)
+	}
+	w.agent.mu.Lock()
+	sent := append([]sentMessage(nil), w.agent.sent...)
+	w.agent.mu.Unlock()
+	if len(sent) != 1 || sent[0].SessionID != "ses-lead" || sent[0].Addr != "sb-"+lead.ID+":4096" ||
+		!strings.Contains(sent[0].Prompt, "login page built") {
+		t.Fatalf("sent = %+v, want the events in the lead's existing session", sent)
+	}
+	waitFor(t, "lead settles completed and is kept again", func() bool {
+		got, _ := w.store.GetExecution(lead.ID)
+		s, _ := w.store.GetSandbox(sb.ID)
+		return got != nil && got.State == StateCompleted && s != nil && !s.IdleUntil.IsZero()
+	})
+	if len(w.rt.stoppedList()) != 0 {
+		t.Fatalf("stopped = %v", w.rt.stoppedList())
+	}
+}
+
+// A lead turn that started (the wake returned) but then failed, e.g. its
+// kept container never took the prompt, used to leave its events marked
+// delivered: the lead settled completed and was never woken again. The
+// events go back to the inbox and the wake is retried.
+func TestWakeFailedLeadTurnPutsItsEventsBackAndRetries(t *testing.T) {
+	w := newWakeEnv(t)
+	w.clock.release()
+	w.report(t, "done", "TASK-1", "built it")
+	waitFor(t, "first wake", func() bool { return len(w.resumer.messages()) == 1 })
+	if pending, _ := w.store.UndeliveredEvents(w.wsID); len(pending) != 0 {
+		t.Fatalf("pending after the wake = %d", len(pending))
+	}
+	// An event delivered elsewhere (a PR event routed to a worker) is not
+	// part of the lead's turn and stays delivered.
+	other, _ := w.store.InsertEvent(w.wsID, EventPR, `{"summary":"routed"}`, w.clock.Now())
+	w.store.MarkEventsDelivered([]int64{other}, w.clock.Now())
+
+	w.ws.onResumeDone(w.lead.ID) // the turn ended...
+	w.ws.onResumeFailed(w.lead.ID, errors.New("prompt async: context deadline exceeded"))
+
+	pending, _ := w.store.UndeliveredEvents(w.wsID)
+	if len(pending) != 1 || !strings.Contains(pending[0].Payload, "built it") {
+		t.Fatalf("pending = %+v, want the failed turn's event back", pending)
+	}
+	acts, _ := w.store.ListActivity(w.wsID, 0, 50)
+	found := false
+	for _, a := range acts {
+		found = found || a.Name == "lead_resume_failed"
+	}
+	if !found {
+		t.Error("no lead_resume_failed notice")
+	}
+	waitFor(t, "retried wake", func() bool { return len(w.resumer.messages()) == 2 })
+	if !strings.Contains(w.resumer.messages()[1], "built it") {
+		t.Errorf("retry message = %s", w.resumer.messages()[1])
+	}
+}
+
+// A message_agent resume whose turn fails after starting tells the lead.
+func TestFailedWorkerMessageTurnTellsTheLead(t *testing.T) {
+	w := newWakeEnv(t)
+	ex := w.newExec(t, RoleWorker, StateCompleted)
+	w.store.SetExecutionWorkstream(ex.ID, w.wsID, RoleWorker, "TASK-2")
+	w.ws.onResumeFailed(ex.ID, errors.New("prompt async: timeout"))
+	pending, _ := w.store.UndeliveredEvents(w.wsID)
+	if len(pending) != 1 || pending[0].Kind != EventMessageFailed || !strings.Contains(pending[0].Payload, "TASK-2") ||
+		!strings.Contains(pending[0].Payload, "message_agent") {
+		t.Fatalf("events = %+v", pending)
 	}
 }

@@ -1,0 +1,6 @@
+instanceShape: {vcpus: 8, memoryGb: 16}
+setupCommands:
+  - apt-get update
+platform:
+  os: linux
+  linux: {dockerImage: "golang:1.24-bookworm"}

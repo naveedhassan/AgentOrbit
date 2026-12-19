@@ -196,10 +196,14 @@ func (s *Store) DeleteHost(id string) error {
 // slot on their host: a queued row with a host_id is a reservation.
 const hostLoadStates = `('queued','provisioning','executing','awaiting_approval','collecting')`
 
-// HostLoad returns the number of slots in use per host id.
+// HostLoad returns the number of slots in use per host id. A container kept
+// idle after its turn (idle_until in the future) still holds its slot: it
+// uses the host's memory until GC removes it.
 func (s *Store) HostLoad() (map[string]int, error) {
 	rows, err := s.db.Query(`SELECT host_id, COUNT(*) FROM executions
-		WHERE host_id != '' AND state IN ` + hostLoadStates + ` GROUP BY host_id`)
+		WHERE host_id != '' AND (state IN `+hostLoadStates+`
+		   OR sandbox_id IN (SELECT id FROM sandboxes WHERE idle_until > ?))
+		GROUP BY host_id`, now().Format(timeFormat))
 	if err != nil {
 		return nil, err
 	}
@@ -275,6 +279,6 @@ func (s *Store) ExecutionHostLabels(execID string) map[string]string {
 // GetSandboxByContainerID finds a sandbox row by its container name.
 func (s *Store) GetSandboxByContainerID(name string) (*Sandbox, error) {
 	return scanSandbox(s.db.QueryRow(
-		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at
+		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at, idle_until
 		 FROM sandboxes WHERE container_id = ? ORDER BY created_at DESC LIMIT 1`, name))
 }

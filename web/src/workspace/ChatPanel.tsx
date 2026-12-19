@@ -50,6 +50,10 @@ export function toBlocks(rows: Activity[]): Block[] {
     else if (a.kind === 'human_message') {
       flush()
       out.push({ type: 'you', id: a.id, text: a.summary || a.name })
+    } else if (a.name === 'lead_failed') {
+      // The failure card stands alone; earlier tool calls keep their own block.
+      flush()
+      out.push({ type: 'bot', id: a.id, act: [], prose: a })
     } else {
       out.push({ type: 'bot', id: a.id, act, prose: a })
       act = []
@@ -102,6 +106,18 @@ export function ChatPanel({ wsId }: { wsId: string }) {
   const leadModel = leadAgent?.model
   // A lead turn runs as "executing"; say so, or a quiet minute reads as a hang.
   const working = leadAgent?.state === 'executing'
+  // Only the newest lead failure card offers Retry, and only while the workstream is failed.
+  const failed = ws.data?.state === 'failed'
+  const lastFailId = [...blocks].reverse().find((b) => b.type === 'bot' && b.prose?.name === 'lead_failed')?.id
+  const retry = useMutation({
+    mutationFn: (versionId?: string) => api.retryLead(wsId, versionId),
+    onSuccess: () => {
+      for (const k of ['workstream', 'activity', 'agents', 'waiting']) qc.invalidateQueries({ queryKey: ['workstream', wsId, k] })
+      qc.invalidateQueries({ queryKey: ['workstreams'] })
+    },
+  })
+  const pinned = ws.data?.factory_version
+  const newer = ws.data?.newer_factory_version
   return (
     <>
       <ul
@@ -116,7 +132,32 @@ export function ChatPanel({ wsId }: { wsId: string }) {
         {feed.isLoading && <li className="none">Loading...</li>}
         {!feed.isLoading && blocks.length === 0 && <li className="none">No messages yet.</li>}
         {blocks.map((b) =>
-          b.type === 'you' ? (
+          b.type === 'bot' && b.prose?.name === 'lead_failed' ? (
+            <li key={`f${b.id}`} className="fail-card" role="alert" data-testid="lead-failed">
+              <b>{b.prose.summary.startsWith("The lead couldn't start") ? "Lead couldn't start" : 'Lead failed'}</b>
+              <p>{b.prose.summary}</p>
+              <div className="acts">
+                {failed && b.id === lastFailId && (
+                  <>
+                    <button type="button" className="btn" disabled={retry.isPending} onClick={() => retry.mutate(undefined)}>
+                      {pinned ? `Retry on v${pinned.n}` : 'Retry'}
+                    </button>
+                    {newer && (
+                      <button type="button" className="btn" disabled={retry.isPending} onClick={() => retry.mutate(newer.id)}>
+                        Retry on v{newer.n} (latest)
+                      </button>
+                    )}
+                  </>
+                )}
+                {b.prose.execution_id && (
+                  <a className="btn g" href={`/chat/${b.prose.execution_id}`}>
+                    Open run
+                  </a>
+                )}
+              </div>
+              {b.id === lastFailId && retry.isError && <p className="error">{(retry.error as Error).message}</p>}
+            </li>
+          ) : b.type === 'you' ? (
             <li key={`y${b.id}`} className="you">
               {b.text}
             </li>

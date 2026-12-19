@@ -1,0 +1,4 @@
+description: mac
+platform:
+  os: macos
+  mac: {version: "15"}

@@ -1,0 +1,12 @@
+schemaVersion: "0.2.0"
+name: test
+repositories: []
+workerDefaults: {model: m1}
+blueprint:
+  worker: lead
+  start:
+    to:
+      - {stage: a, when: work}
+      - {stage: end, when: nothing}
+  stages:
+    a: {worker: lead, prompt: x, to: end}

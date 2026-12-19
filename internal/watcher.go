@@ -141,8 +141,8 @@ func (w *TemplateWatcher) reloadAll() {
 	}
 
 	for _, tmpl := range w.registry.List() {
-		if tmpl.Deleted {
-			continue
+		if tmpl.Deleted || isFactoryTemplate(tmpl.ID) {
+			continue // compiled factory templates live outside TEMPLATES_DIR
 		}
 		if !seen[tmpl.ID] {
 			log.Printf("watcher: template %s directory removed, marking deleted", tmpl.ID)

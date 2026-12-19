@@ -225,7 +225,7 @@ func (r *ChatRelay) relayLoop(ctx context.Context, execID, containerAddr, sandbo
 	brokerCh := r.broker.Subscribe(execID)
 	defer r.broker.Unsubscribe(execID, brokerCh)
 
-	eventCh := make(chan OpenCodeSSEEvent, 64)
+	eventCh := make(chan OpenCodeSSEEvent, relayQueueSize)
 
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer connCancel()
@@ -295,10 +295,89 @@ func (r *ChatRelay) connectSSE(ctx context.Context, containerAddr, password stri
 	return resp.Body, nil
 }
 
+// relayQueueSize buffers OpenCode events between the SSE reader and the
+// relay loop (which only does in-memory work and never blocks on browsers).
+const relayQueueSize = 1024
+
+// relayFullWait bounds how long the reader waits for room for an event the
+// chat needs; the agent itself never waits on the relay.
+var relayFullWait = 2 * time.Second
+
+// relayEventTypes are the OpenCode events transformEvent turns into chat
+// events. Everything else (sync, session.diff, session.updated, file and lsp
+// notices...) is dropped as it is read, before it can fill the queue:
+// OpenCode 1.19 emits those in bursts large enough to crowd out the chat.
+var relayEventTypes = map[string]bool{
+	"message.part.delta":   true,
+	"message.part.updated": true,
+	"message.updated":      true,
+	"session.status":       true,
+	"session.error":        true,
+}
+
+// relayFilter keeps the events the chat needs, and coalesces
+// message.updated, which OpenCode repeats on every change to a message while
+// the chat only needs its first (message_start: id and role).
+type relayFilter struct {
+	started map[string]string // message id -> role already forwarded
+	ignored map[string]bool   // types already logged as ignored
+}
+
+func (f *relayFilter) keep(ev OpenCodeSSEEvent) bool {
+	t := ev.Payload.Type
+	if !relayEventTypes[t] {
+		if t != "" && !f.ignored[t] {
+			if f.ignored == nil {
+				f.ignored = map[string]bool{}
+			}
+			f.ignored[t] = true
+			log.Printf("relay: ignoring %s events (not shown in the chat)", truncatePayload(t, 80))
+		}
+		return false
+	}
+	if t == "message.updated" {
+		var p struct {
+			Info struct{ ID, Role string } `json:"info"`
+		}
+		if json.Unmarshal(ev.Payload.Properties, &p) == nil && p.Info.ID != "" {
+			if f.started == nil {
+				f.started = map[string]string{}
+			}
+			if role, seen := f.started[p.Info.ID]; seen && role == p.Info.Role {
+				return false
+			}
+			f.started[p.Info.ID] = p.Info.Role
+		}
+	}
+	return true
+}
+
+// enqueueRelayEvent queues ev for the relay loop. When the queue is full it
+// waits a little (the loop drains it in memory) and only then drops.
+func enqueueRelayEvent(ctx context.Context, eventCh chan<- OpenCodeSSEEvent, ev OpenCodeSSEEvent) {
+	select {
+	case eventCh <- ev:
+		return
+	default:
+	}
+	t := time.NewTimer(relayFullWait)
+	defer t.Stop()
+	select {
+	case eventCh <- ev:
+	case <-ctx.Done():
+	case <-t.C:
+		log.Printf("relay: dropped event %s (queue full for %s)", ev.Payload.Type, relayFullWait)
+	}
+}
+
 func parseDataOnlySSE(ctx context.Context, body io.ReadCloser, eventCh chan<- OpenCodeSSEEvent) {
 	defer body.Close()
+	var f relayFilter
 
 	scanner := bufio.NewScanner(body)
+	// A session.diff line carries whole file diffs; the default 64KB line
+	// limit would end the stream ("token too long").
+	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	var dataBuf strings.Builder
 
 	for scanner.Scan() {
@@ -314,12 +393,8 @@ func parseDataOnlySSE(ctx context.Context, body io.ReadCloser, eventCh chan<- Op
 			dataBuf.WriteString(strings.TrimPrefix(line, "data: "))
 		} else if line == "" && dataBuf.Len() > 0 {
 			var event OpenCodeSSEEvent
-			if err := json.Unmarshal([]byte(dataBuf.String()), &event); err == nil {
-				select {
-				case eventCh <- event:
-				default:
-					log.Printf("relay: dropped event %s (channel full)", event.Payload.Type)
-				}
+			if err := json.Unmarshal([]byte(dataBuf.String()), &event); err == nil && f.keep(event) {
+				enqueueRelayEvent(ctx, eventCh, event)
 			}
 			dataBuf.Reset()
 		} else if line == "" {

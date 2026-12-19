@@ -4,20 +4,23 @@ import type { Workstream } from './types'
 
 /**
  * One workstream in the sidebar. The dot is amber (.w) when the workstream is
- * paused or something waits on the user (questions, tool gates, tasks in review).
+ * paused or something waits on the user (questions, tool gates, tasks in review),
+ * and red (.f) when its lead failed.
  */
 function WsItem({ w, active }: { w: Workstream; active: boolean }) {
   const waiting = useWaiting(w.id)
   const count = (waiting.data?.approvals.length ?? 0) + (waiting.data?.in_review.length ?? 0)
-  const attention = w.state === 'paused' || count > 0
+  const attention = w.state === 'paused' || w.state === 'failed' || count > 0
   return (
     <Link
       to={`/workstreams/${w.id}`}
       className={`it${active ? ' on' : ''}${w.state === 'archived' ? ' dim' : ''}`}
       aria-current={active ? 'page' : undefined}
-      title={attention ? (count > 0 ? `${count} waiting on you` : 'Paused') : undefined}
+      title={
+        w.state === 'failed' ? 'Lead failed' : attention ? (count > 0 ? `${count} waiting on you` : 'Paused') : undefined
+      }
     >
-      <span className={attention ? 'dot w' : 'dot'} aria-hidden="true" />
+      <span className={w.state === 'failed' ? 'dot f' : attention ? 'dot w' : 'dot'} aria-hidden="true" />
       {w.title}
     </Link>
   )
@@ -32,7 +35,7 @@ export function Sidebar({ onNew, onSignOut }: { onNew: () => void; onSignOut: ()
   // closest existing page is the executions dashboard (there is no global automations page).
   const automations = activeId ? `/workstreams/${activeId}/automations` : null
   return (
-    <aside className="sb" aria-label="Navigation">
+    <aside className="sb" id="sidebar" aria-label="Navigation">
       <Link to="/" className="logo">
         AgentOrbit
       </Link>
@@ -56,6 +59,9 @@ export function Sidebar({ onNew, onSignOut }: { onNew: () => void; onSignOut: ()
       </NavLink>
       <NavLink className={({ isActive }) => `it${isActive ? ' on' : ''}`} to="/hosts">
         Hosts
+      </NavLink>
+      <NavLink className={({ isActive }) => `it${isActive ? ' on' : ''}`} to="/factories">
+        Factories
       </NavLink>
       <div className="hd">Workstreams</div>
       {isLoading && <div className="none">Loading...</div>}

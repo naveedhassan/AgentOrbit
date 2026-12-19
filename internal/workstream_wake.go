@@ -293,15 +293,16 @@ func (w *WorkstreamManager) wake(wsID string, sessionWaits int) {
 	for i, e := range events {
 		ids[i] = e.ID
 	}
-	if err := w.store.MarkEventsDelivered(ids, w.clock.Now().UTC()); err != nil {
+	if err := w.store.MarkEventsDeliveredTo(ids, w.clock.Now().UTC(), LeadTurnKey(lead.ID, n)); err != nil {
 		log.Printf("workstream %s: mark events delivered: %v", wsID, err)
 		release()
 		return
 	}
 	w.reopen(wsID) // a late event on a completed workstream: back to active
-	if _, err := w.resumer.resumeExecution(context.Background(), lead, summarizeEvents(events)+w.prStateNote(wsID)); err != nil {
+	if _, err := w.resumer.resumeExecution(context.Background(), lead, summarizeEvents(events)+w.stageNote(wsID, events)+w.prStateNote(wsID)); err != nil {
 		log.Printf("workstream %s: resume lead: %v", wsID, err)
 		w.store.UnmarkEventsDelivered(ids)
+		w.store.RefundContinuation(lead.ID)
 		release()
 		w.leadResumeFailed(wsID, err)
 		return
@@ -382,6 +383,10 @@ func summarizeEvents(events []WorkstreamEvent) string {
 			fmt.Fprintf(&b, "- The user commented on shared file %s: %s\n", p.Path, p.Text)
 			continue
 		}
+		if e.Kind == EventStage {
+			fmt.Fprintf(&b, "- %s is at stage %s, which you run yourself now:\n%s\n", p.TaskID, p.Summary, indent(p.Text))
+			continue
+		}
 		if e.Kind == EventAutomation {
 			fmt.Fprintf(&b, "- Automation fired: %s\n", p.Summary)
 			continue
@@ -410,6 +415,42 @@ func shortID(id string) string {
 	return id
 }
 
+// onResumeFailed runs when a lead turn that had started (the wake returned,
+// the turn ran in the background) failed, e.g. its kept container did not
+// take the prompt. The events that turn was given go back to the inbox and
+// the wake is retried with backoff, as for a resume that failed to start.
+func (w *WorkstreamManager) onResumeFailed(execID string, err error) {
+	role, wsID := w.store.ExecutionRoleWorkstream(execID)
+	if wsID == "" {
+		return
+	}
+	if role == RoleWorker {
+		// A message_agent resume whose turn failed: the worker settled back
+		// to idle without the message. Tell the lead so it can send again.
+		if eerr := w.onEvent(wsID, EventMessageFailed, eventPayload{ExecutionID: execID, TaskID: w.store.ExecutionTaskID(execID),
+			Summary: "your message did not reach the worker (" + truncateActivity(err.Error()) + "); it is idle again, send it again with message_agent"}); eerr != nil {
+			log.Printf("workstream %s: message_failed event: %v", wsID, eerr)
+		}
+		return
+	}
+	if role != RoleLead {
+		return
+	}
+	n, cerr := w.store.GetContinuations(execID)
+	if cerr != nil {
+		return
+	}
+	back := w.store.UnmarkTurnEvents(wsID, LeadTurnKey(execID, n))
+	log.Printf("workstream %s: lead turn failed (%v); %d event(s) back in the inbox", wsID, err, back)
+	if back == 0 {
+		return
+	}
+	w.wakeMu.Lock()
+	w.leadBusy[wsID] = false
+	w.wakeMu.Unlock()
+	w.leadResumeFailed(wsID, err)
+}
+
 // onResumeDone runs when a resumed turn ends: the lead may be woken again
 // for events that arrived meanwhile.
 func (w *WorkstreamManager) onResumeDone(execID string) {
@@ -434,7 +475,7 @@ func (w *WorkstreamManager) onExecutionTransition(ex *Execution, to ExecutionSta
 		return
 	}
 	switch to {
-	case StateAwaitingApproval, StateExecuting, StateRejected, StateDeadLetter, StateCompleted:
+	case StateAwaitingApproval, StateExecuting, StateRejected, StateDeadLetter, StateCompleted, StateFailed:
 		w.publish(wsID, WorkstreamChange{Kind: "waiting", ID: ex.ID})
 	}
 	// A tool approval gate waits on the human. Questions notify from
@@ -446,6 +487,9 @@ func (w *WorkstreamManager) onExecutionTransition(ex *Execution, to ExecutionSta
 	}
 	switch role {
 	case RoleLead:
+		if to == StateFailed || to == StateDeadLetter {
+			w.onLeadFailed(wsID, ex)
+		}
 		if to == StateCompleted {
 			w.recordLeadReply(wsID, ex.ID)
 			if pending, _ := w.store.UndeliveredEvents(wsID); len(pending) > 0 {
@@ -499,9 +543,19 @@ func (w *WorkstreamManager) SettleAll() {
 		return
 	}
 	for _, ws := range list {
-		if ws.State == WorkstreamActive {
-			w.settleCompletion(ws.ID)
+		if ws.State != WorkstreamActive {
+			continue
 		}
+		// A lead that failed before failures were tracked (or while the
+		// orchestrator was down) still marks its workstream failed.
+		if ws.LeadExecutionID != "" {
+			if lead, err := w.store.GetExecution(ws.LeadExecutionID); err == nil && lead != nil &&
+				(lead.State == StateFailed || lead.State == StateDeadLetter) {
+				w.onLeadFailed(ws.ID, lead)
+				continue
+			}
+		}
+		w.settleCompletion(ws.ID)
 	}
 }
 
@@ -629,4 +683,13 @@ func (w *WorkstreamManager) recordLeadText(wsID, execID, text string, skipSame b
 		Kind: ActivityEvent, Name: "message", Summary: text, CreatedAt: w.clock.Now()}); err == nil {
 		w.publish(wsID, WorkstreamChange{Kind: "activity"}) // an open chat refreshes
 	}
+}
+
+// indent indents every line of s for a bullet list.
+func indent(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	for i, l := range lines {
+		lines[i] = "  " + l
+	}
+	return strings.Join(lines, "\n")
 }

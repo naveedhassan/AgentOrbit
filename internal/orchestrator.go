@@ -20,7 +20,9 @@ import (
 type pendingRestore struct {
 	containerName string
 	containerAddr string
+	containerIP   string
 	password      string
+	sandboxID     string // set when the container's row was saved at creation (a runner image)
 	oc            AgentClient
 	expiresAt     time.Time
 }
@@ -49,6 +51,11 @@ type Orchestrator struct {
 	// committed state change, onResumeDone when a resumed turn has ended.
 	onTransition func(ex *Execution, to ExecutionState)
 	onResumeDone func(execID string)
+	// onResumeFailed: a woken lead's turn failed after it had started (the
+	// execution settled back to completed); its inbox must not be lost.
+	onResumeFailed func(execID string, err error)
+	// onWIP reports a worker's unfinished work saved (or not) by pushWIP.
+	onWIP func(ex *Execution, kind, branch, summary string)
 
 	// answerWaits: executions whose answered question is being resumed; the
 	// resume goroutine closes the channel when its turn ends (answer.go).
@@ -57,6 +64,9 @@ type Orchestrator struct {
 	resumeNote func(execID string) string
 	// narrator, when set, returns the event hook for an execution's turn (nil for none).
 	narrator func(execID string) func(typ, props string)
+	// onGateAnswer records a blueprint gate's answer on its task and returns
+	// a note for the foreman's resume message (set by the workstream manager).
+	onGateAnswer func(execID, taskID, gate, answer string) string
 }
 
 // SetWorkstreamHooks lets the workstream manager follow execution state and
@@ -256,24 +266,28 @@ func (o *Orchestrator) handleExecutionError(ex *Execution, err error) {
 			log.Printf("execution %s: transition to retrying failed: %v", ex.ID[:8], terr)
 		}
 	} else if !isRetryable(err) {
+		if !isSandboxSetupError(err) { // the agent never ran: nothing to save
+			o.pushWIP(ex, wipReasonFor(StateFailed))
+		}
 		o.transition(ex, StateFailed, "non-retryable: "+errStr, &Execution{
 			Error: errStr,
 		})
 		if o.chatRelay != nil {
 			o.chatRelay.SendToBrowser(ex.ID, ChatClientEvent{
 				Type:    "execution_complete",
-				Payload: map[string]interface{}{"state": string(StateFailed)},
+				Payload: map[string]interface{}{"state": string(StateFailed), "error": errStr},
 			})
 		}
 		o.cleanupContainer(ex)
 	} else {
+		o.pushWIP(ex, wipReasonFor(StateDeadLetter))
 		o.transition(ex, StateDeadLetter, "max attempts exceeded: "+errStr, &Execution{
 			Error: errStr,
 		})
 		if o.chatRelay != nil {
 			o.chatRelay.SendToBrowser(ex.ID, ChatClientEvent{
 				Type:    "execution_complete",
-				Payload: map[string]interface{}{"state": string(StateDeadLetter)},
+				Payload: map[string]interface{}{"state": string(StateDeadLetter), "error": errStr},
 			})
 		}
 		o.cleanupContainer(ex)
@@ -281,6 +295,9 @@ func (o *Orchestrator) handleExecutionError(ex *Execution, err error) {
 }
 
 func isRetryable(err error) bool {
+	if isSandboxSetupError(err) {
+		return false // the image or a setup command is broken: retrying repeats it
+	}
 	msg := err.Error()
 	if strings.Contains(msg, "docker") || strings.Contains(msg, "connection refused") ||
 		strings.Contains(msg, "timeout") || strings.Contains(msg, "context deadline exceeded") ||
@@ -367,7 +384,7 @@ func (o *Orchestrator) provisionAndExecute(ctx context.Context, ex *Execution) {
 	oc := o.newAgent(sandboxPassword)
 	containerAddr := agentAddr(o.manager, containerName)
 
-	if err := oc.WaitForReady(ctx, containerAddr, 90*time.Second); err != nil {
+	if err := o.waitAgentReady(ctx, oc, containerAddr, containerName, ex.TemplateID, 90*time.Second); err != nil {
 		o.handleExecutionError(ex, fmt.Errorf("opencode ready: %w", err))
 		return
 	}
@@ -644,7 +661,7 @@ func (o *Orchestrator) CreateSandboxSession(userID, templateID, title string, pa
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	if err := oc.WaitForReady(ctx, containerAddr, 60*time.Second); err != nil {
+	if err := o.waitAgentReady(ctx, oc, containerAddr, containerName, templateID, 60*time.Second); err != nil {
 		o.manager.StopContainer(containerName)
 		o.store.DeleteSandbox(sandboxID)
 		return "", "", "", fmt.Errorf("opencode ready: %w", err)
@@ -848,11 +865,29 @@ func (o *Orchestrator) runAgentWithGates(ctx context.Context, oc AgentClient, ad
 
 	subCtx, subCancel := context.WithCancel(withActivityHook(ctx, o.activityToucher(ex.ID)))
 	defer subCancel()
+	var narrate func(typ, props string)
 	if o.narrator != nil {
-		if hook := o.narrator(ex.ID); hook != nil {
-			subCtx = withEventHook(subCtx, hook)
-		}
+		narrate = o.narrator(ex.ID)
 	}
+	// A session.error ends the turn: OpenCode reports some failures (an
+	// unknown model, a provider error) only as this event, after
+	// prompt_async has accepted the prompt, and then never goes idle with
+	// a reply. Without this the turn waits forever.
+	turnErrCh := make(chan *AgentTurnError, 1)
+	subCtx = withEventHook(subCtx, func(typ, props string) {
+		if narrate != nil {
+			narrate(typ, props)
+		}
+		if typ != "session.error" {
+			return
+		}
+		if te := sessionErrorFor(props, sessionID); te != nil {
+			select {
+			case turnErrCh <- te:
+			default:
+			}
+		}
+	})
 
 	// SubscribeEvents blocks on client.Do until the server sends its first SSE byte,
 	// which only happens after agent activity starts. Run it concurrently so
@@ -916,6 +951,9 @@ func (o *Orchestrator) runAgentWithGates(ctx context.Context, oc AgentClient, ad
 			if ok {
 				return resp, nil
 			}
+		case te := <-turnErrCh:
+			log.Printf("exec %s: session error: %v", ex.ID[:8], te)
+			return nil, te
 		case gate := <-gateCh:
 			if o.shouldAutoApprove(ex, gate) {
 				if err := oc.RespondPermission(ctx, addr, sessionID, gate.ID, "once"); err != nil {
@@ -1117,7 +1155,8 @@ func (o *Orchestrator) completeExecution(ctx context.Context, ex *Execution, oc 
 		})
 	}
 
-	o.cleanupContainer(ex)
+	// Kept for the template's idle timeout, or removed now.
+	o.releaseContainer(ex)
 }
 
 // approvedResumeMessage is sent to the agent after the operator approves a gate.
@@ -1216,6 +1255,7 @@ func (o *Orchestrator) resumeCompletedWorkstreamAgent(ctx context.Context, ex *E
 	o.answerWaits.Store(ex.ID, wait)
 	target, err := o.resume(ctx, ex, message, nil)
 	if err != nil {
+		// The caller (wake) puts its events back and retries.
 		o.answerWaits.Delete(ex.ID)
 		if rerr := o.transition(ex, StateCompleted, "wake failed: "+err.Error(), nil); rerr != nil {
 			log.Printf("exec %s: settle after failed wake: %v", ex.ID[:8], rerr)
@@ -1246,6 +1286,12 @@ func (o *Orchestrator) resume(ctx context.Context, ex *Execution, message string
 		}
 		// Expired — stop the dangling container and fall through.
 		o.manager.StopContainer(pr.containerName)
+	}
+
+	// A container kept idle after the last turn (sb- or sc-) still holds the
+	// session, the working tree and the caches: send the message into it.
+	if sb, name, ok := o.idleContainer(ex); ok {
+		return toTarget(o.continueInIdle(ex, message, relayReady, sb, name))
 	}
 
 	// Prefer restore over live-container: if session was preserved the execution is
@@ -1314,161 +1360,116 @@ func (o *Orchestrator) persistConversation(ex *Execution) error {
 }
 
 func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, message string, relayReady <-chan struct{}) (string, string, string, error) {
-	sandboxPassword := uuid.New().String()
-	containerName := "sc-" + ex.ID
-
-	tmpl := o.templates.Get(ex.TemplateID)
-	var dataSources []string
-	if tmpl != nil {
-		dataSources = tmpl.DataSources
-	}
-
-	containerID, containerIP, err := o.manager.CreateContainerSuspended(containerName, sandboxPassword, ex.ID, ex.TemplateID, dataSources)
+	c, err := o.restoreContainer(ctx, ex, nil)
 	if err != nil {
-		return "", "", "", fmt.Errorf("create continuation container: %w", err)
-	}
-	_ = containerID
-
-	if err := o.manager.RestoreSession(ctx, ex, containerName, o.cfg.DataRoot); err != nil {
-		o.manager.StopContainer(containerName)
-		return "", "", "", fmt.Errorf("restore session: %w", err)
-	}
-
-	if err := o.manager.SetupEnvironment(ctx, containerName, o.store.GetExecutionAgentConfig(ex.ID)); err != nil {
-		o.manager.StopContainer(containerName)
-		return "", "", "", fmt.Errorf("setup env: %w", err)
-	}
-
-	if err := o.manager.StartAgent(ctx, containerName); err != nil {
-		o.manager.StopContainer(containerName)
 		return "", "", "", err
-	}
-
-	oc := o.newAgent(sandboxPassword)
-	containerAddr := agentAddr(o.manager, containerName)
-	if err := oc.WaitForReady(ctx, containerAddr, 60*time.Second); err != nil {
-		o.manager.StopContainer(containerName)
-		return "", "", "", fmt.Errorf("opencode ready: %w", err)
 	}
 
 	// Create a fresh session rather than resuming ex.SessionID.
 	// Resuming the old session causes OpenCode to treat the original user message
 	// as still-pending and re-execute the entire original task before answering
 	// the follow-up. A new session with injected conversation summary is reliable.
-	sessionID, err := oc.CreateSession(ctx, containerAddr, "continue-"+ex.ID)
-	if err != nil {
-		o.manager.StopContainer(containerName)
+	if c.sessionID, err = c.oc.CreateSession(ctx, c.addr, "continue-"+ex.ID); err != nil {
+		o.dropTurnContainer(ex, c)
 		return "", "", "", fmt.Errorf("create session: %w", err)
 	}
+	if c.sandboxID == "" {
+		if c.sandboxID, err = o.saveContinuationSandbox(ex, c); err != nil {
+			o.manager.StopContainer(c.name)
+			return "", "", "", err
+		}
+	}
+	go o.runResumedTurn(ex, message, o.continuationPrompt(ex, message), relayReady, c)
 
-	sandboxID := uuid.New().String()[:8]
+	return c.addr, c.password, c.sessionID, nil
+}
+
+// restoreContainer starts the sc- container a restored turn runs in and returns
+// it with OpenCode serving and no session yet. progress, when set, is told as
+// each step ("provisioning", "restoring", "starting") starts and ends.
+//
+// The sandbox image waits suspended while the preserved session is copied in,
+// then OpenCode is started in it. A runner image's entrypoint starts the agent
+// itself (bootstrap, clone, setup, OpenCode), as for the first turn, so its
+// container is created running and its sandbox row is saved at once: the
+// entrypoint's apt and git traffic goes through the egress and git proxies,
+// which know a container only by that row. The session is not copied into it;
+// the resumed turn gets the conversation in its prompt, as every restore does.
+func (o *Orchestrator) restoreContainer(ctx context.Context, ex *Execution, progress func(step string, done bool)) (turnContainer, error) {
+	if progress == nil {
+		progress = func(string, bool) {}
+	}
+	c := turnContainer{name: "sc-" + ex.ID, password: uuid.New().String()}
+	var dataSources []string
+	if t := o.templates.Get(ex.TemplateID); t != nil {
+		dataSources = t.DataSources
+	}
+	selfStart := o.manager.SelfStarting(ex.ID, ex.TemplateID)
+	create := o.manager.CreateContainerSuspended
+	if selfStart {
+		create = o.manager.CreateContainer
+	}
+	progress("provisioning", false)
+	_, ip, err := create(c.name, c.password, ex.ID, ex.TemplateID, dataSources)
+	if err != nil {
+		return turnContainer{}, fmt.Errorf("create continuation container: %w", err)
+	}
+	c.ip = ip
+	fail := func(err error) (turnContainer, error) {
+		o.dropTurnContainer(ex, c)
+		return turnContainer{}, err
+	}
+	if selfStart {
+		if c.sandboxID, err = o.saveContinuationSandbox(ex, c); err != nil {
+			return fail(err)
+		}
+	}
+	progress("provisioning", true)
+
+	progress("restoring", false)
+	if !selfStart {
+		if err := o.manager.RestoreSession(ctx, ex, c.name, o.cfg.DataRoot); err != nil {
+			return fail(fmt.Errorf("restore session: %w", err))
+		}
+		if err := o.manager.SetupEnvironment(ctx, c.name, o.store.GetExecutionAgentConfig(ex.ID)); err != nil {
+			return fail(fmt.Errorf("setup env: %w", err))
+		}
+	}
+	progress("restoring", true)
+
+	progress("starting", false)
+	if !selfStart {
+		if err := o.manager.StartAgent(ctx, c.name); err != nil {
+			return fail(err)
+		}
+	}
+	c.oc = o.newAgent(c.password)
+	c.addr = agentAddr(o.manager, c.name)
+	if err := o.waitAgentReady(ctx, c.oc, c.addr, c.name, ex.TemplateID, 60*time.Second); err != nil {
+		return fail(fmt.Errorf("opencode ready: %w", err))
+	}
+	progress("starting", true)
+	return c, nil
+}
+
+// saveContinuationSandbox saves the sandbox row of ex's sc- container c.
+func (o *Orchestrator) saveContinuationSandbox(ex *Execution, c turnContainer) (string, error) {
 	sb := &Sandbox{
-		ID:          sandboxID,
+		ID:          uuid.New().String()[:8],
 		UserID:      ex.UserID,
 		Subdomain:   "scx-" + ex.ID[:8],
-		ContainerID: containerName,
-		ContainerIP: containerIP,
+		ContainerID: c.name,
+		ContainerIP: c.ip,
 		TemplateID:  ex.TemplateID,
-		Password:    sandboxPassword,
+		Password:    c.password,
 		Status:      "running",
 		LastActive:  o.now(),
 		CreatedAt:   o.now(),
 	}
 	if err := o.store.CreateSandbox(sb); err != nil {
-		o.manager.StopContainer(containerName)
-		return "", "", "", fmt.Errorf("save continuation sandbox: %w", err)
+		return "", fmt.Errorf("save continuation sandbox: %w", err)
 	}
-
-	fullPrompt := o.continuationPrompt(ex, message)
-
-	go func() {
-		defer o.notifyResumeDone(ex.ID)
-		if relayReady != nil {
-			<-relayReady
-		}
-		bgCtx := context.Background()
-		var resp json.RawMessage
-		var err error
-		if o.store.ExecutionWorkstreamID(ex.ID) != "" {
-			// Workstream agents resume like a first turn: prompt_async (no
-			// 5 minute request cap) and a subscription for permission gates.
-			resp, err = o.runAgentWithGates(bgCtx, oc, containerAddr, sessionID, fullPrompt, ex)
-			var gateErr *GateError
-			if errors.As(err, &gateErr) {
-				if ex.State == StateExecuting {
-					// Park in awaiting_approval with the container left up.
-					// Approving the gate replies to this container and
-					// continues the turn; record where it lives.
-					ex.SandboxID, ex.SessionID = sandboxID, sessionID
-					o.handlePermissionGate(ex, gateErr.Gate)
-					return
-				}
-				// A woken lead stays completed, so there is no state to park
-				// in. Refuse the request so the agent does not hang.
-				if rerr := oc.RespondPermission(bgCtx, containerAddr, sessionID, gateErr.Gate.ID, "reject"); rerr != nil {
-					log.Printf("continue %s: reject gate: %v", ex.ID[:8], rerr)
-				}
-				err = fmt.Errorf("permission gate (%s) on a resumed %s turn is not supported", gateErr.Gate.ToolType, ex.State)
-			}
-		} else {
-			resp, err = oc.SendMessage(bgCtx, containerAddr, sessionID, fullPrompt)
-		}
-		if err != nil {
-			log.Printf("continue %s: send message: %v", ex.ID[:8], err)
-			o.noteResumeErr(ex.ID, err)
-			o.manager.StopContainer(containerName)
-			if o.chatRelay != nil {
-				o.chatRelay.SendToBrowser(ex.ID, ChatClientEvent{
-					Type:    "execution_error",
-					Payload: map[string]interface{}{"error": err.Error()},
-				})
-			}
-			return
-		}
-		newOutput, newChatLog := o.collectOutput(bgCtx, oc, containerAddr, sessionID, resp, nil)
-		_ = newOutput
-		if len(newChatLog) > 0 {
-			var existing []ChatMessage
-			if len(ex.ChatLog) > 0 {
-				json.Unmarshal(ex.ChatLog, &existing)
-			}
-			var fresh []ChatMessage
-			if err := json.Unmarshal(newChatLog, &fresh); err == nil {
-				for i, m := range fresh {
-					if i == 0 && m.Role == "user" {
-						fresh[i].Content = message
-					}
-				}
-				existing = append(existing, fresh...)
-				if b, err := json.Marshal(existing); err == nil {
-					ex.ChatLog = b
-				}
-			}
-		}
-		// Clear stale Conversation so buildChatResponse uses the updated ChatLog.
-		ex.Conversation = nil
-		if err := o.persistConversation(ex); err != nil {
-			log.Printf("continue %s: persist conversation: %v", ex.ID[:8], err)
-		}
-		// Tell the browser to re-render the conversation from DB so the user's
-		// question and the response show correctly (local appendUserMessage can be lost).
-		if o.chatRelay != nil {
-			o.chatRelay.SendToBrowser(ex.ID, ChatClientEvent{
-				Type:    "conversation_updated",
-				Payload: map[string]interface{}{},
-			})
-		}
-		if err := o.manager.PreserveSession(bgCtx, ex, containerName, o.cfg.DataRoot); err != nil {
-			log.Printf("continue %s: re-preserve session: %v", ex.ID[:8], err)
-		} else if ex.SessionPath != "" {
-			if err := o.store.UpdateSessionPath(ex.ID, ex.SessionPath); err != nil {
-				log.Printf("continue %s: update session path: %v", ex.ID[:8], err)
-			}
-		}
-		o.manager.StopContainer(containerName)
-	}()
-
-	return containerAddr, sandboxPassword, sessionID, nil
+	return sb.ID, nil
 }
 
 // PreRestoreExecution provisions an sc- container and restores the session files
@@ -1490,39 +1491,8 @@ func (o *Orchestrator) PreRestoreExecution(ex *Execution) {
 
 	emit("restore_start", map[string]interface{}{})
 
-	sandboxPassword := uuid.New().String()
-	containerName := "sc-" + ex.ID
-
 	// Remove any leftover container from a previous restore attempt.
-	o.manager.StopContainer(containerName)
-
-	tmpl := o.templates.Get(ex.TemplateID)
-	var dataSources []string
-	if tmpl != nil {
-		dataSources = tmpl.DataSources
-	}
-
-	emit("restore_step", map[string]interface{}{"step": "provisioning", "done": false, "message": "Provisioning sandbox"})
-
-	_, _, err := o.manager.CreateContainerSuspended(containerName, sandboxPassword, ex.ID, ex.TemplateID, dataSources)
-	if err != nil {
-		fail("Failed to provision sandbox", err)
-		return
-	}
-	emit("restore_step", map[string]interface{}{"step": "provisioning", "done": true})
-
-	emit("restore_step", map[string]interface{}{"step": "restoring", "done": false, "message": "Restoring session files"})
-
-	if err := o.manager.RestoreSession(ctx, ex, containerName, o.cfg.DataRoot); err != nil {
-		o.manager.StopContainer(containerName)
-		fail("Failed to restore session", err)
-		return
-	}
-	if err := o.manager.SetupEnvironment(ctx, containerName, o.store.GetExecutionAgentConfig(ex.ID)); err != nil {
-		o.manager.StopContainer(containerName)
-		fail("Failed to configure environment", err)
-		return
-	}
+	o.manager.StopContainer("sc-" + ex.ID)
 
 	var msgCount int
 	var chatLog []ChatMessage
@@ -1531,30 +1501,32 @@ func (o *Orchestrator) PreRestoreExecution(ex *Execution) {
 			msgCount = len(chatLog)
 		}
 	}
-	emit("restore_step", map[string]interface{}{"step": "restoring", "done": true, "count": msgCount})
-
-	emit("restore_step", map[string]interface{}{"step": "starting", "done": false, "message": "Starting AI runtime"})
-
-	if err := o.manager.StartAgent(ctx, containerName); err != nil {
-		o.manager.StopContainer(containerName)
-		fail("Failed to start AI runtime", err)
+	steps := map[string]string{"provisioning": "Provisioning sandbox", "restoring": "Restoring session files", "starting": "Starting AI runtime"}
+	failed := map[string]string{"provisioning": "Failed to provision sandbox", "restoring": "Failed to restore session", "starting": "AI runtime failed to start"}
+	current := ""
+	c, err := o.restoreContainer(ctx, ex, func(step string, done bool) {
+		current = step
+		switch {
+		case !done:
+			emit("restore_step", map[string]interface{}{"step": step, "done": false, "message": steps[step]})
+		case step == "restoring":
+			emit("restore_step", map[string]interface{}{"step": step, "done": true, "count": msgCount})
+		default:
+			emit("restore_step", map[string]interface{}{"step": step, "done": true})
+		}
+	})
+	if err != nil {
+		fail(failed[current], err)
 		return
 	}
-
-	oc := o.newAgent(sandboxPassword)
-	containerAddr := agentAddr(o.manager, containerName)
-	if err := oc.WaitForReady(ctx, containerAddr, 60*time.Second); err != nil {
-		o.manager.StopContainer(containerName)
-		fail("AI runtime failed to start", err)
-		return
-	}
-
-	emit("restore_step", map[string]interface{}{"step": "starting", "done": true})
+	containerName, containerAddr, containerIP, sandboxPassword, oc := c.name, c.addr, c.ip, c.password, c.oc
 
 	o.pendingRestores.Store(ex.ID, &pendingRestore{
 		containerName: containerName,
 		containerAddr: containerAddr,
+		containerIP:   containerIP,
 		password:      sandboxPassword,
+		sandboxID:     c.sandboxID,
 		oc:            oc,
 		expiresAt:     o.clock.Now().Add(10 * time.Minute),
 	})
@@ -1576,66 +1548,11 @@ func (o *Orchestrator) continueWithPending(ctx context.Context, ex *Execution, m
 		return "", "", "", fmt.Errorf("create continuation session: %w", err)
 	}
 
-	fullPrompt := o.continuationPrompt(ex, message)
-
-	go func() {
-		defer o.notifyResumeDone(ex.ID)
-		if relayReady != nil {
-			<-relayReady
-		}
-		bgCtx := context.Background()
-		resp, err := oc.SendMessage(bgCtx, containerAddr, sessionID, fullPrompt)
-		if err != nil {
-			log.Printf("pending-continue %s: send message: %v", ex.ID[:8], err)
-			o.noteResumeErr(ex.ID, err)
-			o.manager.StopContainer(containerName)
-			if o.chatRelay != nil {
-				o.chatRelay.SendToBrowser(ex.ID, ChatClientEvent{
-					Type:    "execution_error",
-					Payload: map[string]interface{}{"error": err.Error()},
-				})
-			}
-			return
-		}
-		newOutput, newChatLog := o.collectOutput(bgCtx, oc, containerAddr, sessionID, resp, nil)
-		_ = newOutput
-		if len(newChatLog) > 0 {
-			var existing []ChatMessage
-			if len(ex.ChatLog) > 0 {
-				json.Unmarshal(ex.ChatLog, &existing)
-			}
-			var fresh []ChatMessage
-			if err := json.Unmarshal(newChatLog, &fresh); err == nil {
-				for i, m := range fresh {
-					if i == 0 && m.Role == "user" {
-						fresh[i].Content = message
-					}
-				}
-				existing = append(existing, fresh...)
-				if b, err := json.Marshal(existing); err == nil {
-					ex.ChatLog = b
-				}
-			}
-		}
-		ex.Conversation = nil // cleared so buildChatResponse uses updated ChatLog
-		if err := o.persistConversation(ex); err != nil {
-			log.Printf("pending-continue %s: persist: %v", ex.ID[:8], err)
-		}
-		if o.chatRelay != nil {
-			o.chatRelay.SendToBrowser(ex.ID, ChatClientEvent{
-				Type:    "conversation_updated",
-				Payload: map[string]interface{}{},
-			})
-		}
-		if err := o.manager.PreserveSession(bgCtx, ex, containerName, o.cfg.DataRoot); err != nil {
-			log.Printf("pending-continue %s: re-preserve: %v", ex.ID[:8], err)
-		} else if ex.SessionPath != "" {
-			if err := o.store.UpdateSessionPath(ex.ID, ex.SessionPath); err != nil {
-				log.Printf("pending-continue %s: update session path: %v", ex.ID[:8], err)
-			}
-		}
-		o.manager.StopContainer(containerName)
-	}()
+	c := turnContainer{
+		name: containerName, addr: containerAddr, ip: pr.containerIP, password: pr.password,
+		sandboxID: pr.sandboxID, sessionID: sessionID, oc: oc,
+	}
+	go o.runResumedTurn(ex, message, o.continuationPrompt(ex, message), relayReady, c)
 
 	return containerAddr, pr.password, sessionID, nil
 }
@@ -1761,7 +1678,7 @@ func (o *Orchestrator) continueWithReplay(ctx context.Context, ex *Execution, me
 
 	oc := o.newAgent(sandboxPassword)
 	containerAddr := agentAddr(o.manager, containerName)
-	if err := oc.WaitForReady(ctx, containerAddr, 60*time.Second); err != nil {
+	if err := o.waitAgentReady(ctx, oc, containerAddr, containerName, ex.TemplateID, 60*time.Second); err != nil {
 		o.manager.StopContainer(containerName)
 		return "", "", "", fmt.Errorf("opencode ready: %w", err)
 	}
@@ -1844,4 +1761,48 @@ func (o *Orchestrator) continueWithReplay(ctx context.Context, ex *Execution, me
 	}()
 
 	return containerAddr, sandboxPassword, sessionID, nil
+}
+
+// setupBudget is how long a runner's setup commands may take before the
+// agent must answer.
+const setupBudget = 20 * time.Minute
+
+// waitAgentReady waits for OpenCode in a new container. A runner image with
+// setup commands gets setupBudget on top of base, polled in short slices so
+// an entrypoint that exits (42: unusable image, 43: setup failed) fails the
+// wait at once with its message, which is not retried.
+func (o *Orchestrator) waitAgentReady(ctx context.Context, oc AgentClient, addr, containerName, templateID string, base time.Duration) error {
+	var spec *SandboxSpec
+	if t := o.templates.Get(templateID); t != nil {
+		spec = t.Sandbox
+	}
+	exitErr := func() error {
+		if exited, code, logs := o.manager.ContainerExit(containerName); exited {
+			return exitError(code, logs)
+		}
+		return nil
+	}
+	if spec == nil || (spec.Image == "" && len(spec.SetupCommands) == 0 && len(spec.BootstrapCommands) == 0) {
+		err := oc.WaitForReady(ctx, addr, base)
+		if err != nil {
+			if e := exitErr(); e != nil {
+				return e
+			}
+		}
+		return err
+	}
+	deadline := time.Now().Add(base + setupBudget)
+	for {
+		slice := min(10*time.Second, time.Until(deadline))
+		err := oc.WaitForReady(ctx, addr, slice)
+		if err == nil {
+			return nil
+		}
+		if e := exitErr(); e != nil {
+			return e
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			return err
+		}
+	}
 }

@@ -212,6 +212,15 @@ func (s *Store) createTables() error {
 		}
 	}
 
+	s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('sandboxes') WHERE name='idle_until'").Scan(&count)
+	if count == 0 {
+		// Set when a turn ends and the container is kept for the template's
+		// idle timeout; '' while in use or when it is not kept.
+		if _, err := s.db.Exec("ALTER TABLE sandboxes ADD COLUMN idle_until TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("add idle_until column: %w", err)
+		}
+	}
+
 	s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('executions') WHERE name='permission_id'").Scan(&count)
 	if count == 0 {
 		if _, err := s.db.Exec("ALTER TABLE executions ADD COLUMN permission_id TEXT DEFAULT ''"); err != nil {

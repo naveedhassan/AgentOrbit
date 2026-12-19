@@ -45,32 +45,46 @@ var (
 )
 
 type Workstream struct {
-	ID              string    `json:"id"`
-	UserID          string    `json:"user_id,omitempty"`
-	Title           string    `json:"title"`
-	RepoURL         string    `json:"repo_url,omitempty"`
-	Goal            string    `json:"goal,omitempty"`
-	LeadExecutionID string    `json:"lead_execution_id,omitempty"`
-	LeadSessionRef  string    `json:"lead_session_ref,omitempty"`
-	WorkerCap       int       `json:"worker_cap"`
-	State           string    `json:"state"`
-	Pinned          bool      `json:"pinned"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID              string `json:"id"`
+	UserID          string `json:"user_id,omitempty"`
+	Title           string `json:"title"`
+	RepoURL         string `json:"repo_url,omitempty"`
+	Goal            string `json:"goal,omitempty"`
+	LeadExecutionID string `json:"lead_execution_id,omitempty"`
+	LeadSessionRef  string `json:"lead_session_ref,omitempty"`
+	WorkerCap       int    `json:"worker_cap"`
+	State           string `json:"state"`
+	Pinned          bool   `json:"pinned"`
+	// FactoryVersionID pins the factory version the workstream was created
+	// with ("" for a workstream that runs the legacy lead/worker templates).
+	FactoryVersionID string    `json:"factory_version_id,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 type Task struct {
-	ID               string    `json:"id"` // TASK-n, unique within the workstream
-	WorkstreamID     string    `json:"workstream_id"`
-	Title            string    `json:"title"`
-	Notes            string    `json:"notes"`
-	Status           string    `json:"status"`
-	OwnerExecutionID string    `json:"owner_execution_id,omitempty"`
-	PRURL            string    `json:"pr_url,omitempty"`
-	DependsOn        []string  `json:"depends_on"` // task ids that must be done before a worker starts
-	SortOrder        int       `json:"sort_order"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	ID               string   `json:"id"` // TASK-n, unique within the workstream
+	WorkstreamID     string   `json:"workstream_id"`
+	Title            string   `json:"title"`
+	Notes            string   `json:"notes"`
+	Status           string   `json:"status"`
+	OwnerExecutionID string   `json:"owner_execution_id,omitempty"`
+	PRURL            string   `json:"pr_url,omitempty"`
+	DependsOn        []string `json:"depends_on"`       // task ids that must be done before a worker starts
+	Worker           string   `json:"worker,omitempty"` // factory worker that runs (or last ran) the task
+	// Blueprint state ("" / empty without a blueprint): the qualified stage
+	// the task is in, the outputs recorded when each stage was left, and the
+	// human gates by name: the last answer of each gate the task met, null
+	// while a gate of the current stage is open (gates reopen on entry).
+	Stage        string             `json:"stage,omitempty"`
+	StageOutputs map[string]string  `json:"stage_outputs,omitempty"`
+	GateAnswers  map[string]*string `json:"gate_answers,omitempty"`
+	// OpenGates (not stored) is filled for API readers: the current stage's
+	// gates that wait for the user.
+	OpenGates []string  `json:"open_gates,omitempty"`
+	SortOrder int       `json:"sort_order"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // WorkstreamEvent is a row of the lead's inbox.
@@ -160,6 +174,7 @@ func (s *Store) migrateWorkstreams() error {
 	}
 	for _, col := range []string{
 		"settings TEXT NOT NULL DEFAULT '{}'", "pinned INTEGER NOT NULL DEFAULT 0",
+		"factory_version_id TEXT NOT NULL DEFAULT ''",
 	} {
 		name := strings.Fields(col)[0]
 		var count int
@@ -170,8 +185,18 @@ func (s *Store) migrateWorkstreams() error {
 			}
 		}
 	}
+	var turnCols int
+	s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('events') WHERE name='delivered_turn'").Scan(&turnCols)
+	if turnCols == 0 {
+		if _, err := s.db.Exec("ALTER TABLE events ADD COLUMN delivered_turn TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("add events.delivered_turn column: %w", err)
+		}
+	}
 	for _, col := range []string{
 		"depends_on TEXT NOT NULL DEFAULT '[]'", "sort_order INTEGER NOT NULL DEFAULT 0",
+		"worker TEXT NOT NULL DEFAULT ''",
+		"stage TEXT NOT NULL DEFAULT ''", "stage_outputs TEXT NOT NULL DEFAULT '{}'",
+		"gate_answers TEXT NOT NULL DEFAULT '{}'",
 	} {
 		name := strings.Fields(col)[0]
 		var count int
@@ -207,22 +232,22 @@ func (s *Store) CreateWorkstream(ws *Workstream) error {
 		userID = ws.UserID
 	}
 	_, err := s.db.Exec(
-		`INSERT INTO workstreams (id, user_id, title, repo_url, goal, lead_execution_id, lead_session_ref, worker_cap, state, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ws.ID, userID, ws.Title, ws.RepoURL, ws.Goal, ws.LeadExecutionID, ws.LeadSessionRef, ws.WorkerCap, ws.State,
+		`INSERT INTO workstreams (id, user_id, title, repo_url, goal, lead_execution_id, lead_session_ref, worker_cap, state, factory_version_id, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ws.ID, userID, ws.Title, ws.RepoURL, ws.Goal, ws.LeadExecutionID, ws.LeadSessionRef, ws.WorkerCap, ws.State, ws.FactoryVersionID,
 		ws.CreatedAt.Format(timeFormat), ws.UpdatedAt.Format(timeFormat),
 	)
 	return err
 }
 
-const workstreamCols = `id, COALESCE(user_id,''), title, repo_url, goal, lead_execution_id, lead_session_ref, worker_cap, state, pinned, created_at, updated_at`
+const workstreamCols = `id, COALESCE(user_id,''), title, repo_url, goal, lead_execution_id, lead_session_ref, worker_cap, state, pinned, factory_version_id, created_at, updated_at`
 
 func scanWorkstream(sc interface{ Scan(...any) error }) (*Workstream, error) {
 	ws := &Workstream{}
 	var created, updated string
 	var pinned int
 	if err := sc.Scan(&ws.ID, &ws.UserID, &ws.Title, &ws.RepoURL, &ws.Goal, &ws.LeadExecutionID,
-		&ws.LeadSessionRef, &ws.WorkerCap, &ws.State, &pinned, &created, &updated); err != nil {
+		&ws.LeadSessionRef, &ws.WorkerCap, &ws.State, &pinned, &ws.FactoryVersionID, &created, &updated); err != nil {
 		return nil, err
 	}
 	ws.Pinned = pinned != 0
@@ -312,13 +337,20 @@ func (s *Store) CreateTask(wsID, title, notes string) (*Task, error) {
 	return t, tx.Commit()
 }
 
-const taskCols = `id, workstream_id, title, notes, status, owner_execution_id, pr_url, depends_on, sort_order, created_at, updated_at`
+const taskCols = `id, workstream_id, title, notes, status, owner_execution_id, pr_url, depends_on, sort_order, worker, stage, stage_outputs, gate_answers, created_at, updated_at`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	t := &Task{}
-	var created, updated, deps string
-	if err := sc.Scan(&t.ID, &t.WorkstreamID, &t.Title, &t.Notes, &t.Status, &t.OwnerExecutionID, &t.PRURL, &deps, &t.SortOrder, &created, &updated); err != nil {
+	var created, updated, deps, outputs, gates string
+	if err := sc.Scan(&t.ID, &t.WorkstreamID, &t.Title, &t.Notes, &t.Status, &t.OwnerExecutionID, &t.PRURL, &deps, &t.SortOrder, &t.Worker,
+		&t.Stage, &outputs, &gates, &created, &updated); err != nil {
 		return nil, err
+	}
+	if outputs != "" && outputs != "{}" {
+		_ = json.Unmarshal([]byte(outputs), &t.StageOutputs)
+	}
+	if gates != "" && gates != "{}" {
+		_ = json.Unmarshal([]byte(gates), &t.GateAnswers)
 	}
 	t.DependsOn = []string{}
 	if deps != "" {
@@ -362,10 +394,42 @@ func (s *Store) ListTasks(wsID string) ([]*Task, error) {
 func (s *Store) SaveTask(t *Task) error {
 	t.UpdatedAt = now()
 	_, err := s.db.Exec(
-		`UPDATE tasks SET title = ?, notes = ?, status = ?, owner_execution_id = ?, pr_url = ?, depends_on = ?, sort_order = ?, updated_at = ?
+		`UPDATE tasks SET title = ?, notes = ?, status = ?, owner_execution_id = ?, pr_url = ?, depends_on = ?, sort_order = ?, worker = ?,
+		        stage = ?, stage_outputs = ?, gate_answers = ?, updated_at = ?
 		 WHERE workstream_id = ? AND id = ?`,
-		t.Title, t.Notes, t.Status, t.OwnerExecutionID, t.PRURL, depsJSON(t.DependsOn), t.SortOrder, t.UpdatedAt.Format(timeFormat), t.WorkstreamID, t.ID)
+		t.Title, t.Notes, t.Status, t.OwnerExecutionID, t.PRURL, depsJSON(t.DependsOn), t.SortOrder, t.Worker,
+		t.Stage, mapJSON(t.StageOutputs), mapJSON(t.GateAnswers), t.UpdatedAt.Format(timeFormat), t.WorkstreamID, t.ID)
 	return err
+}
+
+// PinUnpinnedWorkstreams pins every workstream without a factory version
+// (created before factories existed) to versionID. Their running executions
+// keep the legacy lead/worker template ids.
+func (s *Store) PinUnpinnedWorkstreams(versionID string) (int64, error) {
+	res, err := s.db.Exec(`UPDATE workstreams SET factory_version_id = ? WHERE factory_version_id = ''`, versionID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ReferencedFactoryVersions lists the factory versions pinned by workstreams
+// that are not archived.
+func (s *Store) ReferencedFactoryVersions() ([]string, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT factory_version_id FROM workstreams WHERE factory_version_id != '' AND state != ?`, WorkstreamArchived)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) DeleteTask(wsID, id string) (bool, error) {
@@ -547,5 +611,17 @@ func depsJSON(d []string) string {
 		return "[]"
 	}
 	b, _ := json.Marshal(d)
+	return string(b)
+}
+
+// mapJSON encodes a task's stage map ("{}" when empty).
+func mapJSON[V any](m map[string]V) string {
+	if len(m) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "{}"
+	}
 	return string(b)
 }

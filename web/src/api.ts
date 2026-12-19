@@ -1,4 +1,4 @@
-import type { Activity, Host, HostInput, HostQueue, HostStatus, AgentInfo, Automation, AutomationInput, AppNotification, FileContent, FileEntry, MergeMethod, PRFull, PRSummary, ReviewEvent, Starter, Task, Waiting, Workstream, WorkstreamSettings, WorkstreamUsage } from './types'
+import type { Activity, Host, HostInput, HostQueue, HostStatus, AgentInfo, Automation, AutomationInput, AppNotification, FileContent, FileEntry, MergeMethod, PRFull, PRSummary, ReviewEvent, FactorySummary, FactoryListItem, FactoryProblem, FactoryVersion, BlueprintGraph, Task, Waiting, Workstream, WorkstreamSettings, WorkstreamUsage } from './types'
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -50,13 +50,47 @@ export const api = {
   },
   workstreams: () => request<Workstream[]>('/api/workstreams'),
   workstream: (id: string) => request<Workstream>(`/api/workstreams/${id}`),
-  createWorkstream: (b: { title: string; repo_url: string; goal: string; starter?: string; autonomy?: string }) =>
+  createWorkstream: (b: { title: string; repo_url: string; goal: string; factory?: string; autonomy?: string }) =>
     request<Workstream>('/api/workstreams', json(b)),
-  starters: () => request<Starter[]>('/api/starters'),
+  factories: () => request<FactorySummary[]>('/api/factories'),
+  // Factory editor. `which` is a version number, 'draft', 'published' or
+  // 'current' (the draft if any, else the published version).
+  factoryList: () => request<FactoryListItem[]>('/api/factories?all=1'),
+  createFactory: (name: string, from?: string) =>
+    request<{ factory: FactoryListItem; version: FactoryVersion }>('/api/factories', json(from ? { name, from } : { name })),
+  factoryVersion: (id: string, which: string) => request<FactoryVersion>(`/api/factories/${id}/versions/${which}`),
+  /** etag null creates the file (If-None-Match: *). A stale etag fails with 409. */
+  saveFactoryFile: (id: string, path: string, content: string, etag: string | null) =>
+    request<{ path: string; etag: string; version: FactoryVersion }>(`/api/factories/${id}/draft/files/${encodePath(path)}`, {
+      method: 'PUT',
+      headers: etag === null ? { 'If-None-Match': '*' } : { 'If-Match': etag },
+      body: content,
+    }),
+  deleteFactoryFile: (id: string, path: string, etag?: string) =>
+    request<{ version: FactoryVersion }>(`/api/factories/${id}/draft/files/${encodePath(path)}`, {
+      method: 'DELETE',
+      headers: etag ? { 'If-Match': etag } : {},
+    }),
+  validateFactory: (id: string) =>
+    request<{ problems: FactoryProblem[]; graph: BlueprintGraph | null }>(`/api/factories/${id}/draft/validate`, { method: 'POST' }),
+  publishFactory: (id: string) => request<FactoryVersion>(`/api/factories/${id}/draft/publish`, { method: 'POST' }),
+  importFactory: (file: File, name?: string) => {
+    const form = new FormData()
+    form.append('file', file)
+    if (name) form.append('name', name)
+    return request<{ factory: FactoryListItem; version: FactoryVersion }>('/api/factories/import', { method: 'POST', body: form })
+  },
+  factoryExportUrl: (id: string, which: string) => `/api/factories/${id}/versions/${which}/export`,
   patchWorkstream: (id: string, b: { title?: string; pinned?: boolean; settings?: Partial<WorkstreamSettings> }) =>
     request<Workstream>(`/api/workstreams/${id}`, patch(b)),
   setState: (id: string, state: 'active' | 'paused' | 'archived') =>
     request<Workstream>(`/api/workstreams/${id}/state`, json({ state })),
+  /** Starts a new lead for a failed workstream, optionally re-pinned to a newer published factory version. */
+  retryLead: (id: string, factoryVersionId?: string) =>
+    request<Workstream>(
+      `/api/workstreams/${id}/retry`,
+      json(factoryVersionId ? { factory_version_id: factoryVersionId } : {}),
+    ),
   sendMessage: (id: string, text: string) =>
     request<{ queued: boolean; answered?: boolean }>(`/api/workstreams/${id}/messages`, json({ text, queue: true })),
   activity: (id: string, limit = 100) => request<Activity[]>(`/api/workstreams/${id}/activity?limit=${limit}`),

@@ -35,15 +35,27 @@ type DockerTransport interface {
 
 // RemoteDockerDeps are the orchestrator-wide settings a remote runtime needs.
 type RemoteDockerDeps struct {
-	Image          string
-	Limits         SandboxLimits
-	LLMBaseURL     string // upstream model base URL (OPENROUTER_BASE_URL)
-	DataRoot       string
-	TemplatesDir   string // copied into /home/agent/.templates on each new sandbox
-	IdentitySecret []byte
-	Tunnel         Tunnel
-	AgentConfigFor func(execID string) AgentConfig
-	LookupSandbox  func(container string) (*Sandbox, error)
+	Image        string
+	Limits       SandboxLimits
+	LLMBaseURL   string // upstream model base URL (OPENROUTER_BASE_URL)
+	DataRoot     string
+	TemplatesDir string // copied into /home/agent/.templates on each new sandbox
+	// FactoryTemplatesDir holds compiled factory templates (fv-*); a new
+	// sandbox gets its own template's directory from here.
+	FactoryTemplatesDir string
+	IdentitySecret      []byte
+	Tunnel              Tunnel
+	AgentConfigFor      func(execID string) AgentConfig
+	LookupSandbox       func(container string) (*Sandbox, error)
+	// WorkspaceFor says which repo a sandbox clones into /workspace.
+	WorkspaceFor func(execID string) WorkspaceSpec
+	// SpecFor is a template's runner (nil = default sandbox); MaxLimits caps
+	// its size; runner images get ToolboxVolume, filled on the host from the
+	// sandbox image at first use; RegistryAuth pulls private images.
+	SpecFor       func(templateID string) *SandboxSpec
+	MaxLimits     SandboxLimits
+	ToolboxVolume string
+	RegistryAuth  RegistryAuth
 }
 
 // RemoteDocker implements ContainerRuntime over the Docker Engine API of a
@@ -55,6 +67,9 @@ type RemoteDocker struct {
 
 	mu    sync.Mutex
 	addrs map[string]string // container -> agent address
+
+	toolboxMu      sync.Mutex
+	toolboxImageID string // the sandbox image the volume was last checked against
 }
 
 func NewRemoteDocker(h *Host, tr DockerTransport, deps RemoteDockerDeps) *RemoteDocker {
@@ -194,6 +209,9 @@ func (d *RemoteDocker) createContainer(ctx context.Context, name, sandboxPasswor
 	if d.deps.AgentConfigFor != nil && execID != "" {
 		env = append(env, agentOverrideEnv(d.deps.AgentConfigFor(execID))...)
 	}
+	if d.deps.WorkspaceFor != nil && execID != "" {
+		env = append(env, d.deps.WorkspaceFor(execID).env(ep.OrchestratorURL)...)
+	}
 	if ep.EgressProxyURL != "" {
 		// The token rides in the proxy URL's password so the egress proxy can
 		// identify the sandbox from Proxy-Authorization.
@@ -205,30 +223,67 @@ func (d *RemoteDocker) createContainer(ctx context.Context, name, sandboxPasswor
 		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
 			env = append(env, k+"="+pu.String())
 		}
+		// The orchestrator (LLM, MCP and git proxies) is reached directly.
 		noProxy := "localhost,127.0.0.1"
+		if ou, err := url.Parse(ep.OrchestratorURL); err == nil && ou.Hostname() != "" {
+			noProxy += "," + ou.Hostname()
+		}
 		env = append(env, "NO_PROXY="+noProxy, "no_proxy="+noProxy)
 	}
 	image := d.deps.Image
 	if d.host.Options.Image != "" {
 		image = d.host.Options.Image
 	}
+	var spec *SandboxSpec
+	if d.deps.SpecFor != nil {
+		spec = d.deps.SpecFor(templateID)
+	}
+	run := resolveSandbox(spec, image, d.deps.Limits, d.deps.MaxLimits, execID != "")
+	env = append(env, run.Env...)
+	if run.Toolbox {
+		if err := d.ensureToolbox(ctx, image); err != nil {
+			return "", "", err
+		}
+	}
+	if run.Image != image || run.RegistrySecret != "" {
+		if err := d.ensureImage(ctx, run.Image, run.RegistrySecret); err != nil {
+			return "", "", err
+		}
+	}
 	hostCfg := map[string]any{
-		"PidsLimit":     d.deps.Limits.PidsLimit,
+		"PidsLimit":     run.Limits.PidsLimit,
 		"RestartPolicy": map[string]any{"Name": "no"},
 		"PortBindings":  map[string]any{agentPort: []map[string]string{{"HostIp": d.host.Options.BindIP, "HostPort": ""}}},
 	}
-	if m := parseMemory(d.deps.Limits.Memory); m > 0 {
+	if execID != "" {
+		// A named volume per execution on this host: it outlives the
+		// container, and resumes are placed on the same host.
+		key := execID
+		if d.deps.WorkspaceFor != nil {
+			key = d.deps.WorkspaceFor(execID).keyFor(execID)
+		}
+		hostCfg["Mounts"] = []map[string]any{{"Type": "volume", "Source": WorkspaceVolumeName(key), "Target": WorkspaceMount}}
+	}
+	if run.Toolbox {
+		mounts, _ := hostCfg["Mounts"].([]map[string]any)
+		hostCfg["Mounts"] = append(mounts, map[string]any{"Type": "volume", "Source": d.toolboxVolume(), "Target": ToolboxMount, "ReadOnly": true})
+	}
+	if m := parseMemory(run.Limits.Memory); m > 0 {
 		hostCfg["Memory"] = m
 	}
-	if c, err := strconv.ParseFloat(d.deps.Limits.CPUs, 64); err == nil && c > 0 {
+	if c, err := strconv.ParseFloat(run.Limits.CPUs, 64); err == nil && c > 0 {
 		hostCfg["NanoCpus"] = int64(c * 1e9)
 	}
 	body := map[string]any{
-		"Image":        image,
+		"Image":        run.Image,
 		"Env":          env,
 		"Labels":       map[string]string{"agentorbit.exec": execID, "agentorbit.host": d.host.ID},
 		"ExposedPorts": map[string]any{agentPort: map[string]any{}},
 		"HostConfig":   hostCfg,
+	}
+	if run.Toolbox {
+		body["User"] = "0"
+		body["Entrypoint"] = []string{toolboxEntrypoint}
 	}
 	if suspended {
 		body["Cmd"] = []string{"sleep", "infinity"}
@@ -252,6 +307,13 @@ func (d *RemoteDocker) createContainer(ctx context.Context, name, sandboxPasswor
 			return "", "", fmt.Errorf("copy templates: %w", err)
 		}
 	}
+	if d.deps.FactoryTemplatesDir != "" && isFactoryTemplate(templateID) {
+		src := filepath.Join(d.deps.FactoryTemplatesDir, templateID)
+		if err := d.CopyIn(ctx, created.Id, src+"/.", "/home/agent/.templates/"+templateID); err != nil {
+			d.ForceRemoveContainer(created.Id)
+			return "", "", fmt.Errorf("copy factory template: %w", err)
+		}
+	}
 	addr, aerr := d.resolveAddr(ctx, created.Id)
 	if aerr == nil {
 		d.mu.Lock()
@@ -263,6 +325,19 @@ func (d *RemoteDocker) createContainer(ctx context.Context, name, sandboxPasswor
 
 func (d *RemoteDocker) CreateContainer(name, pw, execID, templateID string, _ []string) (string, string, error) {
 	return d.createContainer(context.Background(), name, pw, execID, templateID, false)
+}
+
+// SelfStarting reports whether templateID runs a runner image (see ContainerRuntime).
+func (d *RemoteDocker) SelfStarting(execID, templateID string) bool {
+	image := d.deps.Image
+	if d.host.Options.Image != "" {
+		image = d.host.Options.Image
+	}
+	var spec *SandboxSpec
+	if d.deps.SpecFor != nil {
+		spec = d.deps.SpecFor(templateID)
+	}
+	return resolveSandbox(spec, image, d.deps.Limits, d.deps.MaxLimits, execID != "").Toolbox
 }
 
 func (d *RemoteDocker) CreateContainerSuspended(name, pw, execID, templateID string, _ []string) (string, string, error) {
@@ -391,6 +466,140 @@ func (d *RemoteDocker) ForceRemoveContainer(id string) error {
 	return nil
 }
 
+func (d *RemoteDocker) toolboxVolume() string {
+	if d.deps.ToolboxVolume != "" {
+		return d.deps.ToolboxVolume
+	}
+	return "agentorbit_toolbox"
+}
+
+// ensureToolbox brings the host's toolbox volume up to date with its sandbox
+// image: filled when empty, refilled when the image was rebuilt (the volume
+// records the image id it was filled from). It runs once per image id.
+func (d *RemoteDocker) ensureToolbox(ctx context.Context, sandboxImage string) error {
+	vol := d.toolboxVolume()
+	d.toolboxMu.Lock()
+	defer d.toolboxMu.Unlock()
+	// An unknown id (image not inspectable) always runs the fill, which then
+	// refills; creating the fill container reports a missing image.
+	var img struct{ Id string }
+	if ib, st, err := d.jsonCall(ctx, "GET", "/images/"+sandboxImage+"/json", nil, nil, 200, 404); err != nil {
+		return fmt.Errorf("inspect sandbox image: %w", err)
+	} else if st == 200 {
+		json.Unmarshal(ib, &img)
+	}
+	if img.Id != "" && img.Id == d.toolboxImageID {
+		return nil
+	}
+	body := map[string]any{
+		"Image": sandboxImage, "User": "0", "Entrypoint": []string{"sh", "-c"}, "Cmd": []string{toolboxFillScript, "toolbox-fill", img.Id},
+		"HostConfig": map[string]any{"Mounts": []map[string]any{{"Type": "volume", "Source": vol, "Target": "/out"}}},
+	}
+	out, _, err := d.jsonCall(ctx, "POST", "/containers/create", url.Values{"name": {"agentorbit-toolbox-fill"}}, body, 201)
+	if err != nil {
+		return fmt.Errorf("fill toolbox: %w", err)
+	}
+	var created struct{ Id string }
+	json.Unmarshal(out, &created)
+	defer d.jsonCall(context.Background(), "DELETE", "/containers/"+url.PathEscape(created.Id), url.Values{"force": {"1"}}, nil, 204, 404)
+	if _, _, err := d.jsonCall(ctx, "POST", "/containers/"+created.Id+"/start", nil, nil, 204, 304); err != nil {
+		return fmt.Errorf("fill toolbox: %w", err)
+	}
+	wb, _, err := d.jsonCall(ctx, "POST", "/containers/"+created.Id+"/wait", nil, nil, 200)
+	if err != nil {
+		return fmt.Errorf("fill toolbox: %w", err)
+	}
+	var w struct{ StatusCode int }
+	json.Unmarshal(wb, &w)
+	if w.StatusCode != 0 {
+		return fmt.Errorf("fill toolbox volume %s: exit %d", vol, w.StatusCode)
+	}
+	d.toolboxImageID = img.Id
+	return nil
+}
+
+// ensureImage pulls image on the host when it is missing, or always when it
+// needs registry credentials (so a changed tag is picked up).
+func (d *RemoteDocker) ensureImage(ctx context.Context, image, secret string) error {
+	if secret == "" {
+		if _, st, err := d.jsonCall(ctx, "GET", "/images/"+image+"/json", nil, nil, 200, 404); err == nil && st == 200 {
+			return nil
+		}
+	}
+	u := strings.TrimRight(d.tr.BaseURL(), "/") + "/images/create?" + url.Values{"fromImage": {image}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, "POST", u, nil)
+	if err != nil {
+		return err
+	}
+	if secret != "" {
+		if d.deps.RegistryAuth == nil {
+			return fmt.Errorf("registry credential %q: no credential source", secret)
+		}
+		user, pw, err := d.deps.RegistryAuth(secret)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("X-Registry-Auth", registryAuthHeader(user, pw, registryHost(image)))
+	}
+	resp, err := d.tr.Do(req)
+	if err != nil {
+		return fmt.Errorf("pull %s: %w", image, err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("pull %s: status %d: %s", image, resp.StatusCode, dockerMessage(b))
+	}
+	// Errors arrive in the progress stream.
+	dec := json.NewDecoder(bytes.NewReader(b))
+	for {
+		var m struct{ Error string }
+		if dec.Decode(&m) != nil {
+			break
+		}
+		if m.Error != "" {
+			return fmt.Errorf("pull %s: %s", image, m.Error)
+		}
+	}
+	return nil
+}
+
+// ContainerExit reports whether a container has exited, its code and output tail.
+func (d *RemoteDocker) ContainerExit(id string) (bool, int, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	b, st, err := d.jsonCall(ctx, "GET", "/containers/"+url.PathEscape(id)+"/json", nil, nil, 200, 404)
+	if err != nil || st != 200 {
+		return false, 0, ""
+	}
+	var info struct {
+		State struct {
+			Status   string
+			ExitCode int
+		}
+	}
+	json.Unmarshal(b, &info)
+	if info.State.Status != "exited" && info.State.Status != "dead" {
+		return false, 0, ""
+	}
+	_, logs, _ := d.api(ctx, "GET", "/containers/"+url.PathEscape(id)+"/logs", url.Values{"stdout": {"1"}, "stderr": {"1"}, "tail": {"20"}}, nil, "")
+	return true, info.State.ExitCode, string(demux(logs))
+}
+
+// RemoveWorkspace deletes a workspace volume (by key) on this host.
+func (d *RemoteDocker) RemoveWorkspace(key string) error {
+	execID := key
+	if execID == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, _, err := d.jsonCall(ctx, "DELETE", "/volumes/"+url.PathEscape(WorkspaceVolumeName(execID)), url.Values{"force": {"1"}}, nil, 204, 404); err != nil {
+		return fmt.Errorf("docker volume rm: %w", err)
+	}
+	return nil
+}
+
 func (d *RemoteDocker) IsRunning(id string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -495,8 +704,8 @@ func (d *RemoteDocker) Exec(ctx context.Context, id string, cmd []string, opts E
 func (d *RemoteDocker) SetupEnvironment(ctx context.Context, name string, cfg AgentConfig) error {
 	cmd := []string{"env"}
 	cmd = append(cmd, agentOverrideEnv(cfg)...)
-	cmd = append(cmd, "bash", "-c", setupEnvScript+agentOverrideScript)
-	if out, err := d.execRun(ctx, name, cmd, "", false); err != nil {
+	cmd = append(cmd, "bash", "-c", agentExecPrelude+setupEnvScript+agentOverrideScript)
+	if out, err := d.execRun(ctx, name, cmd, AgentUID, false); err != nil {
 		return fmt.Errorf("setup container env: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 	return nil
@@ -504,7 +713,7 @@ func (d *RemoteDocker) SetupEnvironment(ctx context.Context, name string, cfg Ag
 
 // StartAgent launches the OpenCode web server detached.
 func (d *RemoteDocker) StartAgent(ctx context.Context, name string) error {
-	if _, err := d.execRun(ctx, name, []string{"/home/agent/.opencode/bin/opencode", "web"}, "", true); err != nil {
+	if _, err := d.execRun(ctx, name, startAgentCmd, AgentUID, true); err != nil {
 		return fmt.Errorf("start opencode: %w", err)
 	}
 	return nil

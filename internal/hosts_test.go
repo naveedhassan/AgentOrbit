@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
@@ -505,6 +506,14 @@ type fakeDaemon struct {
 	outTar    []byte
 	execOut   string
 	exitCode  int
+	// creates: every container create body, in order; volumes and images
+	// present on the host; pulls: X-Registry-Auth of each image pull.
+	creates []map[string]any
+	volumes map[string]bool
+	images  map[string]bool
+	pulls   []string
+	// imageIDs: image inspect answers {"Id": ...} for these.
+	imageIDs map[string]string
 }
 
 func (d *fakeDaemon) handler() http.Handler {
@@ -516,9 +525,34 @@ func (d *fakeDaemon) handler() http.Handler {
 		switch {
 		case p == "/_ping":
 			w.Write([]byte("OK"))
+		case r.Method == "GET" && strings.HasPrefix(p, "/volumes/"):
+			if d.volumes[strings.TrimPrefix(p, "/volumes/")] {
+				w.Write([]byte(`{}`))
+				return
+			}
+			w.WriteHeader(404)
+			w.Write([]byte(`{"message":"no such volume"}`))
+		case r.Method == "GET" && strings.HasPrefix(p, "/images/") && strings.HasSuffix(p, "/json"):
+			if id, ok := d.imageIDs[strings.TrimSuffix(strings.TrimPrefix(p, "/images/"), "/json")]; ok {
+				w.Write([]byte(`{"Id":"` + id + `"}`))
+				return
+			}
+			if d.images[strings.TrimSuffix(strings.TrimPrefix(p, "/images/"), "/json")] {
+				w.Write([]byte(`{}`))
+				return
+			}
+			w.WriteHeader(404)
+			w.Write([]byte(`{"message":"no such image"}`))
+		case r.Method == "POST" && p == "/images/create":
+			d.pulls = append(d.pulls, r.URL.Query().Get("fromImage")+" auth="+r.Header.Get("X-Registry-Auth"))
+			w.Write([]byte(`{"status":"Pulling"}` + "\n" + `{"status":"Done"}`))
+		case r.Method == "POST" && strings.HasSuffix(p, "/wait"):
+			w.Write([]byte(`{"StatusCode":0}`))
 		case r.Method == "POST" && p == "/containers/create":
+			d.created = nil
 			json.NewDecoder(r.Body).Decode(&d.created)
 			d.created["_name"] = r.URL.Query().Get("name")
+			d.creates = append(d.creates, d.created)
 			d.exists = true
 			w.WriteHeader(201)
 			w.Write([]byte(`{"Id":"cid1"}`))
@@ -808,9 +842,11 @@ func TestScheduleWorkstreamExecutionsStayLocalUnlessAllowed(t *testing.T) {
 	h.setLocalCap(t, 1)
 	w := NewWorkstreamManager(h.store, h.cfg)
 	ws, _ := w.CreateWorkstream("", "ws", "", "")
+	n := 0
 	wsExec := func() *Execution {
+		n++
 		ex := h.newExec(t, "auto", StateQueued)
-		if err := h.store.SetExecutionWorkstream(ex.ID, ws.ID, "worker", "TASK-1"); err != nil {
+		if err := h.store.SetExecutionWorkstream(ex.ID, ws.ID, "worker", fmt.Sprintf("TASK-%d", n)); err != nil {
 			t.Fatal(err)
 		}
 		return ex
@@ -838,5 +874,245 @@ func TestScheduleWorkstreamExecutionsStayLocalUnlessAllowed(t *testing.T) {
 	}
 	if id, ok, _ := h.sched.EnsureFor(b.ID, nil, false, true); !ok || id != "b" {
 		t.Fatalf("allowed workstream exec = %q %v", id, ok)
+	}
+}
+
+func TestRemoteDockerCopiesCompiledFactoryTemplate(t *testing.T) {
+	rd, d, _ := newRemoteDockerForTest(t)
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "fv-12345678-worker"), 0755)
+	os.WriteFile(filepath.Join(dir, "fv-12345678-worker", "AGENTS.md"), []byte("prompt"), 0644)
+	os.MkdirAll(filepath.Join(dir, "fv-12345678-lead"), 0755)
+	os.WriteFile(filepath.Join(dir, "fv-12345678-lead", "AGENTS.md"), []byte("lead prompt"), 0644)
+	rd.deps.FactoryTemplatesDir = dir
+	if _, _, err := rd.CreateContainerSuspended("sb-f", "pw", "f", "fv-12345678-worker", nil); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(d.archiveIn, "\n")
+	if !strings.Contains(joined, "put /home/agent/.templates/fv-12345678-worker AGENTS.md=prompt") {
+		t.Errorf("factory template not copied:\n%s", joined)
+	}
+	if strings.Contains(joined, "lead prompt") {
+		t.Errorf("only the sandbox's own template is copied:\n%s", joined)
+	}
+}
+
+func TestRemoteDockerMountsWorkspaceVolume(t *testing.T) {
+	rd, d, _ := newRemoteDockerForTest(t)
+	rd.deps.WorkspaceFor = func(execID string) WorkspaceSpec {
+		return WorkspaceSpec{RepoPath: "/git-proxy/ws1/o/r", Branch: "ws-ws1/TASK-1", Dir: "/workspace/r", TaskID: "TASK-1"}
+	}
+	if _, _, err := rd.CreateContainerSuspended("sc-abc", "pw", "abc", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+	hc, _ := d.created["HostConfig"].(map[string]any)
+	mounts, _ := json.Marshal(hc["Mounts"])
+	if string(mounts) != `[{"Source":"agentorbit_ws_abc","Target":"/workspace","Type":"volume"}]` {
+		t.Errorf("mounts = %s", mounts)
+	}
+	env := strings.Join(toStrings(d.created["Env"]), "\n")
+	for _, want := range []string{"WORKSPACE_REPO_URL=https://orch.example.net/git-proxy/ws1/o/r", "WORKSPACE_BRANCH=ws-ws1/TASK-1",
+		"NO_PROXY=localhost,127.0.0.1,orch.example.net"} {
+		if !strings.Contains(env, want) {
+			t.Errorf("env missing %q:\n%s", want, env)
+		}
+	}
+	if err := rd.RemoveWorkspace("abc"); err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if last := d.calls[len(d.calls)-1]; last != "DELETE /volumes/agentorbit_ws_abc" {
+		t.Errorf("last call = %q", last)
+	}
+}
+
+func TestRemoteDockerMountsTaskWorkspaceVolume(t *testing.T) {
+	rd, d, _ := newRemoteDockerForTest(t)
+	rd.deps.WorkspaceFor = func(execID string) WorkspaceSpec {
+		return WorkspaceSpec{Key: TaskWorkspaceKey("ws1", "TASK-1"), TaskID: "TASK-1"}
+	}
+	if _, _, err := rd.CreateContainerSuspended("sc-abc", "pw", "abc", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+	hc, _ := d.created["HostConfig"].(map[string]any)
+	mounts, _ := json.Marshal(hc["Mounts"])
+	if string(mounts) != `[{"Source":"agentorbit_ws_task-ws1-TASK-1","Target":"/workspace","Type":"volume"}]` {
+		t.Errorf("mounts = %s", mounts)
+	}
+}
+
+func TestRemoteDockerRunsRunnerImageWithToolbox(t *testing.T) {
+	rd, d, _ := newRemoteDockerForTest(t)
+	rd.deps.ToolboxVolume = "agentorbit_toolbox"
+	rd.deps.MaxLimits = SandboxLimits{CPUs: "4", Memory: "8g"}
+	rd.deps.SpecFor = func(string) *SandboxSpec {
+		return &SandboxSpec{Image: "ghcr.io/acme/py:3.12-bookworm", RegistrySecret: "GHCR", CPUs: "16", Memory: "2g",
+			SetupCommands: []string{"pip install -r requirements.txt"}}
+	}
+	rd.deps.RegistryAuth = func(secret string) (string, string, error) { return "bot", "s3cret", nil }
+	if _, _, err := rd.CreateContainer("sb-r", "pw", "r", "fv-1-coder", nil); err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// First the toolbox volume is filled from the host's sandbox image.
+	if len(d.creates) != 2 {
+		t.Fatalf("creates = %d, want toolbox fill + sandbox", len(d.creates))
+	}
+	fill := d.creates[0]
+	if fill["Image"] != "sandbox:latest" || fill["_name"] != "agentorbit-toolbox-fill" {
+		t.Errorf("fill container = %v", fill)
+	}
+	// The private image is pulled with its credential.
+	if len(d.pulls) != 1 || !strings.HasPrefix(d.pulls[0], "ghcr.io/acme/py:3.12-bookworm auth=") {
+		t.Fatalf("pulls = %v", d.pulls)
+	}
+	auth, _ := base64.URLEncoding.DecodeString(strings.SplitN(d.pulls[0], "auth=", 2)[1])
+	if !strings.Contains(string(auth), `"serveraddress":"ghcr.io"`) || !strings.Contains(string(auth), `"password":"s3cret"`) {
+		t.Errorf("registry auth = %s", auth)
+	}
+	c := d.creates[1]
+	if c["Image"] != "ghcr.io/acme/py:3.12-bookworm" || c["User"] != "0" {
+		t.Errorf("image/user = %v %v", c["Image"], c["User"])
+	}
+	if ep := toStrings(c["Entrypoint"]); len(ep) != 1 || ep[0] != "/opt/agentorbit/entrypoint.sh" {
+		t.Errorf("entrypoint = %v", ep)
+	}
+	hc := c["HostConfig"].(map[string]any)
+	mounts, _ := json.Marshal(hc["Mounts"])
+	if !strings.Contains(string(mounts), `{"ReadOnly":true,"Source":"agentorbit_toolbox","Target":"/opt/agentorbit","Type":"volume"}`) {
+		t.Errorf("mounts = %s", mounts)
+	}
+	if hc["NanoCpus"].(float64) != 4e9 || hc["Memory"].(float64) != 2<<30 {
+		t.Errorf("limits = %v cpus, %v memory (want cpus capped at 4)", hc["NanoCpus"], hc["Memory"])
+	}
+	env := strings.Join(toStrings(c["Env"]), "\n")
+	for _, want := range []string{`SETUP_COMMANDS=["pip install -r requirements.txt"]`, "PIP_CACHE_DIR=/workspace/.cache/pip"} {
+		if !strings.Contains(env, want) {
+			t.Errorf("env missing %q", want)
+		}
+	}
+}
+
+func TestRemoteDockerDefaultSandboxNeedsNoToolbox(t *testing.T) {
+	rd, d, _ := newRemoteDockerForTest(t)
+	rd.deps.SpecFor = func(string) *SandboxSpec { return nil }
+	if _, _, err := rd.CreateContainer("sb-d", "pw", "d", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.creates) != 1 || len(d.pulls) != 0 || d.created["User"] != nil || d.created["Entrypoint"] != nil {
+		t.Errorf("default sandbox create = %v (pulls %v)", d.created, d.pulls)
+	}
+}
+
+// A task's workers share one working tree, which lives on the host its
+// earlier workers ran on: the next worker of the task waits for that host
+// rather than start elsewhere without the files; a worker of another task
+// goes wherever there is room.
+func TestScheduleTaskWorkerFollowsItsWorkspaceHost(t *testing.T) {
+	h := newHostEnv(t, 5)
+	h.setLocalCap(t, 1)
+	host, _ := h.store.GetHost("b")
+	host.Options.AllowWorkstreams = true
+	if err := h.store.UpdateHost(host); err != nil {
+		t.Fatal(err)
+	}
+	w := NewWorkstreamManager(h.store, h.cfg)
+	ws, _ := w.CreateWorkstream("", "ws", "", "")
+	worker := func(task string) *Execution {
+		ex := h.newExec(t, "auto", StateQueued)
+		if err := h.store.SetExecutionWorkstream(ex.ID, ws.ID, "worker", task); err != nil {
+			t.Fatal(err)
+		}
+		return ex
+	}
+	// The draft stage of TASK-1 runs on b (local is busy).
+	busy := h.newExec(t, "auto", StateQueued)
+	if id, _, _ := h.sched.Ensure(busy.ID, nil, true); id != LocalHostID {
+		t.Fatalf("busy = %q", id)
+	}
+	h.setState(t, busy, StateExecuting, nil)
+	draft := worker("TASK-1")
+	if id, ok, _ := h.sched.EnsureFor(draft.ID, nil, false, true); !ok || id != "b" {
+		t.Fatalf("draft = %q %v", id, ok)
+	}
+	h.setState(t, draft, StateCompleted, nil)
+	// Local frees up and b fills: the review stage of TASK-1 waits for b
+	// rather than start on the free local host without the draft's files.
+	h.setState(t, busy, StateCompleted, nil)
+	host.Capacity = 1
+	h.store.UpdateHost(host)
+	hog := h.newExec(t, "auto", StateQueued)
+	h.sched.Ensure(hog.ID, map[string]string{}, false)
+	if h.store.ExecutionHost(hog.ID) != "b" {
+		h.store.SetExecutionHost(hog.ID, "b")
+	}
+	h.setState(t, hog, StateExecuting, nil)
+	waiting := worker("TASK-1")
+	if id, ok, _ := h.sched.EnsureFor(waiting.ID, nil, false, true); ok {
+		t.Fatalf("review stage went to %q while b is full; want it to wait for b", id)
+	}
+	h.setState(t, hog, StateCompleted, nil)
+	host.Capacity = 5
+	h.store.UpdateHost(host)
+	review := worker("TASK-1")
+	if id, ok, _ := h.sched.EnsureFor(review.ID, nil, false, true); !ok || id != "b" {
+		t.Fatalf("review stage = %q %v, want b (where TASK-1's workspace is)", id, ok)
+	}
+	if got := h.store.WorkspaceKey(review.ID); got != TaskWorkspaceKey(ws.ID, "TASK-1") || h.store.WorkspaceHost(got) != "b" {
+		t.Fatalf("key %q on %q", got, h.store.WorkspaceHost(got))
+	}
+	// Another task is placed as usual.
+	other := worker("TASK-2")
+	if _, ok, _ := h.sched.EnsureFor(other.ID, nil, false, true); !ok {
+		t.Fatal("other task not placed")
+	}
+}
+
+// The toolbox volume is checked against the host's sandbox image id: once per
+// id (no fill container while it is unchanged), and again after the image is
+// rebuilt, passing the new id so the volume is refilled from it.
+func TestRemoteDockerRefillsToolboxWhenSandboxImageChanges(t *testing.T) {
+	rd, d, _ := newRemoteDockerForTest(t)
+	rd.deps.ToolboxVolume = "tb_custom"
+	rd.deps.SpecFor = func(string) *SandboxSpec { return &SandboxSpec{Image: "python:3.12-bookworm"} }
+	d.mu.Lock()
+	d.imageIDs = map[string]string{"sandbox:latest": "sha256:aaa"}
+	d.images = map[string]bool{"python:3.12-bookworm": true}
+	d.mu.Unlock()
+	fills := func() (out []string) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, c := range d.creates {
+			if c["_name"] == "agentorbit-toolbox-fill" {
+				cmd := toStrings(c["Cmd"])
+				mounts, _ := json.Marshal(c["HostConfig"].(map[string]any)["Mounts"])
+				if !strings.Contains(string(mounts), `"Source":"tb_custom"`) {
+					t.Errorf("fill mounts = %s", mounts)
+				}
+				out = append(out, cmd[len(cmd)-1])
+			}
+		}
+		return out
+	}
+	for i := 0; i < 2; i++ {
+		if _, _, err := rd.CreateContainer(fmt.Sprintf("sb-%d", i), "pw", fmt.Sprintf("e%d", i), "t", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := fills(); len(got) != 1 || got[0] != "sha256:aaa" {
+		t.Fatalf("fills = %v, want one, stamped sha256:aaa", got)
+	}
+	d.mu.Lock()
+	d.imageIDs["sandbox:latest"] = "sha256:bbb" // the sandbox image was rebuilt
+	d.mu.Unlock()
+	if _, _, err := rd.CreateContainer("sb-3", "pw", "e3", "t", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := fills(); len(got) != 2 || got[1] != "sha256:bbb" {
+		t.Fatalf("fills = %v, want a refill stamped sha256:bbb", got)
 	}
 }

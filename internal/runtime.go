@@ -16,6 +16,10 @@ import (
 type ContainerRuntime interface {
 	CreateContainer(name, sandboxPassword, execID, templateID string, dataSources []string) (containerID string, containerIP string, err error)
 	CreateContainerSuspended(name, sandboxPassword, execID, templateID string, dataSources []string) (containerID string, containerIP string, err error)
+	// SelfStarting reports whether the template's containers start the agent
+	// themselves (a runner image: the toolbox entrypoint bootstraps, clones,
+	// runs setup and starts OpenCode), so they cannot be created suspended.
+	SelfStarting(execID, templateID string) bool
 	StopContainer(id string) error
 	ForceRemoveContainer(id string) error
 	IsRunning(id string) bool
@@ -39,6 +43,15 @@ type ContainerRuntime interface {
 	// identity for sandboxes on remote hosts, whose source address says
 	// nothing; with an empty token the source address is used (local Docker).
 	Identify(remoteAddr, token string) (SandboxRef, bool)
+
+	// RemoveWorkspace deletes a working tree (/workspace) by its key (the
+	// execution id, or a task's key: Store.WorkspaceKey) once no execution
+	// needs it for a resume.
+	RemoveWorkspace(key string) error
+	// ContainerExit reports whether container id has exited, with its exit
+	// code and the tail of its output (exited=false while it runs or when
+	// it cannot be inspected).
+	ContainerExit(id string) (exited bool, code int, logs string)
 
 	PauseContainer(id string) error
 	UnpauseContainer(id string) error

@@ -2,6 +2,7 @@ volumes:
   sessions:
   artifacts:
   workstreams:
+  workspaces:
   kb:
   orchestrator_data:
   templates:
@@ -16,6 +17,7 @@ services:
       - sessions:/data/sessions
       - artifacts:/data/artifacts
       - workstreams:/data/workstreams
+      - workspaces:/data/workspaces
       - kb:/data/kb
       - ./templates:/data/templates:ro
       - templates:/data/shared-templates
@@ -31,6 +33,11 @@ services:
       DOCKER_NETWORK: agentorbit_af-internal
       SHARED_TEMPLATES_DIR: /data/shared-templates
       SHARED_TEMPLATES_VOLUME: agentorbit_templates
+      WORKSPACES_VOLUME: agentorbit_workspaces
+      TOOLBOX_VOLUME: agentorbit_toolbox
+      MAX_SANDBOX_CPUS: "8"
+      MAX_SANDBOX_MEMORY: 16g
+      MAX_IDLE_TIMEOUT: "240"
       OPENROUTER_API_KEY: "${OPENROUTER_API_KEY}"
       OPENROUTER_BASE_URL: "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
       CREDENTIAL_MASTER_KEY: "${CREDENTIAL_MASTER_KEY}"

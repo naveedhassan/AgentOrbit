@@ -1,12 +1,15 @@
 package internal
 
 import (
+	"agentorbit/internal/factory"
 	"bufio"
 	"context"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -171,14 +174,22 @@ func TestEgressProxyDeniesPrivateResolution(t *testing.T) {
 
 func TestEgressProxyRejectsUnknownSourceAndPlainHTTP(t *testing.T) {
 	e := newEgressEnv(t, []string{"pypi.org"})
-	// Plain (non-CONNECT) request from a known sandbox.
+	// A plain request that is not proxy-shaped (no absolute URL).
 	resp, err := http.Get(e.srv.URL + "/anything")
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("plain http status = %d, want 405", resp.StatusCode)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("origin-form status = %d, want 400", resp.StatusCode)
+	}
+	// Plain HTTP other than GET and HEAD.
+	post := httptest.NewRequest(http.MethodPost, "http://pypi.org/upload", strings.NewReader("x"))
+	post.RemoteAddr = "127.0.0.1:1234"
+	rec0 := httptest.NewRecorder()
+	e.proxy.ServeHTTP(rec0, post)
+	if rec0.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("plain POST status = %d, want 405", rec0.Code)
 	}
 	// Source IP that is not a sandbox.
 	req := httptest.NewRequest(http.MethodConnect, "http://pypi.org:443", nil)
@@ -198,5 +209,110 @@ func TestIsPrivateIP(t *testing.T) {
 		if got := isPrivateIP(net.ParseIP(ip)); got != want {
 			t.Errorf("isPrivateIP(%s) = %v, want %v", ip, got, want)
 		}
+	}
+}
+
+// A factory worker's allow list (x-agentorbit.egressAllow + its
+// networkPolicy.allowedHosts, merged at compile time) is what the proxy
+// checks for sandboxes of that worker's template.
+func TestEgressProxyUsesCompiledWorkerAllowList(t *testing.T) {
+	e := newEgressEnv(t, nil)
+	reg := e.proxy.registry
+	if err := reg.InstallCompiled(&factory.CompiledWorker{TemplateID: "t1", FactoryName: "f", Worker: "coder",
+		EgressAllow: []string{"registry.npmjs.org", "*.pypi.org"},
+		Runner:      &factory.CompiledRunner{Image: "python:3.12-bookworm", VCPUs: 4, MemoryGb: 8, SetupCommands: []string{"pip install ."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tmpl := reg.Get("t1")
+	want := &SandboxSpec{Image: "python:3.12-bookworm", CPUs: "4", Memory: "8g", SetupCommands: []string{"pip install ."}}
+	if !reflect.DeepEqual(tmpl.Sandbox, want) {
+		t.Errorf("sandbox spec = %+v", tmpl.Sandbox)
+	}
+	port := strconv.Itoa(e.echo.Addr().(*net.TCPAddr).Port)
+	if resp, _, _ := e.connect(t, "files.pypi.org:"+port); resp.StatusCode != 200 {
+		t.Errorf("allowed host: %d", resp.StatusCode)
+	}
+	if resp, _, _ := e.connect(t, "example.com:"+port); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("other host: %d", resp.StatusCode)
+	}
+	// A worker without a runner runs the default sandbox.
+	reg.InstallCompiled(&factory.CompiledWorker{TemplateID: "t2", FactoryName: "f", Worker: "plain"})
+	if reg.Get("t2").Sandbox != nil {
+		t.Errorf("no runner: %+v", reg.Get("t2").Sandbox)
+	}
+}
+
+// plainHTTPEnv is an egress env whose "internet" is an HTTP server, reached
+// through the proxy as http://<name>:<port>/...
+func plainHTTPEnv(t *testing.T, allow []string) (*egressEnv, *http.Client, int, chan http.Header) {
+	t.Helper()
+	e := newEgressEnv(t, allow)
+	seen := make(chan http.Header, 4)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Clone()
+		w.Header().Set("X-Up", "yes")
+		io.WriteString(w, "pkg:"+r.URL.Path)
+	}))
+	t.Cleanup(up.Close)
+	upPort := up.Listener.Addr().(*net.TCPAddr).Port
+	e.proxy.allowedPorts = []int{upPort}
+	proxyURL, _ := url.Parse(e.srv.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	return e, client, upPort, seen
+}
+
+func TestEgressProxyForwardsPlainHTTPGetToAllowedHost(t *testing.T) {
+	e, client, port, seen := plainHTTPEnv(t, []string{"ports.ubuntu.com"})
+	// The sandbox presents its identity token, as remote sandboxes do.
+	e.proxy.store.identify = func(_, token string) (SandboxRef, bool) {
+		return SandboxRef{ID: "sb1"}, token == "secret-token"
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://ports.ubuntu.com:"+strconv.Itoa(port)+"/dists/noble/InRelease", nil)
+	req.Header.Set(IdentityTokenHeader, "secret-token")
+	req.Header.Set("Proxy-Authorization", "Basic c2I6c2VjcmV0LXRva2Vu") // sb:secret-token
+	req.Header.Set("Accept", "text/plain")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(body) != "pkg:/dists/noble/InRelease" || resp.Header.Get("X-Up") != "yes" {
+		t.Fatalf("status %d body %q headers %v", resp.StatusCode, body, resp.Header)
+	}
+	h := <-seen
+	if h.Get(IdentityTokenHeader) != "" || h.Get("Proxy-Authorization") != "" {
+		t.Errorf("identity headers reached the upstream: %v", h)
+	}
+	if h.Get("Accept") != "text/plain" {
+		t.Errorf("ordinary headers must be forwarded: %v", h)
+	}
+	// HEAD works too.
+	head, _ := http.NewRequest(http.MethodHead, "http://ports.ubuntu.com:"+strconv.Itoa(port)+"/x", nil)
+	head.Header.Set(IdentityTokenHeader, "secret-token")
+	if resp, err := client.Do(head); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("HEAD: %v %v", resp, err)
+	}
+}
+
+func TestEgressProxyRefusesPlainHTTPToUnlistedOrPrivateHost(t *testing.T) {
+	e, client, port, _ := plainHTTPEnv(t, []string{"ports.ubuntu.com"})
+	resp, err := client.Get("http://evil.example:" + strconv.Itoa(port) + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || resp.Header.Get("X-Egress-Denied") == "" {
+		t.Fatalf("unlisted host: status %d", resp.StatusCode)
+	}
+	e.proxy.allowPrivate = false // allowlisted name that resolves to loopback
+	resp, err = client.Get("http://ports.ubuntu.com:" + strconv.Itoa(port) + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("private resolution: status %d, want 403", resp.StatusCode)
 	}
 }

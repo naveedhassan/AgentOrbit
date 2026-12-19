@@ -171,7 +171,7 @@ export function AutomationsPanel({ wsId }: { wsId: string }) {
       {data && data.length === 0 && <p className="muted">No automations yet.</p>}
       {newSecret && <SecretNotice secret={newSecret} onDismiss={() => setNewSecret('')} />}
       {(data ?? []).map((a) => <Row key={a.id} wsId={wsId} a={a} />)}
-      <details style={{ marginTop: 12 }}>
+      <details className="section-gap">
       <summary>New automation</summary>
       <form
         onSubmit={(e) => {

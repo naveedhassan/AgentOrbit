@@ -46,6 +46,11 @@ export function AgentsPanel({ wsId }: { wsId: string }) {
             </div>
             <div className="num">Skills: {a.skills.length ? a.skills.join(', ') : 'template default'}</div>
             {a.mcp.length > 0 && <div className="num">MCP: {a.mcp.join(', ')}</div>}
+            {a.error && (
+              <div className="num error agent-error" data-testid="agent-error">
+                {a.error}
+              </div>
+            )}
             <div className="num">
               <a href={`/chat/${a.execution_id}`}>Open run</a>
               {RUNNING_STATES.includes(a.state) && (

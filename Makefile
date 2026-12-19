@@ -1,10 +1,16 @@
-.PHONY: build run test web-test clean sandbox-image up down deploy restart-recover logs seed-credential
+.PHONY: build run test web-test clean validate-factory sandbox-image toolbox entrypoint-test up down deploy restart-recover logs seed-credential
 
 build:
 	go build -o bin/orchestrator ./cmd/orchestrator
 
 validate:
 	go build -o bin/validate-template ./cmd/validate-template
+
+# Validate every built-in factory (or one: make validate-factory FACTORY=factories/research).
+FACTORY ?= $(patsubst %/,%,$(dir $(wildcard factories/*/factory.yaml)))
+validate-factory:
+	@go build -o bin/validate-factory ./cmd/validate-factory
+	@for f in $(FACTORY); do printf '%s: ' "$$f"; ./bin/validate-factory "$$f" || exit 1; done
 
 run: build
 	./bin/orchestrator
@@ -21,6 +27,17 @@ clean:
 
 sandbox-image:
 	docker build -t af-sandbox:latest -f images/sandbox/Dockerfile .
+
+# The toolbox volume runner images mount at /opt/agentorbit (built from the
+# sandbox image; rerun after make sandbox-image).
+TOOLBOX_VOLUME ?= agentorbit_toolbox
+toolbox:
+	docker build -t af-toolbox:latest -f images/toolbox/Dockerfile .
+	docker run --rm -v $(TOOLBOX_VOLUME):/out af-toolbox:latest
+
+entrypoint-test:
+	AO_DUMP_SETUP_ENV=$(CURDIR)/bin/setup-env.sh go test ./internal -run '^TestDumpSetupEnvScript$$' -count=1 >/dev/null
+	SETUP_ENV_SCRIPT=$(CURDIR)/bin/setup-env.sh sh images/sandbox/entrypoint_test.sh
 
 up:
 	docker compose up -d

@@ -60,8 +60,10 @@ func TestResumedWorkerTurnParksOnPermissionGateAndApprovalContinuesIt(t *testing
 	}
 
 	// Approve: the permission reply goes out and the turn finishes.
+	w.agent.mu.Lock() // the gated turn's event subscription may still be reading
 	w.agent.idleOnSub = true
 	w.agent.messages = []SessionMessagesResponse{userMsg("q"), assistantReply("wrote it")}
+	w.agent.mu.Unlock()
 	if err := w.o.AnswerExecution(context.Background(), gated, "", true); err != nil {
 		t.Fatal(err)
 	}
@@ -139,8 +141,10 @@ func TestWokenLeadTurnParksOnPermissionGateAndApprovalCompletesIt(t *testing.T) 
 		t.Errorf("a woken lead's clock still runs from its first turn (started_at %v): the 1h ceiling would kill it", gated.StartedAt)
 	}
 
+	w.agent.mu.Lock() // the gated turn's event subscription may still be reading
 	w.agent.idleOnSub = true
 	w.agent.messages = []SessionMessagesResponse{userMsg("q"), assistantReply("checked")}
+	w.agent.mu.Unlock()
 	if err := w.o.AnswerExecution(context.Background(), gated, "", true); err != nil {
 		t.Fatal(err)
 	}

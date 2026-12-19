@@ -132,8 +132,8 @@ func (s *Server) handleArtifactDownload(w http.ResponseWriter, r *http.Request, 
 	io.Copy(w, f)
 }
 
-func processArtifactGC(store *Store, cfg *Config, templates *TemplateRegistry) {
-	cleanupSessionDirectories(store, cfg)
+func processArtifactGC(store *Store, cfg *Config, templates *TemplateRegistry, removeWorkspace ...func(execID string) error) {
+	cleanupSessionDirectories(store, cfg, removeWorkspace...)
 	// Sandbox rows are deleted when an execution ends, so expiry is judged on the
 	// execution, whose ID names the artifacts directory.
 	rows, err := store.DB().Query(
@@ -193,14 +193,34 @@ func processArtifactGC(store *Store, cfg *Config, templates *TemplateRegistry) {
 	}
 }
 
-func cleanupSessionDirectories(store *Store, cfg *Config) {
+// cleanupSessionDirectories removes sessions older than the session
+// retention, and with them the execution's working tree (/workspace), which a
+// resume needs as much as the session. removeWorkspace (the runtime's, which
+// also reaches remote hosts) defaults to deleting DataRoot/workspaces/<exec>.
+func cleanupSessionDirectories(store *Store, cfg *Config, removeWorkspace ...func(execID string) error) {
 	retention, err := time.ParseDuration(cfg.SessionRetention)
 	if err != nil {
 		log.Printf("session gc: invalid retention %q: %v", cfg.SessionRetention, err)
 		return
 	}
-
 	cutoff := now().Add(-retention)
+	// rmWS removes a working tree by key, unless something still needs it: a
+	// task's tree is shared by all its workers and outlives each of them.
+	rmWS := func(key string) {
+		if store.WorkspaceInUse(key, cutoff) {
+			return
+		}
+		var err error
+		if len(removeWorkspace) > 0 && removeWorkspace[0] != nil {
+			err = removeWorkspace[0](key)
+		} else {
+			err = removeLocalWorkspace(cfg.DataRoot, key)
+		}
+		if err != nil {
+			log.Printf("session gc: remove workspace %s: %v", key, err)
+		}
+	}
+
 	rows, err := store.DB().Query(
 		`SELECT id, session_path, updated_at
 		 FROM executions
@@ -231,6 +251,23 @@ func cleanupSessionDirectories(store *Store, cfg *Config) {
 		}
 
 		store.DB().Exec(`UPDATE executions SET session_path = '' WHERE id = ?`, st.id)
+		rmWS(store.WorkspaceKey(st.id))
 		log.Printf("session gc: cleaned session for exec %s", st.id[:8])
+	}
+
+	// Working trees that kept no session (by key: an execution id or a
+	// task's key): removed once nothing uses them and they are past
+	// retention, or their execution or task no longer exists.
+	entries, _ := os.ReadDir(filepath.Join(cfg.DataRoot, "workspaces"))
+	for _, e := range entries {
+		if e.IsDir() {
+			rmWS(e.Name())
+		}
+	}
+	// A task's tree on a remote host is not in that listing, and may have
+	// outlived every session of the task: revisit the tasks that closed in
+	// the week before the cutoff and had a worker there.
+	for _, key := range store.remoteTaskWorkspacesClosedBetween(cutoff.Add(-7*24*time.Hour), cutoff) {
+		rmWS(key)
 	}
 }

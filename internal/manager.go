@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type Manager struct {
@@ -31,6 +33,16 @@ type Manager struct {
 	orchestratorBaseURL string
 
 	workstreamsVol string
+	workspacesVol  string
+	workspaceFor   func(execID string) WorkspaceSpec
+	specFor        func(templateID string) *SandboxSpec
+	maxLimits      SandboxLimits
+	toolboxVol     string
+	registryAuth   RegistryAuth
+	toolboxMu      sync.Mutex
+	toolboxImageID string // the sandbox image the volume was last checked against
+	// toolboxDocker runs a docker command for the toolbox (a test seam).
+	toolboxDocker  func(args ...string) ([]byte, error)
 	bindMounts     bool
 	workstreamFor  func(execID string) string
 	agentConfigFor func(execID string) AgentConfig
@@ -101,6 +113,30 @@ func (m *Manager) SetWorkstreams(volume string, workstreamFor func(execID string
 	m.workstreamFor = workstreamFor
 }
 
+// SetWorkspaces enables the per-execution working tree: every execution gets
+// the volume subpath <execution id> (or, with bind mounts, the host directory
+// DataRoot/workspaces/<execution id>) at /workspace, and spec tells a worker
+// which repo to clone there and on which branch.
+func (m *Manager) SetWorkspaces(volume string, spec func(execID string) WorkspaceSpec) {
+	m.workspacesVol = volume
+	m.workspaceFor = spec
+}
+
+// SetSandboxSpecs makes containers follow their template's runner: image,
+// size (capped by max), setup commands; runner images get the toolbox volume.
+func (m *Manager) SetSandboxSpecs(specFor func(templateID string) *SandboxSpec, max SandboxLimits, toolboxVolume string, auth RegistryAuth) {
+	m.specFor, m.maxLimits, m.toolboxVol, m.registryAuth = specFor, max, toolboxVolume, auth
+}
+
+// sandboxFor resolves the container of a template.
+func (m *Manager) sandboxFor(templateID, execID string) sandboxRun {
+	var spec *SandboxSpec
+	if m.specFor != nil {
+		spec = m.specFor(templateID)
+	}
+	return resolveSandbox(spec, m.image, m.limits, m.maxLimits, execID != "")
+}
+
 // SetEgressProxy sets the forward proxy URL sandboxes use for outbound web
 // access (HTTP_PROXY / HTTPS_PROXY). Empty disables the variables.
 func (m *Manager) SetEgressProxy(url string) { m.egressProxyURL = url }
@@ -133,6 +169,11 @@ func (m *Manager) containerRunArgs(name, sandboxPassword, execID, templateID str
 	if m.orchestratorBaseURL != "" {
 		env = append(env, "ORCHESTRATOR_BASE_URL="+m.orchestratorBaseURL)
 	}
+	if m.workspaceFor != nil && execID != "" {
+		env = append(env, m.workspaceFor(execID).env(m.orchestratorBaseURL)...)
+	}
+	run := m.sandboxFor(templateID, execID)
+	env = append(env, run.Env...)
 	if m.egressProxyURL != "" {
 		noProxy := "localhost,127.0.0.1,orchestrator"
 		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
@@ -151,12 +192,21 @@ func (m *Manager) containerRunArgs(name, sandboxPassword, execID, templateID str
 		volumes = append(volumes, m.sharedTemplatesVol+":/home/agent/.templates:ro")
 	}
 
+	if run.Toolbox && m.toolboxVol != "" {
+		volumes = append(volumes, m.toolboxVol+":"+ToolboxMount+":ro")
+	}
+
 	args := []string{"run", "-d", "--name", name, "--network", m.network, "--restart", "no"}
 	args = append(args,
-		"--memory", m.limits.Memory,
-		"--cpus", m.limits.CPUs,
-		"--pids-limit", strconv.Itoa(m.limits.PidsLimit),
+		"--memory", run.Limits.Memory,
+		"--cpus", run.Limits.CPUs,
+		"--pids-limit", strconv.Itoa(run.Limits.PidsLimit),
 	)
+	if run.Toolbox {
+		// The entrypoint creates the agent user, runs setup as root, then
+		// drops to uid 1000.
+		args = append(args, "--user", "0", "--entrypoint", toolboxEntrypoint)
+	}
 	for _, e := range env {
 		args = append(args, "-e", e)
 	}
@@ -180,7 +230,14 @@ func (m *Manager) containerRunArgs(name, sandboxPassword, execID, templateID str
 				fmt.Sprintf("type=volume,source=%s,target=/home/agent/shared,volume-subpath=%s", m.workstreamsVol, wsID))
 		}
 	}
-	args = append(args, m.image)
+	if key := m.workspaceKey(execID); key != "" && m.bindMounts {
+		args = append(args, "--mount",
+			fmt.Sprintf("type=bind,source=%s,target=%s", m.hostPath("workspaces", key), WorkspaceMount))
+	} else if key != "" && m.workspacesVol != "" {
+		args = append(args, "--mount",
+			fmt.Sprintf("type=volume,source=%s,target=%s,volume-subpath=%s", m.workspacesVol, WorkspaceMount, key))
+	}
+	args = append(args, run.Image)
 	if suspended {
 		args = append(args, "sleep", "infinity")
 	}
@@ -204,13 +261,44 @@ func (m *Manager) runContainer(name, sandboxPassword, execID, templateID string,
 	if err := os.MkdirAll(filepath.Join(m.dataRoot, "artifacts", execID), 0755); err != nil {
 		return "", "", fmt.Errorf("create artifact dir: %w", err)
 	}
+	if execID != "" && (m.bindMounts || m.workspacesVol != "") {
+		// Also pre-created for volume-subpath; world-writable because the
+		// sandbox user differs from the orchestrator's.
+		dir := localWorkspaceDir(m.dataRoot, m.workspaceKey(execID))
+		if err := os.MkdirAll(dir, 0777); err != nil {
+			return "", "", fmt.Errorf("create workspace dir: %w", err)
+		}
+		os.Chmod(dir, 0777)
+	}
+	if run := m.sandboxFor(templateID, execID); run.Toolbox || run.RegistrySecret != "" {
+		if run.Toolbox {
+			if err := m.ensureToolbox(); err != nil {
+				return "", "", err
+			}
+		}
+		if run.RegistrySecret != "" {
+			if err := m.pullWithAuth(run.Image, run.RegistrySecret); err != nil {
+				return "", "", err
+			}
+		}
+	}
 	args := m.containerRunArgs(name, sandboxPassword, execID, templateID, dataSources, suspended)
 
-	out, err := exec.Command("docker", args...).CombinedOutput()
-	if err != nil {
-		return "", "", fmt.Errorf("docker run: %s: %w", strings.TrimSpace(string(out)), err)
+	// The id is stdout's last line; stderr carries pull progress ("Unable to
+	// find image ... locally") when the image is not present yet.
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("docker", args...)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return "", "", fmt.Errorf("docker run: %s: %w", strings.TrimSpace(stderr.String()+"\n"+stdout.String()), err)
 	}
-	containerID = strings.TrimSpace(string(out))
+	containerID = strings.TrimSpace(stdout.String())
+	if i := strings.LastIndexByte(containerID, '\n'); i >= 0 {
+		containerID = containerID[i+1:]
+	}
+	if containerID == "" {
+		containerID = name // docker accepts the name wherever it takes the id
+	}
 
 	ip, ipErr := m.GetContainerIP(containerID)
 	if ipErr == nil && ip != "" {
@@ -312,6 +400,11 @@ func (m *Manager) ContainerExists(id string) bool {
 	return strings.TrimSpace(string(out)) != ""
 }
 
+// SelfStarting reports whether templateID runs a runner image (see ContainerRuntime).
+func (m *Manager) SelfStarting(execID, templateID string) bool {
+	return m.sandboxFor(templateID, execID).Toolbox
+}
+
 func (m *Manager) CreateContainerSuspended(name, sandboxPassword, execID, templateID string, dataSources []string) (containerID string, containerIP string, err error) {
 	return m.runContainer(name, sandboxPassword, execID, templateID, dataSources, true)
 }
@@ -379,10 +472,11 @@ func (m *Manager) BuildImage(tag, dockerfileDir string) error {
 	return nil
 }
 
-// SetupEnvironment writes the OpenCode config inside a freshly created container.
+// SetupEnvironment writes the OpenCode config inside a freshly created
+// container, as the agent (the container may run as root).
 func (m *Manager) SetupEnvironment(ctx context.Context, containerName string, cfg AgentConfig) error {
-	script := setupEnvScript + agentOverrideScript
-	args := []string{"exec"}
+	script := agentExecPrelude + setupEnvScript + agentOverrideScript
+	args := []string{"exec", "-u", AgentUID}
 	for _, e := range agentOverrideEnv(cfg) {
 		args = append(args, "-e", e)
 	}
@@ -394,9 +488,10 @@ func (m *Manager) SetupEnvironment(ctx context.Context, containerName string, cf
 	return nil
 }
 
-// StartAgent launches the OpenCode web server inside the container.
+// StartAgent launches the OpenCode web server inside the container, in the
+// working tree when there is one.
 func (m *Manager) StartAgent(ctx context.Context, containerName string) error {
-	cmd := exec.CommandContext(ctx, "docker", "exec", "-d", containerName, "/home/agent/.opencode/bin/opencode", "web")
+	cmd := exec.CommandContext(ctx, "docker", append([]string{"exec", "-d", "-u", AgentUID, containerName}, startAgentCmd...)...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("start opencode: %s: %w", strings.TrimSpace(string(out)), err)
 	}
@@ -473,6 +568,132 @@ func (m *Manager) Identify(remoteAddr, token string) (SandboxRef, bool) {
 	return SandboxRef{ID: sb.ID, ContainerID: sb.ContainerID, TemplateID: sb.TemplateID}, true
 }
 
+// workspaceKey names execID's working tree (its task's for a task worker).
+func (m *Manager) workspaceKey(execID string) string {
+	if execID == "" || m.workspaceFor == nil {
+		return execID
+	}
+	return m.workspaceFor(execID).keyFor(execID)
+}
+
+// RemoveWorkspace deletes a working tree by key (see WorkspaceKey).
+func (m *Manager) RemoveWorkspace(key string) error {
+	return removeLocalWorkspace(m.dataRoot, key)
+}
+
+// startAgentCmd starts OpenCode in the working tree (WORKSPACE_DIR, else
+// /workspace when mounted, else the home directory).
+var startAgentCmd = []string{"bash", "-c", agentExecPrelude +
+	`cd "${WORKSPACE_DIR:-/nonexistent}" 2>/dev/null || cd /workspace 2>/dev/null || cd /home/agent; exec opencode web`}
+
+// ContainerExit reports whether a container has exited, with its exit code
+// and the tail of its output (the entrypoint's error).
+func (m *Manager) ContainerExit(id string) (bool, int, string) {
+	out, err := exec.Command("docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", id).CombinedOutput()
+	if err != nil {
+		return false, 0, ""
+	}
+	f := strings.Fields(string(out))
+	if len(f) != 2 || (f[0] != "exited" && f[0] != "dead") {
+		return false, 0, ""
+	}
+	code, _ := strconv.Atoi(f[1])
+	logs, _ := exec.Command("docker", "logs", "--tail", "20", id).CombinedOutput()
+	return true, code, string(logs)
+}
+
+// ensureToolbox fills the toolbox volume from the sandbox image (which
+// carries /opt/agentorbit) the first time a runner image needs it.
+// `make toolbox` refreshes it after an image rebuild.
+func (m *Manager) ensureToolbox() error {
+	if m.toolboxVol == "" {
+		return errors.New("runner images need TOOLBOX_VOLUME")
+	}
+	m.toolboxMu.Lock()
+	defer m.toolboxMu.Unlock()
+	run := m.toolboxDocker
+	if run == nil {
+		run = func(args ...string) ([]byte, error) { return exec.Command("docker", args...).CombinedOutput() }
+	}
+	out, err := run("image", "inspect", "--format", "{{.Id}}", m.image)
+	if err != nil {
+		return fmt.Errorf("inspect sandbox image %s: %s: %w", m.image, strings.TrimSpace(string(out)), err)
+	}
+	id := strings.TrimSpace(string(out))
+	if id != "" && id == m.toolboxImageID {
+		return nil // checked against this image already
+	}
+	out, err = run("run", "--rm", "--user", "0", "-v", m.toolboxVol+":/out", "--entrypoint", "sh", m.image,
+		"-c", toolboxFillScript, "toolbox-fill", id)
+	if err != nil {
+		return fmt.Errorf("fill toolbox volume %s: %s: %w", m.toolboxVol, strings.TrimSpace(string(out)), err)
+	}
+	if strings.Contains(string(out), "TOOLBOX_FILLED") {
+		log.Printf("toolbox: volume %s refilled from %s (%s)", m.toolboxVol, m.image, shortImageID(id))
+	}
+	m.toolboxImageID = id
+	return nil
+}
+
+func shortImageID(id string) string {
+	id = strings.TrimPrefix(id, "sha256:")
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+// toolboxFillScript brings the toolbox volume at /out up to date with the
+// sandbox image's /opt/agentorbit. $1 is the image id; the volume records
+// the image it was filled from in /out/.image-id, so a rebuilt sandbox
+// image refills it (and an unchanged one prints TOOLBOX_FRESH and leaves it).
+//
+// Running sandboxes mount the volume read-only, so the refill never leaves a
+// path missing or half-written: the new tree is copied to /out/.next (same
+// volume), then each file is renamed over its old copy (atomic; a running
+// process keeps the old inode), files the image no longer has are removed,
+// and .image-id is written last, so an interrupted refill is redone.
+const toolboxFillScript = `set -e
+id="$1"; src=` + ToolboxMount + `
+if [ -n "$id" ] && [ "$(cat /out/.image-id 2>/dev/null)" = "$id" ] && [ -x /out/entrypoint.sh ] && [ -x /out/bin/opencode ]; then
+  echo TOOLBOX_FRESH; exit 0
+fi
+rm -rf /out/.next; mkdir -p /out/.next; cp -a "$src/." /out/.next/
+cd /out/.next
+find . -mindepth 1 -type d | while IFS= read -r d; do mkdir -p "/out/$d"; done
+find . ! -type d | while IFS= read -r f; do mv -f "$f" "/out/$f"; done
+cd /out
+find . -path ./.next -prune -o ! -type d ! -name .image-id -print | while IFS= read -r f; do
+  [ -e "$src/$f" ] || [ -L "$src/$f" ] || rm -f "$f"
+done
+rm -rf /out/.next
+printf '%s' "$id" > /out/.image-id.tmp && mv -f /out/.image-id.tmp /out/.image-id
+echo TOOLBOX_FILLED
+`
+
+// pullWithAuth pulls image with a stored registry credential.
+func (m *Manager) pullWithAuth(image, secret string) error {
+	if m.registryAuth == nil {
+		return fmt.Errorf("registry credential %q: no credential source", secret)
+	}
+	user, pw, err := m.registryAuth(secret)
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "agentorbit-docker-config-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), dockerConfigJSON(user, pw, registryHost(image)), 0600); err != nil {
+		return err
+	}
+	if out, err := exec.Command("docker", "--config", dir, "pull", "-q", image).CombinedOutput(); err != nil {
+		return fmt.Errorf("pull %s: %s: %w", image, strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
 // setupEnvScript writes the OpenCode config inside a freshly created sandbox.
 // Both runtimes run it (followed by agentOverrideScript) inside the container.
 const setupEnvScript = `
@@ -481,7 +702,11 @@ mkdir -p /home/agent/.config/opencode /home/agent/output /home/agent/.local/stat
 
 SKILLS_PATH="/home/agent/.templates/${TEMPLATE_ID:-explorer}"
 
-cat > /tmp/opencode-base.json << CONFIG
+# A private temp file: a fixed /tmp path may belong to root (the toolbox
+# entrypoint runs as root in the same container) while this runs as uid 1000.
+BASE_CONFIG="$(mktemp /tmp/opencode-base.XXXXXX)"
+trap 'rm -f "$BASE_CONFIG"' EXIT
+cat > "$BASE_CONFIG" << CONFIG
 {
   "\$schema": "https://opencode.ai/config.json",
   "model": "OPENROUTER_MODEL_PLACEHOLDER",
@@ -489,10 +714,10 @@ cat > /tmp/opencode-base.json << CONFIG
     "edit": "allow",
     "write": "allow",
     "bash": { "*": "allow" },
-    "read": { "/home/agent/**": "allow", "*": "deny" },
-    "glob": { "/home/agent/**": "allow", "*": "deny" },
-    "grep": { "/home/agent/**": "allow", "*": "deny" },
-    "external_directory": { "/home/agent/**": "allow", "*": "deny" },
+    "read": { "*": "deny", "/home/agent/**": "allow", "/workspace/**": "allow" },
+    "glob": { "*": "deny", "/home/agent/**": "allow", "/workspace/**": "allow" },
+    "grep": { "*": "deny", "/home/agent/**": "allow", "/workspace/**": "allow" },
+    "external_directory": { "*": "deny", "/home/agent/**": "allow", "/workspace/**": "allow" },
     "webfetch": "allow",
     "websearch": "allow"
   },
@@ -513,9 +738,9 @@ CONFIG
 
 TEMPLATE_OVERRIDE="${SKILLS_PATH}/opencode.json"
 if [ -f "$TEMPLATE_OVERRIDE" ] && [ "$(stat -c%s "$TEMPLATE_OVERRIDE" 2>/dev/null || stat -f%z "$TEMPLATE_OVERRIDE" 2>/dev/null)" -gt 2 ]; then
-  jq -s ".[0] * .[1]" /tmp/opencode-base.json "$TEMPLATE_OVERRIDE" > /home/agent/.config/opencode/opencode.json
+  jq -s ".[0] * .[1]" "$BASE_CONFIG" "$TEMPLATE_OVERRIDE" > /home/agent/.config/opencode/opencode.json
 else
-  cp /tmp/opencode-base.json /home/agent/.config/opencode/opencode.json
+  cp "$BASE_CONFIG" /home/agent/.config/opencode/opencode.json
 fi
 
 if [ -n "$LLM_PROXY_BASE_URL" ]; then
@@ -525,4 +750,7 @@ else
 fi
 sed -i "s|OPENROUTER_API_KEY_PLACEHOLDER|${LLM_PROXY_TOKEN:-${OPENROUTER_API_KEY:-sk-placeholder}}|g" /home/agent/.config/opencode/opencode.json
 sed -i "s|OPENROUTER_MODEL_PLACEHOLDER|${OPENROUTER_MODEL:-openrouter/anthropic/claude-haiku-4.5}|g" /home/agent/.config/opencode/opencode.json
+set +e
+` + workspaceScript + `
+set -e
 `

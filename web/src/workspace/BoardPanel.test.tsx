@@ -34,6 +34,27 @@ describe('BoardPanel', () => {
     expect(within(screen.getByRole('group', { name: 'Done' })).queryByText(/Blocked/)).toBeNull()
   })
 
+  it('shows the blueprint stage chip and a gate-pending badge linking to the answer form', async () => {
+    stubApi({
+      'GET /api/workstreams/ws-1/tasks': [
+        task('TASK-1', 'in_progress', '2026-01-02T00:00:00Z', { stage: 'work/review', gate_answers: { approve: null }, open_gates: ['approve'] }),
+        // Routed back after a rejection: a gate entry of another stage (even a
+        // stale open one) is not this stage's and shows no badge.
+        task('TASK-2', 'in_progress', '2026-01-01T00:00:00Z', { stage: 'work/implement', gate_answers: { approve: null, ship: 'rejected' } }),
+        task('TASK-3', 'todo', '2026-01-01T00:00:00Z'),
+      ],
+    })
+    renderWithQuery(<BoardPanel wsId="ws-1" />)
+    const col = await screen.findByRole('group', { name: 'In progress' })
+    expect(await within(col).findByText('work/review')).toBeTruthy()
+    expect(within(col).getByText('work/implement')).toBeTruthy()
+    const badge = within(col).getByText('Gate approve pending')
+    expect(badge.getAttribute('href')).toBe('#waiting-on-you')
+    expect(within(col).getAllByText(/pending$/)).toHaveLength(1)
+    // No blueprint: no chip.
+    expect(within(screen.getByRole('group', { name: 'To do' })).queryByTitle('Blueprint stage')).toBeNull()
+  })
+
   it('shows an empty state', async () => {
     stubApi({ 'GET /api/workstreams/ws-1/tasks': [] })
     renderWithQuery(<BoardPanel wsId="ws-1" />)

@@ -5,6 +5,7 @@ import { api, ApiError } from './api'
 import { EmptyState, LoginPage } from './pages'
 import { ReviewInboxPage } from './workspace/ReviewInboxPage'
 import { HostsPage } from './workspace/HostsPage'
+import { FactoriesPage } from './factories/FactoriesPage'
 import { WorkspacePage } from './workspace/WorkspacePage'
 import { Sidebar } from './Sidebar'
 import { SetupWizard } from './SetupWizard'
@@ -13,6 +14,11 @@ export function App() {
   const qc = useQueryClient()
   const [creating, setCreating] = useState(false)
   const { pathname } = useLocation()
+  // Below 900px the sidebar is a drawer. It remembers the path it was opened on, so it closes
+  // by itself when the route changes.
+  const [navOpenAt, setNavOpenAt] = useState<string | null>(null)
+  const navOpen = navOpenAt === pathname
+  const setNavOpen = (open: boolean) => setNavOpenAt(open ? pathname : null)
   // Session probe: the list endpoint answers 401 without a valid cookie.
   const probe = useQuery({
     queryKey: ['workstreams'],
@@ -30,9 +36,13 @@ export function App() {
   }
   const flush = pathname.startsWith('/workstreams/')
   return (
-    <div className="app">
+    <div className={navOpen ? 'app nav-open' : 'app'}>
       <Sidebar onNew={() => setCreating(true)} onSignOut={signOut} />
+      {navOpen && <button type="button" className="scrim" aria-label="Close menu" onClick={() => setNavOpen(false)} />}
       <div className="mbar">
+        <button type="button" className="menu" aria-expanded={navOpen} aria-controls="sidebar" onClick={() => setNavOpen(!navOpen)}>
+          Menu
+        </button>
         <Link to="/" className="logo">
           AgentOrbit
         </Link>
@@ -41,6 +51,7 @@ export function App() {
         </button>
         <Link to="/reviews">Reviews</Link>
         <Link to="/hosts">Hosts</Link>
+        <Link to="/factories">Factories</Link>
         <a href="/dashboard">Executions</a>
         <button type="button" onClick={signOut}>
           Sign out
@@ -51,6 +62,7 @@ export function App() {
           <Route path="/" element={<EmptyState onNew={() => setCreating(true)} />} />
           <Route path="/reviews" element={<ReviewInboxPage />} />
           <Route path="/hosts" element={<HostsPage />} />
+          <Route path="/factories/:id?" element={<FactoriesPage />} />
           <Route path="/workstreams/:id/:panel?" element={<WorkspacePage />} />
         </Routes>
       </div>

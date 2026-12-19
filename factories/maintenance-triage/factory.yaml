@@ -1,0 +1,16 @@
+schemaVersion: "0.2.0"
+name: "Maintenance and triage"
+description: "Work through a backlog of small fixes, dependency bumps and issues."
+# Repositories are chosen per workstream in the creation wizard.
+repositories: []
+workerDefaults:
+  model: openrouter/deepseek/deepseek-v4-flash
+x-agentorbit:
+  autonomy: low
+  workerCap: 3
+  maxOpenPRs: 3
+  goalPrompt: "Describe the backlog or issues to triage."
+  goalHints:
+    - "Link the issue list or label to work from."
+    - "Say which kinds of change are in scope."
+    - "Say how many open PRs at once is acceptable."

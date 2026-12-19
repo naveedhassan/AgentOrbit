@@ -2,6 +2,7 @@ package internal
 
 import (
 	"log"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -9,6 +10,7 @@ import (
 )
 
 type Scheduler struct {
+	mu       sync.Mutex // Reload runs from template hooks, possibly concurrently
 	cron     *cron.Cron
 	orch     *Orchestrator
 	registry *TemplateRegistry
@@ -22,6 +24,12 @@ func NewScheduler(orch *Orchestrator, registry *TemplateRegistry) *Scheduler {
 }
 
 func (s *Scheduler) Start() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.start()
+}
+
+func (s *Scheduler) start() {
 	if s.cron != nil {
 		s.cron.Stop()
 	}
@@ -31,14 +39,20 @@ func (s *Scheduler) Start() {
 }
 
 func (s *Scheduler) Stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.cron != nil {
 		s.cron.Stop()
 	}
 }
 
 func (s *Scheduler) Reload() {
-	s.Stop()
-	s.Start()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cron != nil {
+		s.cron.Stop()
+	}
+	s.start()
 }
 
 func (s *Scheduler) registerJobs() {

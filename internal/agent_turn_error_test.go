@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 const unauthorizedInfo = `{"role":"assistant","time":{"created":1,"completed":2},"error":{"name":"APIError","data":{"message":"Unauthorized: invalid sandbox token","statusCode":401}}}`
@@ -87,5 +88,41 @@ func TestModelErrorFailsTheExecutionWithItsMessage(t *testing.T) {
 	}
 	if !strings.Contains(got.Error, "Unauthorized") {
 		t.Errorf("error = %q", got.Error)
+	}
+}
+
+// OpenCode reports an unknown model only as session.error, after accepting
+// prompt_async, and never replies: the turn must end with that error.
+func TestSessionErrorEndsAnAsyncTurnThatNeverReplies(t *testing.T) {
+	w := newWSEnv(t)
+	ex := w.newExec(t, RoleWorker, StateExecuting)
+	w.store.SetExecutionWorkstream(ex.ID, "ws-1", RoleWorker, "")
+	w.agent.asyncFn = func(ctx context.Context) error { return nil }
+	w.agent.events = [][2]string{
+		// Another session's error is not this turn's.
+		{"session.error", `{"sessionID":"ses-other","error":{"name":"APIError","data":{"message":"not mine"}}}`},
+		{"session.error", `{"sessionID":"ses-1","error":{"name":"ProviderModelNotFoundError","data":{"message":"Model not found: auto/."}}}`},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := w.o.runAgentWithGates(ctx, w.agent, "addr:4096", "ses-1", "go", ex)
+	var te *AgentTurnError
+	if !errors.As(err, &te) || te.Name != "ProviderModelNotFoundError" || te.Message != "Model not found: auto/." {
+		t.Fatalf("err = %v, want the session error", err)
+	}
+	if isRetryable(fmt.Errorf("send message: %w", te)) {
+		t.Error("an unknown model must not be retried")
+	}
+}
+
+func TestSessionErrorFor(t *testing.T) {
+	if sessionErrorFor(`{"sessionID":"a"}`, "a") != nil {
+		t.Error("no error field: want nil")
+	}
+	if sessionErrorFor(`not json`, "a") != nil {
+		t.Error("bad json: want nil")
+	}
+	if te := sessionErrorFor(`{"error":{"data":{"message":"m"}}}`, "a"); te == nil || te.Name != "SessionError" || te.Message != "m" {
+		t.Errorf("no session id or name: %+v", te)
 	}
 }

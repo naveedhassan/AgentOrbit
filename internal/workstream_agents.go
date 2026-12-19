@@ -15,6 +15,9 @@ import (
 const (
 	EventAgentMessage = "agent_message" // a worker wrote to the lead (message_lead)
 	EventInterrupted  = "interrupted"   // a worker's turn was aborted
+	// EventMessageFailed: a resumed worker turn (message_agent) failed after
+	// it had started, so the worker never got the lead's message.
+	EventMessageFailed = "message_failed"
 )
 
 // ErrAgentNotRunning means the execution has no running turn to interrupt.
@@ -110,7 +113,7 @@ func (o *Orchestrator) endExecution(ctx context.Context, execID string) error {
 	if err := o.transition(ex, StateCompleted, "ended after its done report", nil); err != nil {
 		return err
 	}
-	o.cleanupContainer(ex)
+	o.releaseContainer(ex)
 	return nil
 }
 

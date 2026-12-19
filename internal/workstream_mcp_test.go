@@ -15,11 +15,15 @@ type wsEnv struct {
 	*testEnv
 	ws  *WorkstreamManager
 	mcp *WorkstreamMCP
+	// leadTmpl and workerTmpl are the compiled template ids of the default
+	// built-in factory's lead and worker, which new workstreams run.
+	leadTmpl, workerTmpl string
 }
 
 func newWSEnv(t *testing.T) *wsEnv {
 	t.Helper()
 	e := newTestEnv(t)
+	// The legacy templates stay for unpinned workstreams.
 	for _, id := range []string{RoleLead, RoleWorker} {
 		e.tmpls.templates[id] = &AgentTemplate{
 			ID: id, Name: id, CredentialRequirements: []string{"orchestrator"},
@@ -28,7 +32,13 @@ func newWSEnv(t *testing.T) *wsEnv {
 	}
 	ws := NewWorkstreamManager(e.store, e.cfg)
 	ws.SetLauncher(e.o, e.tmpls)
-	return &wsEnv{testEnv: e, ws: ws, mcp: NewWorkstreamMCP(ws)}
+	reg := seedFactories(t, e, ws)
+	c, err := reg.Published(DefaultFactory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &wsEnv{testEnv: e, ws: ws, mcp: NewWorkstreamMCP(ws),
+		leadTmpl: c.TemplateID("lead"), workerTmpl: c.TemplateID("worker")}
 }
 
 // newWorkstream creates a workstream (which starts its lead) and returns it
@@ -64,7 +74,7 @@ func TestCreateWorkstreamStartsLeadFromTemplateWithGoal(t *testing.T) {
 		t.Fatalf("stored = %+v", stored)
 	}
 	lead := w.get(t, ws.LeadExecutionID)
-	if lead.TemplateID != RoleLead || lead.State != StateQueued {
+	if lead.TemplateID != w.leadTmpl || lead.State != StateQueued {
 		t.Fatalf("lead = %s in %s", lead.TemplateID, lead.State)
 	}
 	if !strings.Contains(string(lead.Params), "build the thing") || !strings.Contains(string(lead.Params), "github.com/o/r") {
@@ -89,7 +99,7 @@ func TestCreateWorkstreamStartsLeadFromTemplateWithGoal(t *testing.T) {
 
 func TestCreateWorkstreamWithoutLeadTemplateFailsAndLeavesNothing(t *testing.T) {
 	w := newWSEnv(t)
-	delete(w.tmpls.templates, RoleLead)
+	delete(w.tmpls.templates, w.leadTmpl)
 	if _, err := w.ws.CreateWorkstream("", "Ship it", "", "goal"); err == nil {
 		t.Fatal("expected an error")
 	}
@@ -210,7 +220,7 @@ func TestStartWorkerQueuesLinkedExecutionAndOwnsTask(t *testing.T) {
 	}
 	res := out.(map[string]any)
 	ex := w.get(t, res["execution_id"].(string))
-	if ex.State != StateQueued || ex.TemplateID != RoleWorker || res["state"] != StateQueued {
+	if ex.State != StateQueued || ex.TemplateID != w.workerTmpl || res["state"] != StateQueued {
 		t.Fatalf("worker = %s in %s", ex.TemplateID, ex.State)
 	}
 	for _, want := range []string{"TASK-1", "Add login", "Implement the login page", "bcrypt", "github.com/o/r"} {

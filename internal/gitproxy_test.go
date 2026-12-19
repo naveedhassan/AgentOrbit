@@ -531,3 +531,74 @@ func TestParseGitRepo(t *testing.T) {
 		}
 	}
 }
+
+// The wip push runs wipScript in the sandbox; here it runs against a real
+// clone through the proxy, as the worker's sandbox (127.0.0.1).
+func TestGitProxyAcceptsWIPPushFromWipScript(t *testing.T) {
+	g := newGitEnv(t)
+	dir := t.TempDir()
+	mustGit(t, dir, "clone", g.remote(), "r")
+	work := filepath.Join(dir, "r")
+	branch := TaskBranch(g.ws.ID, "TASK-1")
+	mustGit(t, work, "checkout", "-b", branch)
+	os.WriteFile(filepath.Join(work, "half-done.txt"), []byte("not committed\n"), 0o644)
+
+	run := func() string {
+		cmd := exec.Command("bash", "-c", wipScript, "wip", "timeout", branch+"-wip")
+		cmd.Env = append(os.Environ(), "WORKSPACE_DIR="+work, "WORKSPACE_TASK=TASK-1",
+			"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "HOME="+t.TempDir())
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("wip script: %v\n%s", err, out)
+		}
+		return string(out)
+	}
+	if out := run(); !strings.Contains(out, "WIP_PUSHED") {
+		t.Fatalf("wip script output:\n%s", out)
+	}
+	if got := g.gh.branches(t); !strings.Contains(got, "refs/heads/"+branch+"-wip") {
+		t.Fatalf("upstream branches = %q", got)
+	}
+	files := mustGit(t, g.gh.bare, "ls-tree", "--name-only", "refs/heads/"+branch+"-wip")
+	if !strings.Contains(files, "half-done.txt") {
+		t.Errorf("wip branch files = %q", files)
+	}
+	msg := mustGit(t, g.gh.bare, "log", "-1", "--format=%s", "refs/heads/"+branch+"-wip")
+	if strings.TrimSpace(msg) != "wip(timeout): TASK-1" {
+		t.Errorf("commit message = %q", msg)
+	}
+}
+
+// Work the worker already pushed to its task branch is not unfinished.
+func TestWIPScriptSkipsPushedWork(t *testing.T) {
+	g := newGitEnv(t)
+	dir := t.TempDir()
+	mustGit(t, dir, "clone", g.remote(), "r")
+	work := filepath.Join(dir, "r")
+	branch := TaskBranch(g.ws.ID, "TASK-1")
+	mustGit(t, work, "checkout", "-b", branch)
+	os.WriteFile(filepath.Join(work, "done.txt"), []byte("done\n"), 0o644)
+	mustGit(t, work, "add", ".")
+	mustGit(t, work, "commit", "-m", "done")
+	mustGit(t, work, "push", "origin", branch) // no -u, as workers are told
+
+	cmd := exec.Command("bash", "-c", wipScript, "wip", "failed", branch+"-wip")
+	cmd.Env = append(os.Environ(), "WORKSPACE_DIR="+work, "WORKSPACE_BRANCH="+branch,
+		"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "HOME="+t.TempDir())
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "WIP_CLEAN" {
+		t.Fatalf("out = %q err = %v", out, err)
+	}
+	if got := g.gh.branches(t); strings.Contains(got, "-wip") {
+		t.Errorf("a -wip branch was pushed for finished work: %q", got)
+	}
+}
+
+func TestWIPScriptWithoutRepoDoesNothing(t *testing.T) {
+	cmd := exec.Command("bash", "-c", wipScript, "wip", "failed", "ws-x/T-wip")
+	cmd.Env = append(os.Environ(), "WORKSPACE_DIR="+t.TempDir())
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "WIP_NONE" {
+		t.Fatalf("out = %q err = %v", out, err)
+	}
+}

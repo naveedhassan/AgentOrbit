@@ -18,24 +18,25 @@ export const INVOLVEMENT: { autonomy: Autonomy; label: string; hint: string }[] 
 
 /**
  * Create-workstream modal (mockup screen 2), opened from the sidebar and the empty state.
- * Starters are option cards; below them: where it runs, repository and advanced (autonomy).
- * Deviation from the mockup: a Name input and a Goal box are added because the create API
- * needs a title and the lead starts from the goal. There is no model picker: the API and the
- * settings expose no model for creation, so models come from the starter's templates.
+ * Published factories are option cards; below them: where it runs, repository and advanced
+ * (autonomy). Deviation from the mockup: a Name input and a Goal box are added because the
+ * create API needs a title and the lead starts from the goal. There is no model picker: models
+ * come from the factory's workers. The goal prompt and hints come from the factory's
+ * x-agentorbit block. With no factory chosen the server uses its default factory.
  * Finishing creates the workstream and opens its chat (there is no draft state).
  */
 export function SetupWizard({ onCancel }: { onCancel: () => void }) {
   const nav = useNavigate()
   const qc = useQueryClient()
-  const starters = useQuery({ queryKey: ['starters'], queryFn: api.starters })
+  const factories = useQuery({ queryKey: ['factories'], queryFn: api.factories })
   const [compute, setCompute] = useState(COMPUTE_OPTIONS[0].id)
-  const [starterId, setStarterId] = useState('')
+  const [factoryName, setFactoryName] = useState('')
   const [title, setTitle] = useState('')
   const [repo, setRepo] = useState('')
   const [goal, setGoal] = useState('')
   const [autonomy, setAutonomy] = useState<Autonomy | ''>('')
-  const starter = starters.data?.find((s) => s.id === starterId)
-  const effective: Autonomy = autonomy || starter?.settings.autonomy || 'low'
+  const factory = factories.data?.find((f) => f.name === factoryName)
+  const effective: Autonomy = autonomy || factory?.settings.autonomy || 'low'
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -46,7 +47,7 @@ export function SetupWizard({ onCancel }: { onCancel: () => void }) {
   }, [onCancel])
 
   const create = useMutation({
-    mutationFn: () => api.createWorkstream({ title, repo_url: repo, goal, starter: starterId || undefined, autonomy: effective }),
+    mutationFn: () => api.createWorkstream({ title, repo_url: repo, goal, factory: factoryName || undefined, autonomy: effective }),
     onSuccess: (ws) => {
       qc.invalidateQueries({ queryKey: ['workstreams'] })
       nav(`/workstreams/${ws.id}`)
@@ -65,22 +66,22 @@ export function SetupWizard({ onCancel }: { onCancel: () => void }) {
       <div className="modal" role="dialog" aria-modal="true" aria-labelledby="new-ws-title">
         <div className="mono muted">New workstream</div>
         <h3 id="new-ws-title">
-          Start with a <u>starter</u>
+          Start from a <u>factory</u>
         </h3>
-        {starters.isLoading && <p className="muted">Loading...</p>}
-        {starters.isError && <p className="error">Could not load starters.</p>}
-        <div role="radiogroup" aria-label="Starter">
-          {starters.data?.map((s) => (
+        {factories.isLoading && <p className="muted">Loading...</p>}
+        {factories.isError && <p className="error">Could not load factories.</p>}
+        <div className="opts" role="radiogroup" aria-label="Factory">
+          {factories.data?.map((f) => (
             <button
-              key={s.id}
+              key={f.id}
               type="button"
               role="radio"
-              aria-checked={starterId === s.id}
-              className={starterId === s.id ? 'opt sel' : 'opt'}
-              onClick={() => setStarterId(s.id)}
+              aria-checked={factoryName === f.name}
+              className={factoryName === f.name ? 'opt sel' : 'opt'}
+              onClick={() => setFactoryName(f.name)}
             >
-              <b>{s.title}</b>
-              <span>{s.description}</span>
+              <b>{f.title}</b>
+              <span>{f.description}</span>
             </button>
           ))}
         </div>
@@ -94,11 +95,11 @@ export function SetupWizard({ onCancel }: { onCancel: () => void }) {
         <div className="field">
           <label>
             Goal
-            <textarea value={goal} onChange={(e) => setGoal(e.target.value)} rows={3} placeholder={starter?.goal_prompt} />
+            <textarea value={goal} onChange={(e) => setGoal(e.target.value)} rows={3} placeholder={factory?.goal_prompt} />
           </label>
-          {starter && (
+          {factory && (
             <ul className="muted" data-testid="goal-hints">
-              {starter.goal_hints.map((h) => (
+              {factory.goal_hints.map((h) => (
                 <li key={h}>{h}</li>
               ))}
             </ul>
@@ -133,7 +134,7 @@ export function SetupWizard({ onCancel }: { onCancel: () => void }) {
             ))}
           </div>
           <p className="muted" data-testid="autonomy-hint">
-            {INVOLVEMENT.find((o) => o.autonomy === effective)?.hint} Models follow the starter's agent templates.
+            {INVOLVEMENT.find((o) => o.autonomy === effective)?.hint} Models follow the factory's workers.
           </p>
         </div>
         {create.isError && <p className="error">{(create.error as Error).message}</p>}

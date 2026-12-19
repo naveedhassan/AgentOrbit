@@ -192,6 +192,9 @@ func (o *Orchestrator) recoverResumedTurn(ctx context.Context, ex *Execution, ms
 		log.Printf("recovery: exec %s redo failed: %v", ex.ID[:8], err)
 		if wait.settleOnError {
 			o.transition(ex, StateCompleted, "recovery: redo failed: "+err.Error(), nil)
+			if o.onResumeFailed != nil {
+				o.onResumeFailed(ex.ID, err)
+			}
 		} else {
 			o.handleExecutionError(ex, fmt.Errorf("recovery: redo resumed turn: %w", err))
 		}

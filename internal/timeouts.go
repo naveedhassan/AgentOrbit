@@ -1,6 +1,10 @@
 package internal
 
-import "time"
+import (
+	"time"
+
+	"agentorbit/internal/factory"
+)
 
 // Default timeouts by workstream role: the activity timeout fires when an
 // agent has been silent that long, the ceiling is a wall-clock limit. Other
@@ -31,4 +35,27 @@ func timeoutsFor(cfg *Config, tmpl *AgentTemplate, role string) (activity, ceili
 		}
 	}
 	return activity, ceiling
+}
+
+// IdleTimeoutFor is how long the template's container stays up after a turn
+// ends: min(x-agentorbit.idleTimeoutMinutes, MAX_IDLE_TIMEOUT). Factory
+// workers carry idleTimeoutMinutes (10 unless set); a template without it
+// (the built-in and hand-written ones) keeps today's behaviour, 0: the
+// container is removed when the turn ends.
+func IdleTimeoutFor(cfg *Config, tmpl *AgentTemplate) time.Duration {
+	if tmpl == nil || tmpl.IdleTimeoutMinutes == nil || *tmpl.IdleTimeoutMinutes <= 0 {
+		return 0
+	}
+	idle := time.Duration(*tmpl.IdleTimeoutMinutes) * time.Minute
+	limit := time.Duration(factory.MaxIdleTimeoutMinutes) * time.Minute
+	if cfg != nil && cfg.MaxIdleTimeout != 0 {
+		limit = cfg.MaxIdleTimeout
+	}
+	if limit <= 0 {
+		return 0
+	}
+	if idle > limit {
+		idle = limit
+	}
+	return idle
 }

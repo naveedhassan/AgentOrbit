@@ -180,7 +180,7 @@ export function PRPage({ wsId, number }: { wsId: string; number: number }) {
                 <b>{detail.author}</b>
               </p>
               <pre>{detail.body || '(no description)'}</pre>
-              <p style={{ marginTop: 12 }}>
+              <p className="section-gap">
                 <b>Activity</b>
               </p>
               {conversation.length === 0 && <p className="muted">No comments or reviews yet.</p>}

@@ -13,11 +13,12 @@ import (
 	"time"
 )
 
-// EgressProxy is an HTTP CONNECT forward proxy for sandbox containers, which
-// sit on an internal Docker network with no route out. The sandbox is
-// identified by source IP; the destination host must match the template's
-// egress_allow list (or the global default list). Everything else is refused
-// and logged.
+// EgressProxy is a forward proxy for sandbox containers, which sit on an
+// internal Docker network with no route out. HTTPS goes through CONNECT
+// tunnels; plain-HTTP GET and HEAD (apt and other package mirrors) are
+// forwarded too. The sandbox is identified by source IP or token; the
+// destination host must match the template's egress_allow list (or the global
+// default list). Everything else is refused and logged.
 type EgressProxy struct {
 	store        *Store
 	registry     *TemplateRegistry
@@ -96,8 +97,7 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodConnect {
-		log.Printf("egress proxy: deny sandbox %s: %s %s (only CONNECT is supported)", sb.ID, r.Method, r.Host)
-		http.Error(w, "only CONNECT is supported", http.StatusMethodNotAllowed)
+		p.forwardHTTP(w, r, sb)
 		return
 	}
 
@@ -106,44 +106,9 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad target", http.StatusBadRequest)
 		return
 	}
-	port, _ := strconv.Atoi(portStr)
-
-	allow := append([]string(nil), p.defaultAllow...)
-	if tmpl := p.registry.Get(sb.TemplateID); tmpl != nil {
-		allow = append(allow, tmpl.EgressAllow...)
-	}
-	portOK := false
-	for _, ap := range p.allowedPorts {
-		if ap == port {
-			portOK = true
-		}
-	}
-	if !portOK || !egressHostAllowed(host, allow) {
-		log.Printf("egress proxy: deny sandbox %s (template %s): %s", sb.ID, sb.TemplateID, r.Host)
-		reason := fmt.Sprintf("%s is not on the egress allowlist of template %q", host, sb.TemplateID)
-		if !portOK {
-			reason = fmt.Sprintf("port %d is not allowed", port)
-		}
-		denyEgress(w, reason)
+	ips, ok := p.admit(w, r, sb, host, portStr)
+	if !ok {
 		return
-	}
-
-	ips := []net.IP{net.ParseIP(host)}
-	if ips[0] == nil {
-		ips, err = p.lookup(r.Context(), host)
-		if err != nil || len(ips) == 0 {
-			http.Error(w, "resolve failed", http.StatusBadGateway)
-			return
-		}
-	}
-	if !p.allowPrivate {
-		for _, ip := range ips {
-			if isPrivateIP(ip) {
-				log.Printf("egress proxy: deny sandbox %s: %s resolves to non-public address %s", sb.ID, host, ip)
-				denyEgress(w, host+" resolves to a non-public address")
-				return
-			}
-		}
 	}
 
 	upstream, err := p.dial(r.Context(), "tcp", net.JoinHostPort(ips[0].String(), portStr))
@@ -188,4 +153,117 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 	client.Close()
 	upstream.Close()
+}
+
+// admit applies the egress policy to host:port for sandbox sb: an allowed
+// port, a host on the allowlist, and (unless allowPrivate) only public
+// addresses. It answers the request itself when it refuses, and returns the
+// resolved addresses to dial (dialing them, not the name, keeps a second DNS
+// answer from pointing somewhere else).
+func (p *EgressProxy) admit(w http.ResponseWriter, r *http.Request, sb *Sandbox, host, portStr string) ([]net.IP, bool) {
+	port, _ := strconv.Atoi(portStr)
+	var err error
+
+	allow := append([]string(nil), p.defaultAllow...)
+	if tmpl := p.registry.Get(sb.TemplateID); tmpl != nil {
+		allow = append(allow, tmpl.EgressAllow...)
+	}
+	portOK := false
+	for _, ap := range p.allowedPorts {
+		if ap == port {
+			portOK = true
+		}
+	}
+	if !portOK || !egressHostAllowed(host, allow) {
+		log.Printf("egress proxy: deny sandbox %s (template %s): %s", sb.ID, sb.TemplateID, r.Host)
+		reason := fmt.Sprintf("%s is not on the egress allowlist of template %q", host, sb.TemplateID)
+		if !portOK {
+			reason = fmt.Sprintf("port %d is not allowed", port)
+		}
+		denyEgress(w, reason)
+		return nil, false
+	}
+
+	ips := []net.IP{net.ParseIP(host)}
+	if ips[0] == nil {
+		ips, err = p.lookup(r.Context(), host)
+		if err != nil || len(ips) == 0 {
+			http.Error(w, "resolve failed", http.StatusBadGateway)
+			return nil, false
+		}
+	}
+	if !p.allowPrivate {
+		for _, ip := range ips {
+			if isPrivateIP(ip) {
+				log.Printf("egress proxy: deny sandbox %s: %s resolves to non-public address %s", sb.ID, host, ip)
+				denyEgress(w, host+" resolves to a non-public address")
+				return nil, false
+			}
+		}
+	}
+
+	return ips, true
+}
+
+// hopHeaders are not forwarded (RFC 9110 7.6.1), nor are the sandbox's own
+// identity headers.
+var hopHeaders = []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
+	"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade", IdentityTokenHeader}
+
+// forwardHTTP forwards a plain-HTTP GET or HEAD (absolute-form request URI)
+// under the same policy as CONNECT. Redirects are returned to the client,
+// which asks the proxy again, so every hop is checked.
+func (p *EgressProxy) forwardHTTP(w http.ResponseWriter, r *http.Request, sb *Sandbox) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		log.Printf("egress proxy: deny sandbox %s: %s %s (only CONNECT, GET and HEAD)", sb.ID, r.Method, r.Host)
+		http.Error(w, "only CONNECT, and GET or HEAD on http:// URLs, are supported", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL == nil || r.URL.Scheme != "http" || r.URL.Host == "" {
+		http.Error(w, "plain-HTTP requests must use an absolute http:// URL", http.StatusBadRequest)
+		return
+	}
+	host, portStr := r.URL.Hostname(), r.URL.Port()
+	if portStr == "" {
+		portStr = "80"
+	}
+	ips, ok := p.admit(w, r, sb, host, portStr)
+	if !ok {
+		return
+	}
+	out := r.Clone(r.Context())
+	out.RequestURI = ""
+	for _, h := range hopHeaders {
+		out.Header.Del(h)
+	}
+	if c := r.Header.Get("Connection"); c != "" {
+		for _, f := range strings.Split(c, ",") {
+			out.Header.Del(strings.TrimSpace(f))
+		}
+	}
+	addr := net.JoinHostPort(ips[0].String(), portStr)
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           func(ctx context.Context, network, _ string) (net.Conn, error) { return p.dial(ctx, network, addr) },
+		ResponseHeaderTimeout: 60 * time.Second,
+		DisableKeepAlives:     true,
+	}
+	defer tr.CloseIdleConnections()
+	resp, err := tr.RoundTrip(out)
+	if err != nil {
+		http.Error(w, "upstream request failed", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	for _, h := range hopHeaders {
+		resp.Header.Del(h)
+	}
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
+	log.Printf("egress proxy: allow sandbox %s (template %s): %s http://%s", sb.ID, sb.TemplateID, r.Method, net.JoinHostPort(host, portStr))
 }

@@ -475,6 +475,21 @@ func (s *HostScheduler) EnsureFor(execID string, want map[string]string, localOn
 			return "", false, err
 		}
 	}
+	if workstream && !localOnly {
+		// A task's workers share one working tree, which lives on the host
+		// its earlier workers ran on: keep the task there while it can run.
+		if key := s.store.WorkspaceKey(execID); key != execID {
+			if prev := s.store.WorkspaceHost(key); prev != "" {
+				ok, full, err := s.placeOn(execID, prev, want)
+				if err != nil || ok {
+					return prev, ok, err
+				}
+				if full {
+					return "", false, nil // wait for a slot there rather than lose the tree
+				}
+			}
+		}
+	}
 	id, err := s.place(execID, want, localOnly, workstream)
 	if err != nil {
 		if errors.Is(err, ErrNoCapacity) || errors.Is(err, ErrNoMatchingHost) {
@@ -574,10 +589,42 @@ func (r *HostRouter) CreateContainer(name, pw, execID, tmpl string, ds []string)
 	})
 }
 
+// SelfStarting asks the runtime of the host the execution runs on.
+func (r *HostRouter) SelfStarting(execID, tmpl string) bool {
+	hostID := LocalHostID
+	if h := r.store.ExecutionHost(execID); h != "" {
+		hostID = h
+	}
+	rt, err := r.reg.Runtime(hostID)
+	return err == nil && rt.SelfStarting(execID, tmpl)
+}
+
 func (r *HostRouter) CreateContainerSuspended(name, pw, execID, tmpl string, ds []string) (string, string, error) {
 	return r.createOn(name, execID, func(rt ContainerRuntime) (string, string, error) {
 		return rt.CreateContainerSuspended(name, pw, execID, tmpl, ds)
 	})
+}
+
+func (r *HostRouter) ContainerExit(id string) (bool, int, string) {
+	rt, err := r.rt(id)
+	if err != nil {
+		return false, 0, ""
+	}
+	return rt.ContainerExit(id)
+}
+
+// RemoveWorkspace removes a working tree (by key) on the host its latest
+// execution ran on.
+func (r *HostRouter) RemoveWorkspace(key string) error {
+	hostID := LocalHostID
+	if h := r.store.WorkspaceHost(key); h != "" {
+		hostID = h
+	}
+	rt, err := r.reg.Runtime(hostID)
+	if err != nil {
+		return err
+	}
+	return rt.RemoveWorkspace(key)
 }
 
 func (r *HostRouter) StopContainer(id string) error {
@@ -760,3 +807,32 @@ func (r *HostRouter) ListContainers(prefixes ...string) ([]DockerContainer, erro
 }
 
 var _ ContainerRuntime = (*HostRouter)(nil)
+
+// placeOn assigns execID to hostID when that host is active, matches the
+// labels, may run workstream agents and has a free slot (ok). full says the
+// host could take it but has no free slot now; neither means the host is
+// unusable and the execution goes elsewhere.
+func (s *HostScheduler) placeOn(execID, hostID string, want map[string]string) (ok, full bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h, err := s.store.GetHost(hostID)
+	if err != nil || h == nil || h.Status != HostActive || !labelsMatch(h.Labels, want) {
+		return false, false, nil
+	}
+	if h.ID != LocalHostID && !h.Options.AllowWorkstreams {
+		return false, false, nil
+	}
+	if h.Capacity > 0 {
+		load, err := s.store.HostLoad()
+		if err != nil {
+			return false, false, err
+		}
+		if load[h.ID] >= h.Capacity {
+			return false, true, nil
+		}
+	}
+	if err := s.store.SetExecutionHost(execID, hostID); err != nil {
+		return false, false, err
+	}
+	return true, false, nil
+}

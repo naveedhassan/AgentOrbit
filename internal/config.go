@@ -44,19 +44,27 @@ type Config struct {
 	NotifyAllowPrivateWebhooks bool   // NOTIFY_ALLOW_PRIVATE_WEBHOOKS: notification webhooks may target private addresses
 	HostBindMounts             bool   // host-run mode: bind-mount DataRoot/{artifacts,workstreams} instead of named volumes
 	WorkstreamsVolume          string // docker volume holding per-workstream shared folders (mounted at DataRoot/workstreams)
-	ArtifactMaxDownloadSize    int64
-	ArtifactRetentionDefault   string
-	SessionRetention           string
-	PoolAcquireTimeout         time.Duration
-	OrchestratorInternalURL    string
-	GitHubBaseURL              string   // git host the git proxy forwards to
-	GitHubAPIURL               string   // GitHub REST API base used by open_pr
-	EgressProxyAddr            string   // listen address of the CONNECT proxy; empty disables it
-	EgressProxyURL             string   // proxy URL as seen from inside a sandbox
-	EgressDefaultAllow         []string // domains allowed for every template
-	SandboxMemory              string
-	SandboxCPUs                string
-	SandboxPidsLimit           int
+	WorkspacesVolume           string // docker volume holding per-execution working trees (mounted at DataRoot/workspaces)
+	ToolboxVolume              string // docker volume with /opt/agentorbit (opencode, jq, gosu, entrypoint) for runner images
+	MaxSandboxCPUs             string // cap on a runner's instanceShape.vcpus
+	MaxSandboxMemory           string // cap on a runner's instanceShape.memoryGb
+	// MaxIdleTimeout caps a template's idle keep-alive (MAX_IDLE_TIMEOUT,
+	// minutes or a Go duration). 0 means only the schema bound (240m); a
+	// negative value turns idle keep-alive off.
+	MaxIdleTimeout           time.Duration
+	ArtifactMaxDownloadSize  int64
+	ArtifactRetentionDefault string
+	SessionRetention         string
+	PoolAcquireTimeout       time.Duration
+	OrchestratorInternalURL  string
+	GitHubBaseURL            string   // git host the git proxy forwards to
+	GitHubAPIURL             string   // GitHub REST API base used by open_pr
+	EgressProxyAddr          string   // listen address of the CONNECT proxy; empty disables it
+	EgressProxyURL           string   // proxy URL as seen from inside a sandbox
+	EgressDefaultAllow       []string // domains allowed for every template
+	SandboxMemory            string
+	SandboxCPUs              string
+	SandboxPidsLimit         int
 }
 
 func (c *Config) SandboxURL(subdomain string) string {
@@ -100,6 +108,10 @@ func LoadConfig() (*Config, error) {
 		LLMProviderBaseURL:       getEnv("LLM_PROVIDER_BASE_URL", "https://openrouter.ai/api/v1"),
 		ArtifactsVolume:          getEnv("ARTIFACTS_VOLUME", "agentorbit_artifacts"),
 		WorkstreamsVolume:        getEnv("WORKSTREAMS_VOLUME", "agentorbit_workstreams"),
+		WorkspacesVolume:         getEnv("WORKSPACES_VOLUME", "agentorbit_workspaces"),
+		ToolboxVolume:            getEnv("TOOLBOX_VOLUME", "agentorbit_toolbox"),
+		MaxSandboxCPUs:           getEnv("MAX_SANDBOX_CPUS", "8"),
+		MaxSandboxMemory:         getEnv("MAX_SANDBOX_MEMORY", "16g"),
 		ArtifactMaxDownloadSize:  50 * 1024 * 1024,
 		ArtifactRetentionDefault: getEnv("ARTIFACT_RETENTION_DEFAULT", "720h"),
 		SessionRetention:         getEnv("SESSION_RETENTION", "720h"),
@@ -124,6 +136,17 @@ func LoadConfig() (*Config, error) {
 			return nil, fmt.Errorf("SANDBOX_PIDS_LIMIT must be a positive integer")
 		}
 		cfg.SandboxPidsLimit = n
+	}
+
+	if v := os.Getenv("MAX_IDLE_TIMEOUT"); v != "" {
+		d, err := parseMinutes(v)
+		if err != nil || d < 0 {
+			return nil, fmt.Errorf("MAX_IDLE_TIMEOUT must be minutes (e.g. 30) or a duration (e.g. 2h)")
+		}
+		if d == 0 {
+			d = -1 // 0 turns idle keep-alive off
+		}
+		cfg.MaxIdleTimeout = d
 	}
 
 	cfg.WorkerCap = DefaultWorkerCap
@@ -154,6 +177,14 @@ func LoadConfig() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// parseMinutes reads a bare integer as minutes, anything else as a Go duration.
+func parseMinutes(v string) (time.Duration, error) {
+	if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+		return time.Duration(n) * time.Minute, nil
+	}
+	return time.ParseDuration(strings.TrimSpace(v))
 }
 
 func splitList(v string) []string {

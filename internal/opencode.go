@@ -410,6 +410,28 @@ type SessionStatus struct {
 	Status string `json:"status"`
 }
 
+// SessionBusy reports whether sessionID is running a turn: GET /session/status
+// answers a map of the busy sessions ({} when all are idle).
+func (c *OpenCodeClient) SessionBusy(ctx context.Context, addr, sessionID string) (bool, error) {
+	resp, err := c.doRequest(ctx, "GET", fmt.Sprintf("http://%s/session/status", addr), nil)
+	if err != nil {
+		return false, fmt.Errorf("session status: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(resp.Body)
+		return false, fmt.Errorf("session status: status %d: %s", resp.StatusCode, string(data))
+	}
+	var m map[string]struct {
+		Type string `json:"type"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+		return false, fmt.Errorf("decode session status: %w", err)
+	}
+	st, ok := m[sessionID]
+	return ok && st.Type != "" && st.Type != "idle", nil
+}
+
 func (c *OpenCodeClient) GetSessionStatus(ctx context.Context, addr string) (*SessionStatus, error) {
 	url := fmt.Sprintf("http://%s/session/status", addr)
 	resp, err := c.doRequest(ctx, "GET", url, nil)
@@ -608,4 +630,31 @@ func decodePermissionAliases(data string, ev *PermissionEvent) {
 	if ev.MessageID == "" {
 		ev.MessageID = alt.MessageID
 	}
+}
+
+// sessionErrorFor decodes a session.error event's properties
+// ({"sessionID":..., "error":{"name":..., "data":{"message":...}}}) into a
+// turn error, or nil when it is about another session or carries no error.
+// An abort (interrupt_agent) is reported like the blocking send reports it.
+func sessionErrorFor(props, sessionID string) *AgentTurnError {
+	var ev struct {
+		SessionID string `json:"sessionID"`
+		Error     *struct {
+			Name string `json:"name"`
+			Data struct {
+				Message string `json:"message"`
+			} `json:"data"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(props), &ev); err != nil || ev.Error == nil {
+		return nil
+	}
+	if ev.SessionID != "" && ev.SessionID != sessionID {
+		return nil
+	}
+	name := ev.Error.Name
+	if name == "" {
+		name = "SessionError"
+	}
+	return &AgentTurnError{Name: name, Message: ev.Error.Data.Message}
 }

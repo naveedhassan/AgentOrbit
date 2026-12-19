@@ -10,13 +10,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"agentorbit/internal/factory"
 )
 
 func (s *Server) registerWorkstreamRoutes() {
 	s.registerSPARoutes()
 	s.mux.HandleFunc("/api/workstreams", s.requireAuth(s.handleWorkstreams))
 	s.mux.HandleFunc("/api/workstreams/", s.requireAuth(s.handleWorkstreams))
-	s.mux.HandleFunc("/api/starters", s.requireAuth(s.handleStarters))
+	s.mux.HandleFunc("/api/factories", s.requireAuth(s.handleFactoriesList))
+	s.mux.HandleFunc("/api/factories/", s.requireAuth(s.handleFactoryEditor))
 	s.mux.HandleFunc("/api/pr-inbox", s.requireAuth(s.handlePRInbox))
 	s.registerHostRoutes()
 }
@@ -29,8 +32,11 @@ type createWorkstreamRequest struct {
 	Title   string `json:"title"`
 	RepoURL string `json:"repo_url"`
 	Goal    string `json:"goal"`
-	// Wizard fields: a starter id (its default settings apply) and the
-	// involvement choice, which maps to autonomy and overrides the starter.
+	// Wizard fields: a factory (id or name; its published version is pinned
+	// and its x-agentorbit settings apply) and the involvement choice, which
+	// maps to autonomy and overrides the factory's. Starter is the
+	// pre-factory name of Factory (built-in factories keep the starter ids).
+	Factory  string `json:"factory,omitempty"`
 	Starter  string `json:"starter,omitempty"`
 	Autonomy string `json:"autonomy,omitempty"`
 }
@@ -79,6 +85,32 @@ func (s *Server) handleWorkstreams(w http.ResponseWriter, r *http.Request) {
 		}
 		ws, err := s.workstreams.SetStateFor(userFrom(r), parts[2], req.State)
 		s.writeWorkstreamResult(w, parts[2], ws, err)
+	case len(parts) == 4 && r.Method == http.MethodPost && parts[3] == "retry":
+		ws, ok := s.loadWorkstream(w, r, parts[2])
+		if !ok {
+			return
+		}
+		var req struct {
+			FactoryVersionID string `json:"factory_version_id"`
+		}
+		if r.ContentLength != 0 {
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSONError(w, "Invalid request body", http.StatusBadRequest)
+				return
+			}
+		}
+		updated, err := s.workstreams.RetryLead(ws.ID, req.FactoryVersionID)
+		switch {
+		case errors.Is(err, ErrNotFailed):
+			writeJSONError(w, err.Error(), http.StatusConflict)
+		case errors.Is(err, ErrInvalidWorkstream):
+			writeJSONError(w, err.Error(), http.StatusBadRequest)
+		case err != nil:
+			log.Printf("retry lead %s: %v", ws.ID, err)
+			writeJSONError(w, "Could not start the lead: "+err.Error(), http.StatusInternalServerError)
+		default:
+			s.writeWorkstreamView(w, updated)
+		}
 	case len(parts) == 4 && r.Method == http.MethodPost && parts[3] == "messages":
 		ws, ok := s.loadWorkstream(w, r, parts[2])
 		if !ok {
@@ -260,6 +292,10 @@ func (s *Server) writeWorkstreamResult(w http.ResponseWriter, id string, ws *Wor
 type workstreamView struct {
 	*Workstream
 	Settings WorkstreamSettings `json:"settings"`
+	// FactoryVersion is the pinned version; NewerFactoryVersion the
+	// factory's published version when newer (offered by Retry).
+	FactoryVersion      *FactoryVersionRef `json:"factory_version,omitempty"`
+	NewerFactoryVersion *FactoryVersionRef `json:"newer_factory_version,omitempty"`
 }
 
 func (s *Server) writeWorkstreamView(w http.ResponseWriter, ws *Workstream) {
@@ -270,7 +306,8 @@ func (s *Server) writeWorkstreamView(w http.ResponseWriter, ws *Workstream) {
 		return
 	}
 	st.Notifications = st.Notifications.masked()
-	writeJSON(w, http.StatusOK, workstreamView{ws, st})
+	pinned, newer := s.workstreams.PinnedAndNewer(ws)
+	writeJSON(w, http.StatusOK, workstreamView{ws, st, pinned, newer})
 }
 
 func (s *Server) handleCreateWorkstream(w http.ResponseWriter, r *http.Request) {
@@ -280,20 +317,30 @@ func (s *Server) handleCreateWorkstream(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	settings := map[string]any{}
-	if req.Starter != "" {
-		st, ok := GetStarter(req.Starter)
-		if !ok {
-			writeJSONError(w, "unknown starter", http.StatusBadRequest)
+	name := req.Factory
+	if name == "" {
+		name = req.Starter
+	}
+	versionID := ""
+	if reg := s.workstreams.Factories(); reg != nil {
+		if name == "" {
+			name = DefaultFactory
+		}
+		c, err := reg.Published(name)
+		if err != nil {
+			writeJSONError(w, "unknown factory", http.StatusBadRequest)
 			return
 		}
-		for k, v := range st.Settings {
-			settings[k] = v
-		}
+		versionID = c.Version.ID
+		settings = factorySettings(c.Factory.XAgentOrbit)
+	} else if name != "" {
+		writeJSONError(w, "factories are not enabled", http.StatusBadRequest)
+		return
 	}
 	if req.Autonomy != "" {
 		settings["autonomy"] = req.Autonomy
 	}
-	ws, err := s.workstreams.CreateWorkstreamWith(userFrom(r).ID, req.Title, req.RepoURL, req.Goal, settings)
+	ws, err := s.workstreams.CreateWorkstreamFrom(userFrom(r).ID, req.Title, req.RepoURL, req.Goal, versionID, settings)
 	if errors.Is(err, ErrInvalidWorkstream) {
 		msg := strings.TrimPrefix(err.Error(), ErrInvalidWorkstream.Error()+": ")
 		writeJSONError(w, msg, http.StatusBadRequest)
@@ -431,19 +478,41 @@ func (s *Server) handleWorkstreamFiles(w http.ResponseWriter, r *http.Request, i
 	writeJSON(w, http.StatusOK, fc)
 }
 
-// handleStarters lists the embedded workstream starters for the wizard.
-func (s *Server) handleStarters(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+// handleFactoriesList serves GET /api/factories: the published factories for
+// the wizard. GET ?all=1 (the editor's list) and POST go to the editor API.
+func (s *Server) handleFactoriesList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || r.URL.Query().Get("all") != "" {
+		s.handleFactoryEditor(w, r)
 		return
 	}
-	list, err := LoadStarters()
+	reg := s.workstreams.Factories()
+	if reg == nil {
+		writeJSON(w, http.StatusOK, []FactorySummary{})
+		return
+	}
+	list, err := publishedFactories(reg)
 	if err != nil {
-		log.Printf("load starters: %v", err)
+		log.Printf("list factories: %v", err)
 		writeJSONError(w, "Internal error", http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+// handleFactoryEditor serves the factory editor API (internal/factory.Handler).
+func (s *Server) handleFactoryEditor(w http.ResponseWriter, r *http.Request) {
+	reg := s.workstreams.Factories()
+	if reg == nil {
+		writeJSONError(w, "factories are not enabled", http.StatusServiceUnavailable)
+		return
+	}
+	h := &factory.Handler{Store: reg.Store(), User: func(r *http.Request) string {
+		if u := userFrom(r); u != nil {
+			return u.ID
+		}
+		return ""
+	}}
+	h.ServeHTTP(w, r)
 }
 
 // handleWorkstreamFilePut writes a shared file. It needs If-Match: <etag> to

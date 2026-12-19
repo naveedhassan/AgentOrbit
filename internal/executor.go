@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"log"
+	"sync"
 	"time"
 )
 
@@ -13,7 +14,16 @@ type Executor struct {
 	templates    *TemplateRegistry
 	cancel       context.CancelFunc
 	lastGC       time.Time
-	hosts        *HostScheduler // nil: every sandbox runs on the local daemon
+	// lastIdleSweep is when kept idle containers past their idle_until were
+	// last removed; that sweep runs every idleSweepInterval, much more often
+	// than the GCInterval sweep of stale last_active sandboxes.
+	lastIdleSweep time.Time
+	hosts         *HostScheduler // nil: every sandbox runs on the local daemon
+
+	// wipInFlight holds timed-out workers whose WIP push is running in the
+	// background; later ticks skip them. wipWG lets tests wait for pushes.
+	wipInFlight sync.Map // execID -> struct{}
+	wipWG       sync.WaitGroup
 }
 
 // SetHostScheduler turns on host placement: a queued execution starts only once
@@ -83,12 +93,18 @@ func (e *Executor) tick(ctx context.Context) {
 	e.processTimedOut(ctx)
 	e.processAwaitingApprovalExpiry(ctx)
 	e.processGC(ctx)
+	e.processIdleExpiry(ctx)
 	e.processArtifactGC(ctx)
 }
 
+// idleSweepInterval is how often kept idle containers past their idle_until
+// are removed: a kept container holds a host slot, so it should not outstay
+// its timeout by up to a whole GCInterval.
+const idleSweepInterval = 10 * time.Second
+
 func (e *Executor) processArtifactGC(ctx context.Context) {
 	_ = ctx
-	processArtifactGC(e.store, e.cfg, e.templates)
+	processArtifactGC(e.store, e.cfg, e.templates, e.orchestrator.manager.RemoveWorkspace)
 }
 
 func (e *Executor) processQueued(ctx context.Context) {
@@ -227,6 +243,32 @@ func (e *Executor) processGC(ctx context.Context) {
 	}
 }
 
+// processIdleExpiry removes containers kept after a turn whose idle timeout
+// ran out; the next resume restores the preserved session into a new
+// container. It runs every idleSweepInterval.
+func (e *Executor) processIdleExpiry(ctx context.Context) {
+	_ = ctx
+	now := e.orchestrator.now()
+	if !e.lastIdleSweep.IsZero() && now.Sub(e.lastIdleSweep) < idleSweepInterval {
+		return
+	}
+	e.lastIdleSweep = now
+	expired, err := e.store.ListExpiredIdleSandboxes(now)
+	if err != nil {
+		log.Printf("gc: list expired idle: %v", err)
+		return
+	}
+	for _, sb := range expired {
+		log.Printf("gc: removing kept container %s (idle until %s)", sb.ContainerID, sb.IdleUntil.Format(time.RFC3339))
+		if sb.ContainerID != "" {
+			if err := e.orchestrator.manager.StopContainer(sb.ContainerID); err != nil {
+				log.Printf("gc: stop %s: %v", sb.ContainerID, err)
+			}
+		}
+		e.store.DeleteSandbox(sb.ID)
+	}
+}
+
 func (e *Executor) processAwaitingApprovalExpiry(ctx context.Context) {
 	cutoff := e.orchestrator.now().Add(-24 * time.Hour)
 	execs, err := e.store.GetByState(StateAwaitingApproval, "updated_at <= ?", cutoff.Format(timeFormat))
@@ -258,6 +300,9 @@ func (e *Executor) processTimedOut(ctx context.Context) {
 	}
 	now := e.orchestrator.now()
 	for _, ex := range execs {
+		if _, busy := e.wipInFlight.Load(ex.ID); busy {
+			continue // its WIP push is still running; it times out when that ends
+		}
 		start := ex.UpdatedAt
 		if ex.StartedAt != nil && !ex.StartedAt.IsZero() {
 			start = *ex.StartedAt
@@ -288,25 +333,51 @@ func (e *Executor) processTimedOut(ctx context.Context) {
 				}
 			}
 		}
-		e.orchestrator.transition(ex, StateTimedOut, "execution timeout", &Execution{Error: reason})
-		e.orchestrator.cleanupContainer(ex)
-
-		// A workstream worker that timed out fails at once. Running it again
-		// from scratch repeats the same wait, and the lead, told by the
-		// failure event, can start a fresh worker with a better brief.
-		if role == RoleWorker {
-			e.orchestrator.transition(ex, StateDeadLetter, "timeout: worker not retried", &Execution{Error: reason})
-		} else if ex.Attempt < ex.MaxAttempts {
-			nextAttempt := ex.Attempt + 1
-			backoff := e.orchestrator.backoffDuration(nextAttempt)
-			nextRetry := e.orchestrator.now().Add(backoff)
-			e.orchestrator.transition(ex, StateRetrying, "timeout: retrying", &Execution{
-				Attempt:     nextAttempt,
-				NextRetryAt: &nextRetry,
-				Error:       reason,
-			})
-		} else {
-			e.orchestrator.transition(ex, StateDeadLetter, "timeout: max attempts", &Execution{Error: reason})
+		if role == RoleWorker && e.orchestrator.needsWIP(ex) {
+			// Save the worker's uncommitted work while its execution still
+			// counts as running (the git proxy refuses ended ones). The push
+			// can take a while, so it runs off the tick; the timeout is
+			// applied when it ends.
+			e.wipInFlight.Store(ex.ID, struct{}{})
+			e.wipWG.Add(1)
+			go func(ex *Execution, reason string) {
+				defer e.wipWG.Done()
+				defer e.wipInFlight.Delete(ex.ID)
+				e.orchestrator.pushWIP(ex, wipReasonFor(StateTimedOut))
+				// The worker may have ended on its own meanwhile.
+				cur, err := e.store.GetExecution(ex.ID)
+				if err != nil || cur == nil || cur.State != StateExecuting {
+					return
+				}
+				e.applyTimeout(cur, role, reason)
+			}(ex, reason)
+			continue
 		}
+		e.applyTimeout(ex, role, reason)
+	}
+}
+
+// applyTimeout ends a timed-out execution: a workstream worker fails at once,
+// anything else retries while it has attempts left.
+func (e *Executor) applyTimeout(ex *Execution, role, reason string) {
+	e.orchestrator.transition(ex, StateTimedOut, "execution timeout", &Execution{Error: reason})
+	e.orchestrator.cleanupContainer(ex)
+
+	// A workstream worker that timed out fails at once. Running it again
+	// from scratch repeats the same wait, and the lead, told by the
+	// failure event, can start a fresh worker with a better brief.
+	if role == RoleWorker {
+		e.orchestrator.transition(ex, StateDeadLetter, "timeout: worker not retried", &Execution{Error: reason})
+	} else if ex.Attempt < ex.MaxAttempts {
+		nextAttempt := ex.Attempt + 1
+		backoff := e.orchestrator.backoffDuration(nextAttempt)
+		nextRetry := e.orchestrator.now().Add(backoff)
+		e.orchestrator.transition(ex, StateRetrying, "timeout: retrying", &Execution{
+			Attempt:     nextAttempt,
+			NextRetryAt: &nextRetry,
+			Error:       reason,
+		})
+	} else {
+		e.orchestrator.transition(ex, StateDeadLetter, "timeout: max attempts", &Execution{Error: reason})
 	}
 }

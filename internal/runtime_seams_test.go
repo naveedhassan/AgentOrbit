@@ -55,7 +55,7 @@ func TestSessionPersistUsesRuntimeExecAndCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := strings.Join(rt.execs, "\n") + "\n" + strings.Join(rt.copies, "\n")
-	for _, want := range []string{"sb-1:sqlite3", "out:sb-1:", "in:sb-2:", "sb-2:chown -R agent:agent"} {
+	for _, want := range []string{"sb-1:sqlite3", "out:sb-1:", "in:sb-2:", "sb-2:chown -R 1000"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing %q in:\n%s", want, joined)
 		}

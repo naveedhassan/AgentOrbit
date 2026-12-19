@@ -1,0 +1,6 @@
+---
+spawnableBy:
+  - lead
+  - ghost
+---
+Code.
