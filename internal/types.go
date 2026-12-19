@@ -53,6 +53,9 @@ type Sandbox struct {
 	LastActive  time.Time `json:"last_active"`
 	CreatedAt   time.Time `json:"created_at"`
 	ContainerIP string    `json:"container_ip,omitempty"`
+	// IdleUntil is set while the container is kept after its execution's
+	// turn ended: a resume before then reuses it, GC removes it after.
+	IdleUntil time.Time `json:"idle_until,omitempty"`
 }
 
 type Execution struct {
@@ -112,6 +115,10 @@ type PendingAction struct {
 	// gates and confidence reviews.
 	Kind     string `json:"kind,omitempty"`
 	Question string `json:"question,omitempty"`
+	// Gate and TaskID are set when the question is a blueprint gate: the
+	// answer is stored on the task under the gate's name.
+	Gate   string `json:"gate,omitempty"`
+	TaskID string `json:"task_id,omitempty"`
 }
 
 // PendingKindQuestion marks a PendingAction created by the ask_user tool.
@@ -210,9 +217,25 @@ type AgentTemplate struct {
 	LLMConfig              *LLMConfig        `json:"llm,omitempty"`
 	DefaultPrompt          string            `json:"default_prompt,omitempty"`
 	EgressAllow            []string          `json:"egress_allow,omitempty"`
-	ActivityTimeout        string            `json:"activity_timeout,omitempty"` // e.g. "30m"; overrides the role default
-	CeilingTimeout         string            `json:"ceiling_timeout,omitempty"`  // e.g. "4h"; wall-clock limit
-	Deleted                bool              `json:"-"`                          // runtime-only, not persisted
+	ActivityTimeout        string            `json:"activity_timeout,omitempty"`     // e.g. "30m"; overrides the role default
+	CeilingTimeout         string            `json:"ceiling_timeout,omitempty"`      // e.g. "4h"; wall-clock limit
+	IdleTimeoutMinutes     *int              `json:"idle_timeout_minutes,omitempty"` // keep the container this long after a turn; nil/0 = remove at once
+	Sandbox                *SandboxSpec      `json:"sandbox,omitempty"`              // the container to run in; nil = the default sandbox
+	Deleted                bool              `json:"-"`                              // runtime-only, not persisted
+}
+
+// SandboxSpec is the container a template runs in, compiled from a factory
+// worker's runner. The zero value is the default sandbox (SANDBOX_IMAGE with
+// the default limits).
+type SandboxSpec struct {
+	Image          string   `json:"image,omitempty"`           // runner.platform.linux.dockerImage; "" = SANDBOX_IMAGE
+	RegistrySecret string   `json:"registry_secret,omitempty"` // credential name for pulling Image
+	CPUs           string   `json:"cpus,omitempty"`            // instanceShape.vcpus; capped by MAX_SANDBOX_CPUS
+	Memory         string   `json:"memory,omitempty"`          // instanceShape.memoryGb as "<n>g"; capped by MAX_SANDBOX_MEMORY
+	SetupCommands  []string `json:"setup_commands,omitempty"`  // run as root in the working tree before the agent starts
+	// BootstrapCommands (runner x-agentorbit) run as root before the git
+	// check and the clone, e.g. to install git.
+	BootstrapCommands []string `json:"bootstrap_commands,omitempty"`
 }
 
 func now() time.Time {

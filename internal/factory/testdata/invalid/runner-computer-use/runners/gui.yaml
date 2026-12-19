@@ -1,0 +1,4 @@
+platform:
+  linux: {dockerImage: x}
+capabilities:
+  computerUse: true

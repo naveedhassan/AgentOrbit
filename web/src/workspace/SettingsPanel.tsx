@@ -60,8 +60,8 @@ export function SettingsPanel({ wsId }: { wsId: string }) {
       {/* Summary rows (mockup). Environment is fixed to Local Docker: it is the only compute option and the API stores none. */}
       <div data-testid="settings-summary">
         <div className="kv"><span>Environment</span><span>Local Docker</span></div>
-        <div className="kv"><span>Orchestrator model</span><span>{lead ?? 'unknown'}</span></div>
-        <div className="kv"><span>Agent model</span><span>{worker ?? (lead ? 'same' : 'unknown')}</span></div>
+        <div className="kv"><span>Orchestrator model</span><span>{lead || 'unknown'}</span></div>
+        <div className="kv"><span>Agent model</span><span>{worker || (lead ? 'same' : 'unknown')}</span></div>
         <div className="kv"><span>Autonomy</span><span>{cap1(ws.settings?.autonomy ?? 'low')}</span></div>
         <div className="kv"><span>Worker cap</span><span>{ws.settings?.worker_cap ?? ws.worker_cap}</span></div>
         <div className="kv"><span>PR auto-fix</span><span>{fixKinds.length ? `On · ${fixKinds.join(', ')}` : 'Off'}</span></div>

@@ -8,8 +8,18 @@ export interface Workstream {
   state: string
   pinned?: boolean
   settings?: WorkstreamSettings
+  /** Factory version the workstream is pinned to. */
+  factory_version_id?: string
+  /** The pinned version's number, and the factory's published version when newer (offered by Retry). */
+  factory_version?: FactoryVersionRef
+  newer_factory_version?: FactoryVersionRef
   created_at: string
   updated_at: string
+}
+
+export interface FactoryVersionRef {
+  id: string
+  n: number
 }
 
 export type TaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'canceled'
@@ -24,6 +34,16 @@ export interface Task {
   pr_url?: string
   depends_on?: string[]
   sort_order?: number
+  /** Factory worker that runs (or last ran) the task. */
+  worker?: string
+  /** Blueprint factories: the task's qualified stage (e.g. work/review, or end). */
+  stage?: string
+  /** Outputs recorded when the task left each stage. */
+  stage_outputs?: Record<string, string>
+  /** Human gates by name: the last answer of each gate the task met; null while open. */
+  gate_answers?: Record<string, string | null>
+  /** Gates of the task's current stage that wait for the user (from the server). */
+  open_gates?: string[]
   created_at: string
   updated_at: string
 }
@@ -41,6 +61,8 @@ export interface AgentInfo {
   task_title?: string
   template: string
   state: string
+  /** Why a failed or dead-lettered agent stopped. */
+  error?: string
   model: string
   model_source: 'override' | 'template'
   skills: string[]
@@ -267,15 +289,21 @@ export type AutomationInput = Partial<
   Pick<Automation, 'name' | 'trigger_type' | 'cron_expr' | 'tz' | 'filter' | 'target' | 'message_template' | 'enabled'>
 >
 
-export interface Starter {
+/** A published factory the creation wizard offers (GET /api/factories). */
+export interface FactorySummary {
   id: string
+  /** Stable name, sent as `factory` when creating a workstream. */
+  name: string
+  /** factory.yaml name. */
   title: string
   description: string
+  built_in: boolean
+  version: number
+  version_id: string
   goal_prompt: string
   goal_hints: string[]
-  templates: string[]
-  role_group: string
   settings: Partial<WorkstreamSettings>
+  workers: string[]
 }
 
 export type HostKind = 'local' | 'docker-ssh' | 'docker-tls'
@@ -330,4 +358,70 @@ export interface HostQueue {
   items: HostQueueItem[]
   global_limit: number
   in_use: number
+}
+
+/** One row of the factory editor list (GET /api/factories?all=1). */
+export interface FactoryListItem {
+  id: string
+  name: string
+  built_in: boolean
+  published_version_id: string
+  created_by?: string
+  created_at: string
+  updated_at: string
+  title: string
+  published_n: number
+  draft_n: number
+  draft_problems: number
+  draft_version_id: string
+}
+
+/** A validation finding; line is 1-based, 0 when unknown; path "" is the whole tree. */
+export interface FactoryProblem {
+  path: string
+  line: number
+  message: string
+}
+
+export interface GraphStage {
+  name: string
+  displayName?: string
+  scope: string
+  worker: string
+  inline: boolean
+  nested: boolean
+  line: number
+}
+export interface GraphEdge {
+  scope: string
+  from: string
+  to: string
+  when?: string
+  line: number
+}
+export interface GraphGate {
+  stage: string
+  name: string
+  when?: string
+  prompt: string
+  outputs: string
+}
+/** Blueprint view computed by the server's parser. */
+export interface BlueprintGraph {
+  stages: GraphStage[]
+  edges: GraphEdge[]
+  gates: GraphGate[]
+}
+
+/** A factory version as the editor sees it. */
+export interface FactoryVersion {
+  id: string
+  n: number
+  status: 'draft' | 'published'
+  files: Record<string, string>
+  etags: Record<string, string>
+  problems: FactoryProblem[]
+  graph: BlueprintGraph | null
+  /** The factory is built-in: read-only, duplicate to edit. */
+  built_in?: boolean
 }

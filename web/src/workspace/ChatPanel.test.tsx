@@ -207,4 +207,35 @@ describe('ChatPanel', () => {
     act(() => invalidateForChange(qc, 'ws-1', { kind: 'draft', id: 'p1', text: '' }))
     await waitFor(() => expect(screen.queryByLabelText('Orchestrator is writing')).toBeNull())
   })
+
+  it('shows a lead failure as a card with Retry on the pinned version and on a newer one', async () => {
+    const fail = { ...row(3, 'event', "The lead couldn't start (runner linux-standard, image ubuntu:24.04): image lacks: git", 'lead', 'lead_failed'), execution_id: 'l1' }
+    const calls = stubApi({
+      'GET /api/workstreams/ws-1/activity?limit=100': [fail, row(2, 'tool_call', 'x', 'lead', 'create_task')],
+      'GET /api/workstreams/ws-1': { ...ws, state: 'failed', factory_version: { id: 'v1', n: 1 }, newer_factory_version: { id: 'v2', n: 2 } },
+      'POST /api/workstreams/ws-1/retry': { ...ws, state: 'active' },
+    })
+    renderWithQuery(<ChatPanel wsId="ws-1" />)
+    const card = await screen.findByTestId('lead-failed')
+    expect(within(card).getByText("Lead couldn't start")).toBeTruthy()
+    expect(within(card).getByText(/image lacks: git/)).toBeTruthy()
+    expect(within(card).getByRole('link', { name: 'Open run' }).getAttribute('href')).toBe('/chat/l1')
+    // Earlier tool calls stay in their own block, not inside the card.
+    expect(within(card).queryByLabelText('Activity')).toBeNull()
+    fireEvent.click(await within(card).findByRole('button', { name: 'Retry on v2 (latest)' }))
+    await waitFor(() => expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ factory_version_id: 'v2' }))
+    fireEvent.click(within(card).getByRole('button', { name: 'Retry on v1' }))
+    await waitFor(() => expect(calls.filter((c) => c.method === 'POST')[1]?.body).toEqual({}))
+  })
+
+  it('offers no Retry once the workstream is no longer failed', async () => {
+    stubApi({
+      'GET /api/workstreams/ws-1/activity?limit=100': [row(3, 'event', 'The lead failed: boom', 'lead', 'lead_failed')],
+      'GET /api/workstreams/ws-1': ws,
+    })
+    renderWithQuery(<ChatPanel wsId="ws-1" />)
+    const card = await screen.findByTestId('lead-failed')
+    expect(within(card).getByText('Lead failed')).toBeTruthy()
+    await waitFor(() => expect(within(card).queryByRole('button')).toBeNull())
+  })
 })

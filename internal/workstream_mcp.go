@@ -39,7 +39,7 @@ func (m *WorkstreamMCP) Tools() []ToolSpec {
 		{"read_task", "Read one task.", schema(`{"id":{"type":"string"}}`, "id"), leadWorker},
 		{"list_tasks", "List all tasks in this workstream.", schema(`{}`), leadWorker},
 		{"start_worker", "Start a worker agent for a todo task. Returns at once; the worker runs in parallel (at most the workstream's worker cap run at a time, the rest wait queued). End your turn after starting workers.",
-			schema(`{"task_id":{"type":"string"},"brief":{"type":"string","description":"What the worker must do; workers do not see your conversation"},"template":{"type":"string"},"model":{"type":"string","description":"Model override; must be on the workstream's allow-list"},"skills":{"type":"array","items":{"type":"string"},"description":"Extra skills; must be on the allow-list"},"mcp":{"type":"array","items":{"type":"string"},"description":"Extra MCP servers; must be on the allow-list"}}`, "task_id", "brief"), leadOnly},
+			schema(`{"task_id":{"type":"string"},"brief":{"type":"string","description":"What the worker must do; workers do not see your conversation"},"worker":{"type":"string","description":"Which of the factory's workers to start (defaults to its first worker); see your first message for the list"},"model":{"type":"string","description":"Model override; must be on the workstream's allow-list"},"skills":{"type":"array","items":{"type":"string"},"description":"Extra skills; must be on the allow-list"},"mcp":{"type":"array","items":{"type":"string"},"description":"Extra MCP servers; must be on the allow-list"}}`, "task_id", "brief"), leadOnly},
 		{"ask_user", "Ask the user a question and wait for the answer. Use it when you need a decision or information only the user has. Returns at once; end your turn right after calling it. You are resumed with the answer.",
 			schema(`{"question":{"type":"string"}}`, "question"), leadWorker},
 		{"report_status", "Tell the lead how your task is going: kind is progress, blocked or done. Report done once, when the work is finished and any PR is open; then end your turn.",
@@ -58,6 +58,10 @@ func (m *WorkstreamMCP) Tools() []ToolSpec {
 			schema(`{"name":{"type":"string"},"trigger_type":{"type":"string","enum":["cron","github","webhook"]},"cron_expr":{"type":"string"},"tz":{"type":"string"},"filter":{"type":"object","additionalProperties":{"type":"string"}},"target":{"type":"string","enum":["lead","execution"]},"target_execution_id":{"type":"string"},"message_template":{"type":"string"}}`, "name", "trigger_type", "message_template"), leadOnly},
 		{"list_automations", "List this workstream's automations with their approval and enabled state.", schema(`{}`), leadOnly},
 		{"delete_automation", "Delete one of this workstream's automations.", schema(`{"id":{"type":"string"}}`, "id"), leadOnly},
+		{"advance_stage", "Blueprint factories only: move a task to the next stage along a declared edge of its current stage (you judge which `when` holds). Records outputs for the stage it leaves, then runs the next stage: starts the stage's worker, hands you a stage you run yourself at your next wake-up, or completes the task at end. Refused for an undeclared edge or while a gate of the current stage waits for the user.",
+			schema(`{"task_id":{"type":"string"},"to":{"type":"string","description":"The next stage (qualified name such as work/review) or end"},"outputs":{"type":"string","description":"What the stage you leave produced; passed to later stages"}}`, "task_id", "to"), leadOnly},
+		{"open_gate", "Blueprint factories only: put a gate of a task's current stage to the user (gates with a `when` are opened by you when it holds). The task cannot leave the stage until the gate is answered; end your turn after calling it.",
+			schema(`{"task_id":{"type":"string"},"gate":{"type":"string"}}`, "task_id", "gate"), leadOnly},
 		{"message_lead", "Write to the lead without ending your task: a question, a finding or a heads-up. It reaches the lead's next wake-up; use ask_user if you need the user.",
 			schema(`{"text":{"type":"string"}}`, "text"), workerOnly},
 	}
@@ -80,13 +84,18 @@ func (m *WorkstreamMCP) ToolsFor(sb *Sandbox) []ToolSpec {
 	if wsID == "" {
 		return out
 	}
+	blueprint := m.ws.HasBlueprint(wsID)
 	for _, t := range m.Tools() {
-		if roleAllows(t, role) {
-			out = append(out, t)
+		if !roleAllows(t, role) || (!blueprint && blueprintOnly[t.Name]) {
+			continue
 		}
+		out = append(out, t)
 	}
 	return out
 }
+
+// blueprintOnly tools are not listed for a factory without a blueprint.
+var blueprintOnly = map[string]bool{"advance_stage": true, "open_gate": true}
 
 type taskArgs struct {
 	ID       string  `json:"id"`
@@ -95,11 +104,15 @@ type taskArgs struct {
 	Status   *string `json:"status"`
 	TaskID   string  `json:"task_id"`
 	Brief    string  `json:"brief"`
-	Template string  `json:"template"`
+	Worker   string  `json:"worker"`
+	Template string  `json:"template"` // pre-factory name of worker, still accepted
 	Kind     string  `json:"kind"`
 	Summary  string  `json:"summary"`
 	Question string  `json:"question"`
 	Text     string  `json:"text"`
+	To       string  `json:"to"`
+	Gate     string  `json:"gate"`
+	Outputs  any     `json:"outputs"`
 
 	DependsOn *[]string `json:"depends_on"`
 	SortOrder *int      `json:"sort_order"`
@@ -165,6 +178,11 @@ func (m *WorkstreamMCP) Call(ctx context.Context, sb *Sandbox, tool string, raw 
 		if a.Status != nil {
 			if err := m.ws.CheckLeadMayClose(wsID, a.ID, *a.Status); err != nil {
 				return nil, err
+			}
+			if *a.Status == TaskDone && m.ws.HasBlueprint(wsID) {
+				if t, _ := m.ws.store.GetTask(wsID, a.ID); t != nil && t.Stage != "" {
+					return nil, fmt.Errorf("%s follows the blueprint (stage %s); finish it with advance_stage to end, or cancel it", a.ID, t.Stage)
+				}
 			}
 		}
 		return m.ws.UpdateTask(wsID, a.ID, TaskUpdate{Title: a.Title, Notes: a.Notes, Status: a.Status, DependsOn: a.DependsOn, SortOrder: a.SortOrder})
@@ -253,15 +271,37 @@ func (m *WorkstreamMCP) Call(ctx context.Context, sb *Sandbox, tool string, raw 
 		return map[string]any{"deleted": a.ID}, nil
 	case "open_pr":
 		return m.openPR(ctx, wsID, execID, taskID, raw)
+	case "advance_stage":
+		if a.TaskID == "" {
+			return nil, errors.New("task_id is required")
+		}
+		return m.ws.AdvanceStage(wsID, execID, a.TaskID, a.To, outputsText(a.Outputs))
+	case "open_gate":
+		if a.TaskID == "" || a.Gate == "" {
+			return nil, errors.New("task_id and gate are required")
+		}
+		return m.ws.OpenGate(wsID, execID, a.TaskID, a.Gate)
 	case "start_worker":
 		if a.TaskID == "" {
 			return nil, errors.New("task_id is required")
 		}
-		ex, err := m.ws.StartWorkerWith(wsID, a.TaskID, a.Brief, a.Template, AgentConfig{Model: a.Model, Skills: a.Skills, MCP: a.MCP})
+		worker := a.Worker
+		if worker == "" {
+			worker = a.Template
+		}
+		worker, brief, err := m.ws.stageWorker(wsID, a.TaskID, worker, a.Brief)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"execution_id": ex.ID, "task_id": a.TaskID, "template": ex.TemplateID, "state": StateQueued, "config": ex.AgentConfig}, nil
+		ex, err := m.ws.StartWorkerWith(wsID, a.TaskID, brief, worker, AgentConfig{Model: a.Model, Skills: a.Skills, MCP: a.MCP})
+		if err != nil {
+			return nil, err
+		}
+		res := map[string]any{"execution_id": ex.ID, "task_id": a.TaskID, "template": ex.TemplateID, "state": StateQueued, "config": ex.AgentConfig}
+		if t, _ := m.ws.store.GetTask(wsID, a.TaskID); t != nil && t.Worker != "" {
+			res["worker"] = t.Worker
+		}
+		return res, nil
 	}
 	return nil, fmt.Errorf("unknown tool %q", tool)
 }
@@ -353,4 +393,16 @@ func (m *WorkstreamMCP) openPR(ctx context.Context, wsID, execID, ownTask string
 		res["note"] = "The workstream's open PR limit was reached, so this PR is a draft. It is promoted automatically when another PR merges."
 	}
 	return res, nil
+}
+
+// outputsText accepts advance_stage outputs as text or any JSON value.
+func outputsText(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
 }

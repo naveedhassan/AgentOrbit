@@ -1,0 +1,36 @@
+schemaVersion: "0.2.0"
+name: blueprint-review
+description: Test factory with a small blueprint (triage by the lead, then implement and a gated review).
+repositories: []
+workerDefaults:
+  model: openrouter/test-model
+blueprint:
+  worker: lead
+  start:
+    to: triage
+  stages:
+    triage:
+      worker: lead
+      prompt: Decide whether the task needs code.
+      to:
+        - {stage: work, when: the task needs code}
+        - {stage: end, when: nothing to do}
+    work:
+      worker: coder
+      start:
+        to: implement
+      stages:
+        implement:
+          worker: coder
+          prompt: {file: stages/implement.md}
+          outputs: a branch with the change
+          to: review
+        review:
+          worker: reviewer
+          prompt: Review the change.
+          gates:
+            approve: {prompt: "Approve the change?", outputs: approved or rejected}
+          to:
+            - {stage: end, when: approved}
+            - {stage: implement, when: rejected}
+      to: end

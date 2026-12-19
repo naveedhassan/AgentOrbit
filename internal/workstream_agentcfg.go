@@ -127,11 +127,12 @@ type AgentInfo struct {
 	TaskTitle   string      `json:"task_title,omitempty"`
 	Template    string      `json:"template"`
 	State       string      `json:"state"`
-	Model       string      `json:"model"`          // effective model: override, else the template's
-	ModelSource string      `json:"model_source"`   // "override" or "template"
-	Skills      []string    `json:"skills"`         // extra skills from the override
-	MCP         []string    `json:"mcp"`            // extra MCP servers from the override
-	Idle        bool        `json:"idle,omitempty"` // completed worker that message_agent can resume
+	Error       string      `json:"error,omitempty"` // why a failed or dead-lettered agent stopped
+	Model       string      `json:"model"`           // effective model: override, else the template's
+	ModelSource string      `json:"model_source"`    // "override" or "template"
+	Skills      []string    `json:"skills"`          // extra skills from the override
+	MCP         []string    `json:"mcp"`             // extra MCP servers from the override
+	Idle        bool        `json:"idle,omitempty"`  // completed worker that message_agent can resume
 	Config      AgentConfig `json:"config"`
 }
 
@@ -139,15 +140,15 @@ type AgentInfo struct {
 // and skills.
 func (w *WorkstreamManager) ListAgents(wsID string) ([]AgentInfo, error) {
 	rows, err := w.store.db.Query(`SELECT id, COALESCE(role,''), COALESCE(task_id,''), template_id, state,
-		COALESCE(session_path,'') FROM executions WHERE workstream_id = ? ORDER BY created_at DESC, rowid DESC`, wsID)
+		COALESCE(session_path,''), COALESCE(error,'') FROM executions WHERE workstream_id = ? ORDER BY created_at DESC, rowid DESC`, wsID)
 	if err != nil {
 		return nil, err
 	}
-	type row struct{ id, role, task, tmpl, state, sess string }
+	type row struct{ id, role, task, tmpl, state, sess, errText string }
 	var rs []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.role, &r.task, &r.tmpl, &r.state, &r.sess); err != nil {
+		if err := rows.Scan(&r.id, &r.role, &r.task, &r.tmpl, &r.state, &r.sess, &r.errText); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -158,6 +159,7 @@ func (w *WorkstreamManager) ListAgents(wsID string) ([]AgentInfo, error) {
 	for _, r := range rs {
 		cfg := w.store.GetExecutionAgentConfig(r.id)
 		a := AgentInfo{ExecutionID: r.id, Role: r.role, TaskID: r.task, Template: r.tmpl, State: r.state,
+			Error:  agentError(r.state, r.errText),
 			Skills: append([]string{}, cfg.Skills...), MCP: append([]string{}, cfg.MCP...), Config: cfg}
 		if t, _ := w.store.GetTask(wsID, r.task); t != nil && r.task != "" {
 			a.TaskTitle = t.Title
@@ -186,12 +188,22 @@ func (w *WorkstreamManager) ListAgents(wsID string) ([]AgentInfo, error) {
 const agentOverrideScript = `
 OC_CONFIG=/home/agent/.config/opencode/opencode.json
 if [ -n "$AGENT_MODEL_OVERRIDE" ]; then
-  jq --arg m "$AGENT_MODEL_OVERRIDE" '.model = $m' "$OC_CONFIG" > /tmp/oc-model.json && mv /tmp/oc-model.json "$OC_CONFIG"
+  jq --arg m "$AGENT_MODEL_OVERRIDE" '.model = $m' "$OC_CONFIG" > "$OC_CONFIG.oc-model" && mv "$OC_CONFIG.oc-model" "$OC_CONFIG"
 fi
 if [ -n "$AGENT_SKILLS_OVERRIDE" ]; then
-  jq --arg s "$AGENT_SKILLS_OVERRIDE" '.skills.paths = ((.skills.paths // []) + ($s | split(",") | map(select(length > 0) | "/home/agent/.templates/" + .)))' "$OC_CONFIG" > /tmp/oc-skills.json && mv /tmp/oc-skills.json "$OC_CONFIG"
+  jq --arg s "$AGENT_SKILLS_OVERRIDE" '.skills.paths = ((.skills.paths // []) + ($s | split(",") | map(select(length > 0) | "/home/agent/.templates/" + .)))' "$OC_CONFIG" > "$OC_CONFIG.oc-skills" && mv "$OC_CONFIG.oc-skills" "$OC_CONFIG"
 fi
 if [ -n "$AGENT_MCP_OVERRIDE" ]; then
-  jq --arg s "$AGENT_MCP_OVERRIDE" --arg base "${ORCHESTRATOR_BASE_URL:-http://orchestrator:8080}" '.mcp = ((.mcp // {}) + ($s | split(",") | map(select(length > 0)) | map({key: ., value: {type: "remote", url: ($base + "/mcp-proxy/" + . + "/sse")}}) | from_entries))' "$OC_CONFIG" > /tmp/oc-mcp.json && mv /tmp/oc-mcp.json "$OC_CONFIG"
+  jq --arg s "$AGENT_MCP_OVERRIDE" --arg base "${ORCHESTRATOR_BASE_URL:-http://orchestrator:8080}" '.mcp = ((.mcp // {}) + ($s | split(",") | map(select(length > 0)) | map({key: ., value: {type: "remote", url: ($base + "/mcp-proxy/" + . + "/sse")}}) | from_entries))' "$OC_CONFIG" > "$OC_CONFIG.oc-mcp" && mv "$OC_CONFIG.oc-mcp" "$OC_CONFIG"
 fi
 `
+
+// agentError is the error shown for an agent: only once it has failed (a
+// retrying execution's error is its previous attempt's).
+func agentError(state, errText string) string {
+	switch ExecutionState(state) {
+	case StateFailed, StateDeadLetter:
+		return errText
+	}
+	return ""
+}

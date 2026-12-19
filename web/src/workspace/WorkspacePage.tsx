@@ -77,7 +77,7 @@ function Workspace({ id }: { id: string }) {
       <div className="chat">
         <div className="top">
           <h1>{ws.data?.title ?? 'Workstream'}</h1>
-          <div role="tablist" aria-label="Main views" style={{ display: 'contents' }}>
+          <div role="tablist" aria-label="Main views" className="contents">
             <Link to={`${base}${qs({ view: current.key === 'tasks' ? view : '' })}`} role="tab" aria-selected={onChat} className="tab">
               Orchestrator
             </Link>

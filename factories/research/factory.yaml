@@ -1,0 +1,15 @@
+schemaVersion: "0.2.0"
+name: "Research"
+description: "Investigate a question and write findings to the shared folder."
+# Repositories are chosen per workstream in the creation wizard.
+repositories: []
+workerDefaults:
+  model: openrouter/deepseek/deepseek-v4-flash
+x-agentorbit:
+  autonomy: high
+  workerCap: 2
+  goalPrompt: "Describe the question to investigate."
+  goalHints:
+    - "State the decision the findings should inform."
+    - "List sources or code areas to start from."
+    - "Say what format the write-up should take."

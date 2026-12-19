@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"agentorbit/factories"
 	"agentorbit/internal"
 )
 
@@ -50,6 +51,7 @@ func main() {
 	workstreams := internal.NewWorkstreamManager(store, cfg)
 	mgr.SetBindMounts(cfg.HostBindMounts)
 	mgr.SetWorkstreams(cfg.WorkstreamsVolume, store.ExecutionWorkstreamID)
+	mgr.SetWorkspaces(cfg.WorkspacesVolume, store.ExecutionWorkspace)
 	mgr.SetAgentConfigSource(store.GetExecutionAgentConfig)
 	if err := workstreams.RebuildMirrors(); err != nil {
 		log.Printf("workstreams: rebuild mirrors: %v", err)
@@ -75,6 +77,17 @@ func main() {
 		}
 	}
 
+	// Runners: a factory worker's image, size and setup commands.
+	sandboxSpec := func(templateID string) *internal.SandboxSpec {
+		if t := templates.Get(templateID); t != nil {
+			return t.Sandbox
+		}
+		return nil
+	}
+	maxLimits := internal.SandboxLimits{CPUs: cfg.MaxSandboxCPUs, Memory: cfg.MaxSandboxMemory}
+	registryAuth := internal.CredentialRegistryAuth(credStore)
+	mgr.SetSandboxSpecs(sandboxSpec, maxLimits, cfg.ToolboxVolume, registryAuth)
+
 	// Hosts: the local Docker daemon plus any remote Docker hosts, behind one
 	// runtime-agnostic router. Everything below uses rt, not mgr.
 	hostScheduler := internal.NewHostScheduler(store)
@@ -83,15 +96,22 @@ func main() {
 		identitySecret = internal.HostIdentitySecret(credKey)
 	}
 	hostRegistry := internal.NewHostRegistry(store, mgr, internal.NewRemoteDockerFactory(credStore, internal.RemoteDockerDeps{
-		Image:          cfg.SandboxImage,
-		Limits:         internal.SandboxLimits{Memory: cfg.SandboxMemory, CPUs: cfg.SandboxCPUs, PidsLimit: cfg.SandboxPidsLimit},
-		LLMBaseURL:     cfg.OpenRouterBaseURL,
-		DataRoot:       cfg.DataRoot,
-		TemplatesDir:   cfg.TemplatesDir,
-		IdentitySecret: identitySecret,
-		Tunnel:         internal.OptionsTunnel{},
-		AgentConfigFor: store.GetExecutionAgentConfig,
-		LookupSandbox:  store.GetSandboxByContainerID,
+		Image:        cfg.SandboxImage,
+		Limits:       internal.SandboxLimits{Memory: cfg.SandboxMemory, CPUs: cfg.SandboxCPUs, PidsLimit: cfg.SandboxPidsLimit},
+		LLMBaseURL:   cfg.OpenRouterBaseURL,
+		DataRoot:     cfg.DataRoot,
+		TemplatesDir: cfg.TemplatesDir,
+		// Compiled factory templates; SetupFactories below writes them here.
+		FactoryTemplatesDir: internal.FactoryTemplatesDir(cfg),
+		IdentitySecret:      identitySecret,
+		Tunnel:              internal.OptionsTunnel{},
+		AgentConfigFor:      store.GetExecutionAgentConfig,
+		LookupSandbox:       store.GetSandboxByContainerID,
+		WorkspaceFor:        store.ExecutionWorkspace,
+		SpecFor:             sandboxSpec,
+		MaxLimits:           maxLimits,
+		ToolboxVolume:       cfg.ToolboxVolume,
+		RegistryAuth:        registryAuth,
 	}))
 	rt := internal.NewHostRouter(hostRegistry, store)
 	store.SetIdentifier(rt.Identify)
@@ -125,6 +145,14 @@ func main() {
 		seedPublicCredentials(credStore, templates)
 	}
 
+	// Factories: seed the built-ins, pin pre-factory workstreams to
+	// feature-work v1, and compile every published or pinned version into
+	// fv-* templates (written to the shared templates dir).
+	factoryRegistry, err := internal.SetupFactories(store, cfg, templates, factories.FS)
+	if err != nil {
+		log.Fatalf("factories: %v", err)
+	}
+	workstreams.SetFactories(factoryRegistry)
 	workstreams.SetLauncher(orch, templates)
 	workstreams.RecoverWakes()
 	workstreams.SettleAll()
