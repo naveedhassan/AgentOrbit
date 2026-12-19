@@ -26,6 +26,8 @@
   --space-6: 16px; --space-7: 20px; --space-8: 24px; --space-9: 32px;
   /* Controls: buttons, inputs and selects share one height; anything clickable is at least 24px. */
   --control-h: 32px; --target-min: 24px; --pill-pad: 1px 7px; --page-offset: 80px;
+  /* Inner padding of boxes: cards, modal and popover; boxes inside them. */
+  --inset-box: var(--space-7); --inset-item: var(--space-4) var(--space-5);
   --radius: 10px; --radius-sm: 7px; --radius-xs: 6px; --radius-lg: 12px; --radius-pill: 99px;
   /* Aliases: the names components used before the re-theme. */
   --surface-muted: var(--bg);
@@ -91,7 +93,7 @@ button { font: inherit; color: inherit; }
 .act div { padding: var(--space-0) 0; overflow-wrap: anywhere; }
 .act div::before { content: "\2713"; margin-right: .6em; color: var(--teal); }
 .act div.f::before { content: "!"; margin-right: .6em; color: var(--amber-ink); }
-.comp { margin: var(--space-5) var(--space-6) var(--space-5); border: 1px solid var(--edge); border-radius: var(--radius); padding: var(--space-4) var(--space-5); }
+.comp { margin: var(--space-5) var(--space-6) var(--space-5); border: 1px solid var(--edge); border-radius: var(--radius); padding: var(--inset-item); }
 .comp textarea { display: block; width: 100%; min-height: 0; border: 0; padding: 0; margin: 0; background: transparent; resize: none; font: inherit; color: var(--ink); }
 .comp textarea:focus { outline: none; }
 .comp:focus-within { border-color: var(--teal); box-shadow: 0 0 0 2px var(--teal-soft); }
@@ -158,7 +160,7 @@ button.link { background: none; border: 0; color: var(--sb-ink); cursor: pointer
 
 /* Cards and pages that are not the workstream shell */
 main { max-width: 1040px; margin: var(--space-9) auto; padding: 0 var(--space-8); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-6); align-items: start; }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: var(--space-7); }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: var(--inset-box); }
 .card + .card { margin-top: 0; }
 .card h2 { margin-bottom: var(--space-3); }
 .card h3, .dp h3 { font: 600 var(--fs-md)/var(--lh-tight) var(--font-body); margin: var(--space-4) 0 var(--space-2); }
@@ -171,7 +173,9 @@ label { display: block; font-size: var(--fs-sm); color: var(--mute); margin-bott
 /* Controls set their own font: they sit inside <label>, whose font they must not pick up. */
 input, textarea, select { display: block; width: 100%; margin-top: var(--space-1); padding: var(--space-2) var(--space-4); border: 1px solid var(--edge); border-radius: var(--radius-sm); background: var(--surface); font: 400 var(--fs-body)/18px var(--font-body); color: var(--ink); text-transform: none; letter-spacing: normal; }
 input, select { min-height: var(--control-h); }
-select { height: var(--control-h); padding-block: 0; }
+/* Drawn without the native control, so its text starts exactly where an input's does. */
+select { height: var(--control-h); padding-block: 0; padding-right: var(--space-9); appearance: none; -webkit-appearance: none; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%235c6967' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right var(--space-4) center; background-size: 12px 8px; cursor: pointer; }
+select:disabled { cursor: default; }
 input[type="checkbox"], input[type="radio"] { display: inline-block; flex: none; width: 16px; height: 16px; min-height: 0; margin: 0 var(--space-2) 0 0; vertical-align: -3px; accent-color: var(--teal); }
 label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) { display: flex; align-items: center; min-height: var(--target-min); margin-bottom: var(--space-1); color: var(--ink); cursor: pointer; }
 label:has(> input[type="checkbox"]) + label:not(:has(> input[type="checkbox"])) { margin-top: var(--space-5); }
@@ -189,18 +193,20 @@ tr:last-child td { border-bottom: 0; }
 .muted { color: var(--mute); }
 .center { text-align: center; margin-top: var(--page-offset); }
 .error { color: var(--red); margin-top: var(--space-3); font-size: var(--fs-body); overflow-wrap: anywhere; }
-.note { border-left: 4px solid var(--amber); background: var(--amber-soft); padding: var(--space-4) var(--space-6); border-radius: 0 8px 8px 0; margin: var(--space-5) 0; }
+.note { border-left: 4px solid var(--amber); background: var(--amber-soft); padding: var(--inset-item); border-radius: 0 8px 8px 0; margin: var(--space-5) 0; }
 .note.ok { border-color: var(--teal); background: var(--teal-soft); }
 ul.plain { list-style: none; }
-ul.plain li { padding: var(--space-3) 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
-ul.plain li:last-child { border-bottom: 0; }
+/* Plain list items have zero specificity, so a list item with its own class (a card, a waiting item) keeps its padding and border. */
+:where(ul.plain li) { padding: var(--space-3) 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+:where(ul.plain li:last-child) { border-bottom: 0; }
+ul.plain > li.row:last-child { border-bottom: 0; }
 /* Cards used as list items keep their card padding and full border. */
-ul.plain > li.card, ul.plain > li.card:last-child { padding: var(--space-6); border: 1px solid var(--line); }
+ul.plain > li.card { padding: var(--inset-item); }
 ul.plain > li.card + li.card { margin-top: var(--space-3); }
-.waiting-item { background: var(--amber-soft); border-radius: var(--radius-sm); padding: var(--space-4); margin-bottom: var(--space-3); border: 1px solid var(--line) !important; }
+.waiting-item { background: var(--amber-soft); border-radius: var(--radius-sm); padding: var(--inset-item); margin-bottom: var(--space-3); border: 1px solid var(--line); }
 .waiting-head { display: flex; gap: var(--space-3); align-items: center; margin-bottom: var(--space-2); }
 .notif { position: relative; }
-.notif-list { position: absolute; right: 0; top: calc(var(--control-h) + var(--space-1)); width: min(320px, 90vw); max-height: min(70vh, 480px); overflow: auto; overscroll-behavior: contain; z-index: 5; padding: var(--space-6); box-shadow: var(--shadow-pop); }
+.notif-list { position: absolute; font-weight: 400; right: 0; top: calc(var(--control-h) + var(--space-1)); width: min(320px, 90vw); max-height: min(70vh, 480px); overflow: auto; overscroll-behavior: contain; z-index: 5; padding: var(--inset-box); box-shadow: var(--shadow-pop); }
 .notif-list li .btn { margin-top: var(--space-2); }
 .notif-list > .btn { margin-top: var(--space-3); }
 
@@ -224,7 +230,6 @@ ul.plain > li.card + li.card { margin-top: var(--space-3); }
 .dp .board { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
 .board-col h3 { margin: var(--space-3) 0; }
 .board-task { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); margin-bottom: var(--space-2); font-size: var(--fs-sm); overflow-wrap: anywhere; }
-ul.plain li.board-task { border: 1px solid var(--line); padding: var(--space-2) var(--space-3); }
 .agent-row small { display: block; }
 /* Usage table: numbers line up, and the table scrolls inside the 300px dock instead of overflowing it. */
 .usage-card { overflow-x: auto; }
@@ -235,10 +240,10 @@ ul.plain li.board-task { border: 1px solid var(--line); padding: var(--space-2) 
 
 /* Create modal: the option list scrolls and the footer stays in view. */
 .modal-bg { position: fixed; inset: 0; background: var(--scrim); display: flex; align-items: center; justify-content: center; padding: var(--space-6); z-index: 40; overflow: auto; }
-.modal { width: min(560px, 100%); max-height: 100%; overflow: auto; background: var(--surface); border-radius: var(--radius-lg); padding: var(--space-7) var(--space-7) 0; box-shadow: var(--shadow-modal); }
+.modal { width: min(560px, 100%); max-height: 100%; overflow: auto; background: var(--surface); border-radius: var(--radius-lg); padding: var(--inset-box) var(--inset-box) 0; box-shadow: var(--shadow-modal); }
 .modal h3 { font: 600 var(--fs-lg)/var(--lh-tight) var(--font-display); margin: var(--space-2) 0 var(--space-1); }
 .modal .opts { max-height: min(40vh, 340px); overflow: auto; margin: var(--space-3) calc(-1 * var(--space-1)) 0; padding: 0 var(--space-1); }
-.opt { display: block; width: 100%; text-align: left; border: 1px solid var(--line); border-radius: 8px; padding: var(--space-4) var(--space-5); margin: var(--space-3) 0; background: var(--surface); cursor: pointer; }
+.opt { display: block; width: 100%; text-align: left; border: 1px solid var(--line); border-radius: 8px; padding: var(--inset-item); margin: var(--space-3) 0; background: var(--surface); cursor: pointer; }
 .opt:hover { border-color: var(--edge); }
 .opt.sel { border-color: var(--teal); background: var(--teal-soft); }
 .opt b { display: block; }
@@ -250,7 +255,7 @@ ul.plain li.board-task { border: 1px solid var(--line); padding: var(--space-2) 
 .field .seg label { display: inline-flex; align-items: center; min-height: var(--control-h); margin: 0; font: var(--fs-sm)/var(--lh-tight) var(--font-body); text-transform: none; letter-spacing: 0; color: var(--ink); border: 1px solid var(--edge); border-radius: var(--radius-sm); padding: 0 var(--space-4); cursor: pointer; }
 .field .seg label.sel { border-color: var(--teal); background: var(--teal-soft); color: var(--teal); }
 .modal hr { border: 0; border-top: 1px solid var(--line); margin: var(--space-5) 0; }
-.modal .foot { position: sticky; bottom: 0; display: flex; justify-content: flex-end; gap: var(--space-3); margin-top: var(--space-5); padding: var(--space-5) 0 var(--space-7); background: var(--surface); border-top: 1px solid var(--line); }
+.modal .foot { position: sticky; bottom: 0; display: flex; justify-content: flex-end; gap: var(--space-3); margin-top: var(--space-5); padding: var(--space-5) 0 var(--inset-box); background: var(--surface); border-top: 1px solid var(--line); }
 
 /* PR page */
 .pr { padding: var(--space-6) var(--space-7); }
@@ -264,7 +269,7 @@ ul.plain li.board-task { border: 1px solid var(--line); padding: var(--space-2) 
 .diff pre { background: none; border: 0; padding: 0; max-height: none; }
 .diff .add { color: var(--green-ink); }
 .diff .del { color: var(--red); }
-.pr .pop { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: var(--space-5); margin: var(--space-3) 0; max-width: 420px; }
+.pr .pop { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: var(--inset-item); margin: var(--space-3) 0; max-width: 420px; }
 .pr .btns { display: flex; gap: var(--space-3); }
 /* With the sidebar and the dock open the PR's side column leaves too little room under 1200px. */
 @media (max-width: 1200px) { .prgrid { grid-template-columns: minmax(0, 1fr); gap: var(--space-5); } }
@@ -286,7 +291,7 @@ ul.plain li.board-task { border: 1px solid var(--line); padding: var(--space-2) 
   .dock { min-height: 60vh; }
   .files { grid-template-columns: minmax(0, 1fr); }
   main { padding: 0 var(--space-5); margin: var(--space-6) auto; }
-  .card { padding: var(--space-6); }
+  :root { --inset-box: var(--space-6); }
   .top { padding: var(--space-3) var(--space-5); }
   .pr, .fileview { padding: var(--space-6) var(--space-5); }
 }
@@ -295,7 +300,7 @@ ul.plain li.board-task { border: 1px solid var(--line); padding: var(--space-2) 
 /* Factories page: list | editor (files | text, problems, blueprint) */
 .factories { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: var(--space-6); padding: var(--space-6) var(--space-7); align-items: start; }
 .factory-list h2 { font: 600 var(--fs-lg)/var(--lh-tight) var(--font-display); margin-bottom: var(--space-3); }
-.factory-item { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: var(--space-3) var(--space-4); margin-bottom: var(--space-2); overflow-wrap: anywhere; }
+.factory-item { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: var(--inset-item); margin-bottom: var(--space-2); overflow-wrap: anywhere; }
 .factory-item.on { border-color: var(--teal); background: var(--teal-soft); }
 .factory-item a { text-decoration: none; color: var(--ink); }
 .factory-item .chips { margin-top: var(--space-1); }
@@ -325,7 +330,7 @@ ul.plain li.board-task { border: 1px solid var(--line); padding: var(--space-2) 
 }
 
 /* Lead failure card in the workstream chat. */
-.msgs li.fail-card { border: 1px solid var(--red); background: var(--red-soft); border-radius: 8px; padding: var(--space-4) var(--space-5); }
+.msgs li.fail-card { border: 1px solid var(--red); background: var(--red-soft); border-radius: 8px; padding: var(--inset-item); }
 .msgs li.fail-card b { color: var(--red); display: block; margin-bottom: var(--space-1); }
 .msgs li.fail-card p { margin: 0 0 var(--space-3); white-space: pre-wrap; word-break: break-word; }
 .msgs li.fail-card .acts { display: flex; gap: var(--space-3); flex-wrap: wrap; }
