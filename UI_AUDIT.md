@@ -85,7 +85,37 @@ It found UI-25 to UI-31, and all are fixed. After the fixes, every route at all 
 
 - no uneven sibling gaps;
 - no off-scale values, except the empty state's deliberate `15vh` top margin;
-- no text touching an edge, no overflow and no target under 24px;
+- no overflow and no target under 24px;
+- text touching an edge: this check missed two components. See "Box inset pass" below.
 - no element with `line-height: normal`.
 
 The remaining padding/margin variants the script reports are different components that share a tag, for example the composer textarea (no padding) and form textareas. The one flagged gap pattern, Settings checkboxes 4px apart and fields 12px apart, is an intended grouping.
+
+## Box inset pass (2026-12-20): all fixed
+
+You reported that text sat against the left edge of boxes. This pass measured the left padding of every element with a border or its own background that holds text. It covered 13 routes at 1440, 1024 and 390, plus the new-workstream wizard, on the rebuilt :9092 build. Pills, buttons and tabs were left out, because their own padding is deliberate. The same results came out at all three widths.
+
+| ID | Screen | Viewport | Severity | Issue | Evidence | Likely cause (file:line) | Proposed fix |
+|---|---|---|---|---|---|---|---|
+| UI-32 | Factories list (`/factories`, `/factories/:id`) | all | high | Item text and pills touch the card's left and right borders | `li.factory-item` computed padding `8px 0px`; the 10px the CSS asks for is lost | `web/src/theme.css:195` `ul.plain li { padding: 6px 0 }` (specificity 0,1,2) beats `.factory-item` (0,1,0) at `:298` | Lower the generic rule to `:where(ul.plain) > li` (specificity 0,0,1) so any classed item keeps its own padding |
+| UI-33 | Workstream → Tasks → Waiting on you | all | high | The gate text, the answer field and the review card all start at the left border | `li.waiting-item` computed padding `8px 0px` | Same rule as UI-32 vs `.waiting-item` at `theme.css:200`. Its `border: … !important` is a workaround for the same rule | Fixed by UI-32's change; then drop the `!important` |
+| UI-34 | Factories list | all | medium | The last factory card has no bottom border | Last `li.factory-item` border-bottom `0px`, others `1px` | `theme.css:196` `ul.plain li:last-child { border-bottom: 0 }` | Fixed by UI-32's change (same `:where()` scoping on the `:last-child` rule) |
+| UI-35 | Wizard "Where it runs"; every `<select>` | all | medium | Select text starts about 4px further in than input text, so stacked fields don't line up | Same 10px padding on both, but the text sits at 15px in the select and 11px in the input (zoomed screenshot) | `theme.css:172–174`: the native macOS select adds its own inner padding | `select { appearance: none; padding-right: 32px; background: var(--surface) url(<chevron svg>) no-repeat right var(--space-4) center }` so its text inset matches inputs exactly and the arrow looks the same in every browser |
+| UI-36 | All boxed components | all | low | Inner padding has drifted into about 9 different values, so text starts at a different distance from the edge in each kind of box | card 20 (16 under 900px), `li.card` 16, notif popover 16, `.note` 10/16, `.opt` 10/12, `.fail-card` 10/12, `.comp` 10/12, `.waiting-item` 10, `.factory-item` 8/10, `.act` 8/10, fieldset 8/12, `.bp-node` 6/10, `.board-task` 4/8 | Each component sets its own padding in `theme.css` | Two tokens: `--inset-box: var(--space-7)` (20px, 16px under 900px) for cards, modal and popover; `--inset-item: var(--space-4) var(--space-5)` (10/12px) for boxes inside them (waiting, factory, opt, note, fail-card, composer, PR pop, `li.card`). Small chips (`.bp-node`, `.board-task`, `.act`) keep their compact padding on purpose |
+| UI-37 | Notification popover | all | low | All notification text renders at medium weight, so whole messages read as bold | `.notif-list li p` font-weight 500 (found while checking UI-32–36) | The popover sits inside `.top`, which sets `font-weight: 500` (`theme.css:73`), and inherits it | `.notif-list { font-weight: 400 }`. Titles stay bold through their own `<strong>`. Fixed and checked on :9092 |
+
+**Responsive.** These fixes are all padding, so they behave the same at every width. Under 900px only `--inset-box` changes, from 20px to 16px, which matches the current card rule; item insets stay at 10/12px, enough for a 390px screen. At 390 the factory list is a single column, so a factory card spans the full width with 12px of padding on each side.
+
+**About the earlier pass.** Its edge check reported both of these as clean, which was wrong. This pass reads the computed padding of every box with a border or its own background directly, so a rule overridden elsewhere can't hide.
+
+**Fixed in `web/src/theme.css`** (UI-37 is fixed too; see its row):
+- **UI-32/33/34.** The plain-list rules are now `:where(ul.plain li)` and `:where(ul.plain li:last-child)`, which have zero specificity. A separate `ul.plain > li.row:last-child` keeps the last file row borderless. The `!important` on `.waiting-item` and the `ul.plain li.board-task` override are gone.
+- **UI-35.** `select` uses `appearance: none`, the same 10px left padding as inputs, 32px on the right, and an SVG chevron.
+- **UI-36.** New tokens `--inset-box` (20px; 16px under 900px) and `--inset-item` (10px 12px). `--inset-box` is used by `.card`, `.notif-list` and `.modal` (including its footer). `--inset-item` is used by `li.card`, `.waiting-item`, `.factory-item`, `.opt`, `.note`, `.fail-card`, `.comp` and `.pr .pop`.
+
+**Verified** on the rebuilt :9092 container:
+- `npm run build` passes, and `npm test` passes 117 of 117.
+- The inset scan at 1440, 1024 and 390 finds no bordered or filled text box with less than 8px left padding.
+- Factory cards and waiting cards have 10/12px padding and a full border, including the last card.
+- The last file row still has no bottom border.
+- The wizard select's text lines up with the repository input below it (screenshot).
