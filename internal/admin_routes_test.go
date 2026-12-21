@@ -10,7 +10,7 @@ import (
 // ordinary account must not read or change them; an admin can.
 func TestSharedResourcesAreAdminOnly(t *testing.T) {
 	_, e, _ := newAuthServer(t)
-	proxy := NewMCPProxy(&memCredStore{creds: map[string]*Credential{}}, e.store, nil, e.cfg)
+	proxy := NewMCPProxy(&memCredStore{creds: map[string]*Credential{}}, nil, e.tmpls, e.store, nil, e.cfg)
 	s := NewServer(e.cfg, e.store, e.o, e.tmpls, nil, e.broker, proxy, nil, nil, nil, nil, nil)
 
 	cases := []struct{ method, path, body string }{
@@ -41,7 +41,7 @@ func TestSharedResourcesAreAdminOnly(t *testing.T) {
 // id one path segment too far along.
 func TestUpdateTriggerFindsItsTrigger(t *testing.T) {
 	_, e, _ := newAuthServer(t)
-	proxy := NewMCPProxy(&memCredStore{creds: map[string]*Credential{}}, e.store, nil, e.cfg)
+	proxy := NewMCPProxy(&memCredStore{creds: map[string]*Credential{}}, nil, e.tmpls, e.store, nil, e.cfg)
 	s := NewServer(e.cfg, e.store, e.o, e.tmpls, nil, e.broker, proxy, nil, nil, nil, NewWebhookHandler(e.store, e.o, e.tmpls), nil)
 
 	w := do(s, "POST", "/api/triggers", "tok-admin", `{"source":"hooksrc","template_id":"auto"}`)

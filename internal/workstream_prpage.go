@@ -56,7 +56,7 @@ func prPath(repo GitRepo, number int) string {
 }
 
 // GetPRDetail reads the title, description and branches.
-func (g *GitHubClient) GetPRDetail(ctx context.Context, repo GitRepo, number int) (*PRDetail, error) {
+func (a *GitHubAs) GetPRDetail(ctx context.Context, repo GitRepo, number int) (*PRDetail, error) {
 	var raw struct {
 		Title   string `json:"title"`
 		Body    string `json:"body"`
@@ -72,7 +72,7 @@ func (g *GitHubClient) GetPRDetail(ctx context.Context, repo GitRepo, number int
 			Ref string `json:"ref"`
 		} `json:"head"`
 	}
-	if _, err := g.do(ctx, http.MethodGet, prPath(repo, number), nil, &raw); err != nil {
+	if _, err := a.do(ctx, http.MethodGet, prPath(repo, number), nil, &raw); err != nil {
 		return nil, err
 	}
 	return &PRDetail{Title: raw.Title, Body: raw.Body, Author: raw.User.Login, URL: raw.HTMLURL,
@@ -80,9 +80,9 @@ func (g *GitHubClient) GetPRDetail(ctx context.Context, repo GitRepo, number int
 }
 
 // ListPRFiles returns the changed files (first 100).
-func (g *GitHubClient) ListPRFiles(ctx context.Context, repo GitRepo, number int) ([]PRFile, error) {
+func (a *GitHubAs) ListPRFiles(ctx context.Context, repo GitRepo, number int) ([]PRFile, error) {
 	var out []PRFile
-	if _, err := g.do(ctx, http.MethodGet, prPath(repo, number)+"/files?per_page=100", nil, &out); err != nil {
+	if _, err := a.do(ctx, http.MethodGet, prPath(repo, number)+"/files?per_page=100", nil, &out); err != nil {
 		return nil, err
 	}
 	if out == nil {
@@ -92,14 +92,14 @@ func (g *GitHubClient) ListPRFiles(ctx context.Context, repo GitRepo, number int
 }
 
 // GetPRDiff returns the unified diff.
-func (g *GitHubClient) GetPRDiff(ctx context.Context, repo GitRepo, number int) (string, error) {
+func (a *GitHubAs) GetPRDiff(ctx context.Context, repo GitRepo, number int) (string, error) {
 	var diff string
-	_, err := g.doAccept(ctx, http.MethodGet, g.apiBase+prPath(repo, number), "application/vnd.github.diff", nil, &diff)
+	_, err := a.doAccept(ctx, http.MethodGet, a.g.apiBase+prPath(repo, number), "application/vnd.github.diff", nil, &diff)
 	return diff, err
 }
 
 // ListPRThread returns reviews (with their text) and issue comments, oldest first.
-func (g *GitHubClient) ListPRThread(ctx context.Context, repo GitRepo, number int) ([]PRThreadItem, error) {
+func (a *GitHubAs) ListPRThread(ctx context.Context, repo GitRepo, number int) ([]PRThreadItem, error) {
 	type user struct {
 		Login string `json:"login"`
 	}
@@ -109,7 +109,7 @@ func (g *GitHubClient) ListPRThread(ctx context.Context, repo GitRepo, number in
 		Body        string `json:"body"`
 		SubmittedAt string `json:"submitted_at"`
 	}
-	if _, err := g.do(ctx, http.MethodGet, prPath(repo, number)+"/reviews?per_page=100", nil, &reviews); err != nil {
+	if _, err := a.do(ctx, http.MethodGet, prPath(repo, number)+"/reviews?per_page=100", nil, &reviews); err != nil {
 		return nil, err
 	}
 	var comments []struct {
@@ -117,7 +117,7 @@ func (g *GitHubClient) ListPRThread(ctx context.Context, repo GitRepo, number in
 		Body      string `json:"body"`
 		CreatedAt string `json:"created_at"`
 	}
-	if _, err := g.do(ctx, http.MethodGet, repoPath(repo)+"/issues/"+strconv.Itoa(number)+"/comments?per_page=100", nil, &comments); err != nil {
+	if _, err := a.do(ctx, http.MethodGet, repoPath(repo)+"/issues/"+strconv.Itoa(number)+"/comments?per_page=100", nil, &comments); err != nil {
 		return nil, err
 	}
 	out := []PRThreadItem{}
@@ -137,7 +137,7 @@ func (g *GitHubClient) ListPRThread(ctx context.Context, repo GitRepo, number in
 }
 
 // CreateReview submits a review. event is APPROVE, REQUEST_CHANGES or COMMENT.
-func (g *GitHubClient) CreateReview(ctx context.Context, repo GitRepo, number int, event, body string) error {
+func (a *GitHubAs) CreateReview(ctx context.Context, repo GitRepo, number int, event, body string) error {
 	switch event {
 	case ReviewApprove, ReviewRequestChanges, ReviewComment:
 	default:
@@ -147,7 +147,7 @@ func (g *GitHubClient) CreateReview(ctx context.Context, repo GitRepo, number in
 	if body != "" {
 		in["body"] = body
 	}
-	status, err := g.do(ctx, http.MethodPost, prPath(repo, number)+"/reviews", in, nil)
+	status, err := a.do(ctx, http.MethodPost, prPath(repo, number)+"/reviews", in, nil)
 	if err != nil && status == http.StatusUnprocessableEntity && strings.Contains(strings.ToLower(err.Error()), "your own pull request") {
 		return fmt.Errorf("%w: %v", ErrOwnPullRequest, err)
 	}
@@ -171,9 +171,11 @@ type PRPageSource interface {
 	CreateReview(ctx context.Context, repo GitRepo, number int, event, body string) error
 }
 
-// SetPRPage enables the PR routes. tracker may be nil (then merges still
-// work but the pr row is not refreshed beyond the local update).
-func (s *Server) SetPRPage(src PRPageSource, tracker *PRTracker) {
+// SetPRPage enables the PR routes. src gives the GitHub calls for one
+// workstream, made as its owner (GitHubClient.PRPageSources). tracker may be
+// nil (then merges still work but the pr row is not refreshed beyond the
+// local update).
+func (s *Server) SetPRPage(src func(ws *Workstream) PRPageSource, tracker *PRTracker) {
 	s.prPage = src
 	s.prTracker = tracker
 }
@@ -194,12 +196,12 @@ func (s *Server) humanOnly(w http.ResponseWriter, r *http.Request) bool {
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
 		sb, err := s.store.IdentifyRequest(r)
 		if err != nil {
-			log.Printf("pr page: sandbox lookup: %v", err)
+			log.Printf("human-only route: sandbox lookup: %v", err)
 			writeJSONError(w, "Internal error", http.StatusInternalServerError)
 			return false
 		}
 		if sb != nil {
-			writeJSONError(w, "agents cannot use the PR page; this is for a person", http.StatusForbidden)
+			writeJSONError(w, "agents cannot use this; it is for a person", http.StatusForbidden)
 			return false
 		}
 	}
@@ -298,8 +300,14 @@ func (s *Server) handleWorkstreamPRs(w http.ResponseWriter, r *http.Request, par
 		writeJSONError(w, "Pull request not found", http.StatusNotFound)
 		return
 	}
-	if s.prPage == nil || !s.prPage.HasToken() {
-		writeJSONError(w, "GitHub is not connected: store a GitHub token first", http.StatusServiceUnavailable)
+	if s.prPage == nil {
+		writeJSONError(w, "GitHub is not configured on the orchestrator", http.StatusServiceUnavailable)
+		return
+	}
+	// Every call here acts as the workstream's owner, whoever clicked.
+	gh := s.prPage(ws)
+	if !gh.HasToken() {
+		writeJSONError(w, "GitHub is not connected for this workstream's owner and there is no shared GitHub connection: connect GitHub on the Connectors page", http.StatusServiceUnavailable)
 		return
 	}
 	repo, err := ParseGitRepo(ws.RepoURL)
@@ -317,24 +325,24 @@ func (s *Server) handleWorkstreamPRs(w http.ResponseWriter, r *http.Request, par
 	}
 	switch {
 	case sub == "" && r.Method == http.MethodGet:
-		detail, err := s.prPage.GetPRDetail(r.Context(), repo, number)
+		detail, err := gh.GetPRDetail(r.Context(), repo, number)
 		if err != nil {
 			ghFail("read pull request", err)
 			return
 		}
-		thread, err := s.prPage.ListPRThread(r.Context(), repo, number)
+		thread, err := gh.ListPRThread(r.Context(), repo, number)
 		if err != nil {
 			ghFail("read conversation", err)
 			return
 		}
-		files, err := s.prPage.ListPRFiles(r.Context(), repo, number)
+		files, err := gh.ListPRFiles(r.Context(), repo, number)
 		if err != nil {
 			ghFail("read files", err)
 			return
 		}
 		checks := []CheckRun{}
 		if row.HeadSHA != "" {
-			if checks, err = s.prPage.ListChecks(r.Context(), repo, row.HeadSHA); err != nil {
+			if checks, err = gh.ListChecks(r.Context(), repo, row.HeadSHA); err != nil {
 				ghFail("read checks", err)
 				return
 			}
@@ -344,7 +352,7 @@ func (s *Server) handleWorkstreamPRs(w http.ResponseWriter, r *http.Request, par
 			"conversation": thread, "files": files, "checks": checks,
 		})
 	case sub == "diff" && r.Method == http.MethodGet:
-		diff, err := s.prPage.GetPRDiff(r.Context(), repo, number)
+		diff, err := gh.GetPRDiff(r.Context(), repo, number)
 		if err != nil {
 			ghFail("read diff", err)
 			return
@@ -371,7 +379,7 @@ func (s *Server) handleWorkstreamPRs(w http.ResponseWriter, r *http.Request, par
 		}
 		// The click is the approval at every autonomy level; a human session
 		// is the only way in, so low autonomy is honored by construction.
-		if err := s.prPage.Merge(r.Context(), repo, number, req.Method); err != nil {
+		if err := gh.Merge(r.Context(), repo, number, req.Method); err != nil {
 			ghFail("merge", err)
 			return
 		}
@@ -398,13 +406,13 @@ func (s *Server) handleWorkstreamPRs(w http.ResponseWriter, r *http.Request, par
 			return
 		}
 		event, note := req.Event, ""
-		err := s.prPage.CreateReview(r.Context(), repo, number, req.Event, req.Body)
+		err := gh.CreateReview(r.Context(), repo, number, req.Event, req.Body)
 		if errors.Is(err, ErrOwnPullRequest) {
 			switch req.Event {
 			case ReviewRequestChanges:
 				// Keep the feedback: post it as a comment, which the author may
 				// leave, and say why it is not a "changes requested" review.
-				if err = s.prPage.CreateReview(r.Context(), repo, number, ReviewComment, req.Body); err == nil {
+				if err = gh.CreateReview(r.Context(), repo, number, ReviewComment, req.Body); err == nil {
 					event = ReviewComment
 					note = "Posted as a comment: this pull request was opened with the same GitHub account the PR page reviews with, and GitHub does not let a pull request's author request changes on it."
 				}

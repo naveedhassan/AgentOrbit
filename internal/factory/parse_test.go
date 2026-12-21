@@ -91,6 +91,11 @@ func TestInvalidFixtures(t *testing.T) {
 		{"automation-unknown-worker", "automations/nightly/automation.md", 2, `worker "ghost" not found`},
 		{"automation-stage-no-blueprint", "automations/nightly/automation.md", 2, "require a blueprint"},
 		{"required-repo-unknown", "workers/coder/worker.md", 3, "acme/app is not declared"},
+		{"connectors-list-in-factory", "factory.yaml", 6, "connectors in factory.yaml must be a map"},
+		{"connectors-map-in-worker", "workers/lead/worker.md", 4, "connectors in a worker must be a list"},
+		{"connectors-unknown-in-worker", "workers/lead/worker.md", 6, `"sentry" is not one of the factory's connectors (it lists github)`},
+		{"connectors-bad-value", "factory.yaml", 8, `connectors.sentry must be required or optional, not "mandatory"`},
+		{"mcp-stdio", "factory.yaml", 7, "mcpServers.files runs a local command (stdio)"},
 	}
 	covered := map[string]bool{}
 	for _, tc := range cases {
@@ -352,3 +357,81 @@ func TestReadZipStripsTopDir(t *testing.T) {
 }
 
 func keys(m map[string][]byte) []string { return sortedKeys(m) }
+
+func TestConnectorsDecode(t *testing.T) {
+	f := mustParse(t, mustRead(t, "testdata/valid/connectors"))
+	want := []Need{{Name: "github", Required: true}, {Name: "sentry"}}
+	if s := f.XAgentOrbit.Connectors; s == nil || s.List || !reflect.DeepEqual(s.Needs, want) {
+		t.Errorf("factory connectors = %+v, want %v sorted by name", s, want)
+	}
+	if s := f.Workers["coder"].XAgentOrbit.Connectors; s == nil || !s.List || !reflect.DeepEqual(s.Names, []string{"github"}) {
+		t.Errorf("coder connectors = %+v", s)
+	}
+	if s := f.Workers["helper"].XAgentOrbit.Connectors; s == nil || !s.List || s.Names == nil || len(s.Names) != 0 {
+		t.Errorf("helper connectors: [] must decode as an empty list, got %+v", s)
+	}
+	if s := f.Workers["lead"].XAgentOrbit.Connectors; s != nil {
+		t.Errorf("lead connectors: absent must stay nil (inherit), got %+v", s)
+	}
+	// The worker's list doesn't overlay the factory's map.
+	if s := f.Workers["coder"].Effective.XAgentOrbit.Connectors; s == nil || s.List {
+		t.Errorf("coder effective connectors = %+v, want the factory's map", s)
+	}
+	// Legacy remote mcpServers names count as optional connectors.
+	needs := f.ConnectorNeeds()
+	if !reflect.DeepEqual(needs, []Need{{Name: "docs"}, {Name: "github", Required: true}, {Name: "sentry"}}) {
+		t.Errorf("needs = %v", needs)
+	}
+	if w := f.LegacyMCPWarnings(); len(w) != 1 || !strings.Contains(w[0], "mcpServers.docs: its url and headers are ignored") {
+		t.Errorf("legacy warnings = %v", w)
+	}
+	b, _ := json.Marshal(f.XAgentOrbit)
+	if !strings.Contains(string(b), `"connectors":{"github":"required","sentry":"optional"}`) {
+		t.Errorf("factory x-agentorbit json = %s", b)
+	}
+	b, _ = json.Marshal(f.Workers["helper"].XAgentOrbit)
+	if !strings.Contains(string(b), `"connectors":[]`) {
+		t.Errorf("helper x-agentorbit json = %s", b)
+	}
+}
+
+func TestConnectorsProblems(t *testing.T) {
+	base := mustRead(t, "testdata/valid/minimal")
+	cases := map[string]struct {
+		factoryX, worker, want string
+	}{
+		"orchestrator listed":  {"connectors: {orchestrator: required}", "", `"orchestrator" is built in`},
+		"bad name":             {"connectors: {\"bad name\": optional}", "", `"bad name" is not a valid server name`},
+		"value is a map":       {"connectors: {github: {required: true}}", "", "must be required or optional, not a map"},
+		"scalar":               {"connectors: github", "", "must be a map of server name to required or optional"},
+		"listed twice":         {"connectors: {github: required}", "connectors: [github, github]", `"github" is listed twice`},
+		"worker without needs": {"", "connectors: [github]", `"github" is not one of the factory's connectors (it lists none)`},
+		"stdio in worker":      {"", "", "mcpServers.local runs a local command"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			files := map[string][]byte{}
+			for k, v := range base {
+				files[k] = v
+			}
+			if tc.factoryX != "" {
+				files["factory.yaml"] = append(append([]byte{}, base["factory.yaml"]...), []byte("x-agentorbit:\n  "+tc.factoryX+"\n")...)
+			}
+			front := "workerRole: foreman\n"
+			if tc.worker != "" {
+				front += "x-agentorbit:\n  " + tc.worker + "\n"
+			}
+			if name == "stdio in worker" {
+				front += "mcpServers:\n  local: {command: uvx}\n"
+			}
+			files["workers/lead/worker.md"] = []byte("---\n" + front + "---\nLead.\n")
+			_, probs := Parse(files)
+			for _, p := range probs {
+				if strings.Contains(p.Message, tc.want) {
+					return
+				}
+			}
+			t.Errorf("no problem containing %q; got %v", tc.want, probs)
+		})
+	}
+}

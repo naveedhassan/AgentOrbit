@@ -1,0 +1,9 @@
+schemaVersion: "0.2.0"
+name: connectors
+repositories: []
+workerDefaults:
+  model: m1
+x-agentorbit:
+  connectors:
+    sentry: optional
+    github: required

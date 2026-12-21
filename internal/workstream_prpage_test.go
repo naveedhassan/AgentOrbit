@@ -6,20 +6,23 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"agentorbit/internal/connectors"
 )
 
 type prPageEnv struct {
 	s     *Server
 	api   *fakeGitHubAPI
 	ws    Workstream
-	creds *memCredStore
+	conns *connectors.Store // github with a shared connection (testGitToken)
+	users map[string]*User  // a (alice, owns ws), b, admin
 }
 
 // newPRPageEnv has alice's workstream (repo o/r) with TASK-1 whose PR #7 is
 // open and already in the pr table.
 func newPRPageEnv(t *testing.T) *prPageEnv {
 	t.Helper()
-	s, _, _ := newAuthServer(t)
+	s, _, users := newAuthServer(t)
 	s.workstreams.resumer = &fakeResumer{}
 	s.workstreams.clock = newHoldClock()
 	var ws Workstream
@@ -43,16 +46,14 @@ func newPRPageEnv(t *testing.T) *prPageEnv {
 	api.files = map[int][]PRFile{7: {{Filename: "a.go", Status: "modified", Additions: 3, Deletions: 1, Patch: "@@ -1 +1 @@"}}}
 	api.comments = map[int][]map[string]any{7: {{"user": map[string]string{"login": "carol"}, "body": "looks fine", "created_at": "2026-01-02T00:00:00Z"}}}
 	api.reviews = map[int][]map[string]any{7: {{"id": 1, "state": "COMMENTED", "body": "nit", "submitted_at": "2026-01-01T00:00:00Z", "user": map[string]string{"login": "bob"}}}}
-	creds := &memCredStore{creds: map[string]*Credential{
-		GitHubCredential: {ServiceName: GitHubCredential, Token: []byte(testGitToken)},
-	}}
-	client := NewGitHubClient(creds, api.srv.URL)
-	tr := NewPRTracker(s.workstreams, client, newFakeClock(), 0)
-	s.SetPRPage(client, tr)
+	conns := newGitHubConns(t, s.store, testGitToken)
+	client := NewGitHubClient(conns, api.srv.URL)
+	tr := NewPRTracker(s.workstreams, client.PRSources(), newFakeClock(), 0)
+	s.SetPRPage(client.PRPageSources(), tr)
 	if ok, err := tr.Refresh(context.Background(), ws.ID, GitRepo{Owner: "o", Name: "r"}, 7); err != nil || !ok {
 		t.Fatalf("seed refresh: %v %v", ok, err)
 	}
-	return &prPageEnv{s: s, api: api, ws: ws, creds: creds}
+	return &prPageEnv{s: s, api: api, ws: ws, conns: conns, users: users}
 }
 
 func (p *prPageEnv) path(suffix string) string {
@@ -186,13 +187,36 @@ func TestMergeValidation(t *testing.T) {
 
 func TestPRPageNeedsGitHubToken(t *testing.T) {
 	p := newPRPageEnv(t)
-	delete(p.creds.creds, GitHubCredential)
-	if rec := do(p.s, "POST", p.path("/7/merge"), "tok-a", `{"method":"merge"}`); rec.Code != 503 {
-		t.Errorf("no token = %d", rec.Code)
+	if err := p.conns.DeleteConnection(context.Background(), GitHubCredential, ""); err != nil {
+		t.Fatal(err)
+	}
+	if rec := do(p.s, "POST", p.path("/7/merge"), "tok-a", `{"method":"merge"}`); rec.Code != 503 || !strings.Contains(rec.Body.String(), "Connectors page") {
+		t.Errorf("no token = %d %s", rec.Code, rec.Body)
 	}
 	// The stored list still works without GitHub.
 	if rec := do(p.s, "GET", p.path(""), "tok-a", ""); rec.Code != 200 {
 		t.Errorf("list = %d", rec.Code)
+	}
+}
+
+// PR page calls act as the workstream's owner: alice's own connection, not
+// another user's or the shared one.
+func TestPRPageActsAsWorkstreamOwner(t *testing.T) {
+	p := newPRPageEnv(t)
+	ctx := context.Background()
+	if _, err := p.conns.PutConnection(ctx, GitHubCredential, p.users["a"].ID, "alice-tok", "@alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.conns.PutConnection(ctx, GitHubCredential, p.users["b"].ID, "bob-tok", "@bob"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := do(p.s, "POST", p.path("/7/merge"), "tok-a", `{"method":"squash"}`); rec.Code != 200 {
+		t.Fatalf("merge = %d %s", rec.Code, rec.Body)
+	}
+	p.api.mu.Lock()
+	defer p.api.mu.Unlock()
+	if len(p.api.merges) != 1 || p.api.auth != "Bearer alice-tok" {
+		t.Errorf("merges = %v auth = %q, want one merge as alice", p.api.merges, p.api.auth)
 	}
 }
 

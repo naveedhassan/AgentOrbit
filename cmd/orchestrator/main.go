@@ -3,18 +3,17 @@ package main
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"agentorbit/factories"
 	"agentorbit/internal"
+	"agentorbit/internal/connectors"
 )
 
 func main() {
@@ -69,13 +68,30 @@ func main() {
 	mgr.SetSandboxLookup(store.GetSandboxByContainerIP)
 	var credStore internal.CredentialStore
 	var credKey []byte
+	var conns *connectors.Store
 	if rawKey := cfg.CredentialMasterKey; rawKey != "" {
 		key, err := hex.DecodeString(rawKey)
 		if err == nil {
 			credKey = key
 			credStore = internal.NewSQLiteCredentialStore(store.DB(), key)
+			conns = connectors.NewStore(store.DB(), key)
 		}
 	}
+
+	// MCP connectors (tables created by NewStore): move MCP credentials into
+	// the catalog as shared connections, then seed the built-in servers and
+	// the public servers old-style templates name.
+	if credKey != nil {
+		if n, err := connectors.ImportCredentials(context.Background(), store.DB(), credKey); err != nil {
+			log.Printf("connectors: import credentials: %v (continuing)", err)
+		} else if n > 0 {
+			log.Printf("connectors: imported %d credentials as shared connections", n)
+		}
+	}
+	if err := connectors.SeedBuiltins(context.Background(), store.DB()); err != nil {
+		log.Printf("connectors: seed built-ins: %v", err)
+	}
+	seedPublicConnectors(store, templates)
 
 	// Runners: a factory worker's image, size and setup commands.
 	sandboxSpec := func(templateID string) *internal.SandboxSpec {
@@ -141,10 +157,6 @@ func main() {
 		log.Fatalf("redact patterns: %v", err)
 	}
 
-	if credStore != nil {
-		seedPublicCredentials(credStore, templates)
-	}
-
 	// Factories: seed the built-ins, pin pre-factory workstreams to
 	// feature-work v1, and compile every published or pinned version into
 	// fv-* templates (written to the shared templates dir).
@@ -159,12 +171,15 @@ func main() {
 
 	var mcpProxy *internal.MCPProxy
 	var prTracker *internal.PRTracker
-	if credStore != nil {
-		mcpProxy = internal.NewMCPProxy(credStore, store, redactEngine, cfg)
+	var ghClient *internal.GitHubClient
+	if credStore != nil && conns != nil {
+		mcpProxy = internal.NewMCPProxy(credStore, conns, templates, store, redactEngine, cfg)
 		orchMCP := internal.NewWorkstreamMCP(workstreams)
-		ghClient := internal.NewGitHubClient(credStore, cfg.GitHubAPIURL)
-		orchMCP.SetPROpener(ghClient)
-		prTracker = internal.NewPRTracker(workstreams, ghClient, nil, 0)
+		// GitHub calls resolve the "github" connector per workstream owner:
+		// their connection, else the shared one.
+		ghClient = internal.NewGitHubClient(conns, cfg.GitHubAPIURL)
+		orchMCP.SetPROpener(ghClient.PROpeners())
+		prTracker = internal.NewPRTracker(workstreams, ghClient.PRSources(), nil, 0)
 		mcpProxy.RegisterBuiltin("orchestrator", orchMCP)
 	} else {
 		log.Printf("workstreams: CREDENTIAL_MASTER_KEY unset, the orchestrator MCP service is unavailable")
@@ -214,7 +229,7 @@ func main() {
 	go internal.NewAutomationScheduler(workstreams, nil, 0).Run(context.Background())
 	if prTracker != nil {
 		webhookHandler.SetPRTracker(prTracker)
-		go prTracker.Run(context.Background()) // idle until a github token is stored
+		go prTracker.Run(context.Background()) // skips workstreams without a github connection
 	}
 
 	ctx := context.Background()
@@ -231,9 +246,14 @@ func main() {
 	srv := internal.NewServer(cfg, store, orch, templates, rt, broker, mcpProxy, llmProxy, redactEngine, poolManager, webhookHandler, chatRelay)
 	srv.SetWorkstreams(workstreams)
 	srv.SetHosts(internal.NewHostService(store, credStore, hostRegistry, hostScheduler))
-	if credStore != nil {
-		srv.SetPRPage(internal.NewGitHubClient(credStore, cfg.GitHubAPIURL), prTracker)
-		srv.SetGitProxy(internal.NewGitProxy(store, credStore, cfg.GitHubBaseURL))
+	if conns != nil {
+		// Users connect their own servers on the Connectors page; each token
+		// is tested (MCP handshake, GitHub GET /user) before it is stored.
+		srv.SetConnectors(conns, connectors.NewTester(cfg.GitHubAPIURL, nil))
+	}
+	if ghClient != nil {
+		srv.SetPRPage(ghClient.PRPageSources(), prTracker)
+		srv.SetGitProxy(internal.NewGitProxy(store, conns, cfg.GitHubBaseURL))
 	}
 
 	httpServer := &http.Server{
@@ -261,59 +281,21 @@ func main() {
 	httpServer.Shutdown(ctx2)
 }
 
-// seedPublicCredentials registers credentials for MCP services listed in
-// credentials_required that don't yet have an entry in the store. The upstream
-// URL is read directly from the template's opencode.json so no manual setup is
-// needed for public/open MCP servers.
-func seedPublicCredentials(cs internal.CredentialStore, tmpls *internal.TemplateRegistry) {
-	seen := map[string]bool{}
+// seedPublicConnectors adds a catalog entry without sign-in for each remote
+// MCP server an old-style template names that isn't in the catalog yet, with
+// the URL from its opencode.json, so public servers keep working without
+// admin setup. Factory templates are not seeded: their servers must be in
+// the catalog.
+func seedPublicConnectors(store *internal.Store, tmpls *internal.TemplateRegistry) {
 	for _, tmpl := range tmpls.List() {
-		for _, svc := range tmpl.CredentialRequirements {
-			if seen[svc] || svc == "orchestrator" { // built-in service, no credential
-				continue
-			}
-			seen[svc] = true
-			existing, err := cs.GetCredential(svc)
-			if err != nil || existing != nil {
-				continue
-			}
-			upstreamURL := readMCPServiceURL(tmpl.Path, svc)
-			if upstreamURL == "" {
-				log.Printf("seed credentials: no URL found for service %q in %s/opencode.json, skipping", svc, tmpl.ID)
-				continue
-			}
-			scopes, _ := json.Marshal(map[string]string{"base_url": upstreamURL})
-			cred := &internal.Credential{
-				ServiceName:      svc,
-				AuthType:         "None",
-				Token:            []byte{},
-				AllowedTemplates: []string{"*"},
-				Scopes:           json.RawMessage(scopes),
-			}
-			if err := cs.CreateCredential(cred); err != nil {
-				log.Printf("seed credentials: create %q: %v", svc, err)
-			} else {
-				log.Printf("seed credentials: registered %q → %s", svc, upstreamURL)
+		servers := internal.RemoteMCPServers(tmpl.Path)
+		for _, name := range tmpl.Connectors {
+			added, err := connectors.SeedPublic(context.Background(), store.DB(), name, servers[name])
+			if err != nil {
+				log.Printf("connectors: seed %q from %s: %v", name, tmpl.ID, err)
+			} else if added {
+				log.Printf("connectors: registered %q → %s (no sign-in)", name, servers[name])
 			}
 		}
 	}
-}
-
-func readMCPServiceURL(templatePath, service string) string {
-	data, err := os.ReadFile(filepath.Join(templatePath, "opencode.json"))
-	if err != nil {
-		return ""
-	}
-	var cfg struct {
-		MCP map[string]struct {
-			URL string `json:"url"`
-		} `json:"mcp"`
-	}
-	if json.Unmarshal(data, &cfg) != nil {
-		return ""
-	}
-	if srv, ok := cfg.MCP[service]; ok {
-		return srv.URL
-	}
-	return ""
 }

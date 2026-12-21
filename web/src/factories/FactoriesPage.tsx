@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiError } from '../api'
-import type { BlueprintGraph as Graph, FactoryListItem, FactoryProblem, FactoryVersion, GraphStage } from '../types'
+import type { BlueprintGraph as Graph, FactoryConnector, FactoryListItem, FactoryProblem, FactoryVersion, GraphStage } from '../types'
 
 /**
  * Factories page (/factories, /factories/:id): list, create, duplicate and import factories,
@@ -210,6 +210,7 @@ export function FactoryEditor({ id }: { id: string }) {
               setJump({ path: p.path, line: p.line, seq: Date.now() })
             }}
           />
+          <FactoryConnectors version={v} />
           <BlueprintGraph graph={graph === undefined ? v.graph : graph} />
         </div>
       </div>
@@ -422,6 +423,72 @@ export function ValidationPanel({ problems, onJump }: { problems: FactoryProblem
           ))}
         </ul>
       )}
+    </div>
+  )
+}
+
+/** `a`, `b` and `c` as code. */
+function Codes({ names }: { names: string[] }) {
+  return (
+    <>
+      {names.map((n, i) => (
+        <span key={n}>
+          {i > 0 && (i === names.length - 1 ? ' and ' : ', ')}
+          <code>{n}</code>
+        </span>
+      ))}
+    </>
+  )
+}
+
+/**
+ * The catalog MCP servers the factory's agents may call (x-agentorbit.connectors, plus remote
+ * mcpServers names as optional), each required or optional. Names missing from the connectors
+ * catalog are flagged, and remote mcpServers entries get a note that their url and headers are unused.
+ */
+export function FactoryConnectors({ version }: { version: FactoryVersion }) {
+  const list: FactoryConnector[] = version.connectors ?? []
+  const unknown = new Set(version.unknown_connectors ?? [])
+  const legacy = version.legacy_mcp_warnings ?? []
+  const missingRequired = list.filter((c) => c.required && unknown.has(c.name)).map((c) => c.name)
+  const missingOptional = list.filter((c) => !c.required && unknown.has(c.name)).map((c) => c.name)
+  const isAre = (n: string[]) => (n.length === 1 ? "isn't" : "aren't")
+  return (
+    <div className="validation factory-connectors" aria-label="Connectors">
+      <h3>Connectors</h3>
+      {list.length === 0 ? (
+        <p className="muted">
+          None: agents get only AgentOrbit&apos;s own tools. List catalog servers under <code>x-agentorbit.connectors</code>{' '}
+          (for example <code>github: required</code>).
+        </p>
+      ) : (
+        <ul className="plain">
+          {list.map((c) => (
+            <li key={c.name} className="chips" data-testid={`factory-connector-${c.name}`}>
+              <code>{c.name}</code>
+              <span className={c.required ? 'chip a' : 'chip'}>{c.required ? 'required' : 'optional'}</span>
+              {unknown.has(c.name) && <span className="chip warn">not in the catalog</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {missingRequired.length > 0 && (
+        <p className="note" role="note">
+          <Codes names={missingRequired} /> {isAre(missingRequired)} in the <Link to="/connectors">connectors catalog</Link>.
+          Workstreams from this factory can&apos;t start until an admin adds {missingRequired.length === 1 ? 'it' : 'them'}.
+        </p>
+      )}
+      {missingOptional.length > 0 && (
+        <p className="note" role="note">
+          <Codes names={missingOptional} /> {isAre(missingOptional)} in the <Link to="/connectors">connectors catalog</Link>.
+          Agents run without {missingOptional.length === 1 ? 'it' : 'them'}.
+        </p>
+      )}
+      {legacy.map((w) => (
+        <p key={w} className="note" role="note">
+          {w}
+        </p>
+      ))}
     </div>
   )
 }

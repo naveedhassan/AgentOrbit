@@ -30,7 +30,7 @@ func activityRows(t *testing.T, s *Store, wsID string) []Activity {
 
 func TestActivityMCPEveryToolCallRecordsOneRow(t *testing.T) {
 	w := newWSEnv(t)
-	w.mcp.SetPROpener(fakePROpener{})
+	w.mcp.SetPROpener(func(*Workstream) PROpener { return fakePROpener{} })
 	ws, lead := w.newWorkstream(t, "10.0.0.2")
 	ch := w.ws.Subscribe(ws.ID)
 

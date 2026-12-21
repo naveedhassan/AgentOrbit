@@ -44,6 +44,11 @@ type CompiledWorker struct {
 	// Runner is the worker's container, from its effective runner (nil when
 	// it has none: the default sandbox).
 	Runner *CompiledRunner
+	// Connectors are the catalog MCP servers the worker's agents may call
+	// through the orchestrator's proxy, sorted: the factory's
+	// x-agentorbit.connectors plus the worker's remote mcpServers names,
+	// narrowed by the worker's own list. Never nil; [] = none.
+	Connectors []string
 }
 
 // CompiledRunner is what AgentOrbit needs of runners/<name>.yaml.
@@ -160,6 +165,7 @@ func Compile(v *Version, dir string) (*Compiled, error) {
 		if e.Runner != "" {
 			cw.Runner = compileRunner(f.Runners[e.Runner])
 		}
+		cw.Connectors = f.WorkerConnectors(w)
 		if x.ActivityTimeout != nil {
 			cw.ActivityTimeout = x.ActivityTimeout.Duration.String()
 		}
@@ -199,7 +205,7 @@ func contains(list []string, s string) bool {
 // materializeFormat versions what Materialize writes. Bump it whenever the
 // output for the same factory version changes (e.g. how models are mapped),
 // so directories written by an older orchestrator are rewritten.
-const materializeFormat = "2"
+const materializeFormat = "3"
 
 // formatFile records the materializeFormat a template directory was written with.
 const formatFile = ".agentorbit-format"
@@ -207,7 +213,7 @@ const formatFile = ".agentorbit-format"
 // Materialize writes each worker's template directory:
 //
 //	AGENTS.md      = worker.md body
-//	opencode.json  = {model, instructions, mcp: orchestrator + mcpServers, skills}
+//	opencode.json  = {model, instructions, mcp: orchestrator + the worker's connectors, skills}
 //	skills/**      = workers/<w>/skills/** + skills/** (worker wins on a name clash)
 //
 // Directories are written to a temporary name and renamed, so an existing
@@ -270,23 +276,14 @@ func materializeWorker(c *Compiled, cw *CompiledWorker) error {
 	if len(skills) > 0 {
 		oc["skills"] = map[string]any{"paths": []string{root + "/skills"}}
 	}
+	// One remote entry per allowed connector, pointed at the orchestrator's
+	// proxy: the catalog entry decides the upstream URL, headers and token.
+	// (mcpServers urls and headers are not used; stdio entries never compile.)
 	mcp := map[string]any{}
-	for name, s := range w.Effective.MCPServers {
-		if s.URL != "" {
-			entry := map[string]any{"type": "remote", "url": s.URL}
-			if len(s.Headers) > 0 {
-				entry["headers"] = s.Headers
-			}
-			mcp[name] = entry
-			continue
-		}
-		entry := map[string]any{"type": "local", "command": append([]string{s.Command}, s.Args...)}
-		if len(s.Env) > 0 {
-			entry["environment"] = s.Env
-		}
-		mcp[name] = entry
+	for _, name := range cw.Connectors {
+		mcp[name] = map[string]any{"type": "remote", "url": ConnectorProxyURL(name)}
 	}
-	mcp["orchestrator"] = map[string]any{"type": "remote", "url": OrchestratorMCPURL}
+	mcp[BuiltinMCPServer] = map[string]any{"type": "remote", "url": OrchestratorMCPURL}
 	oc["mcp"] = mcp
 	b, err := json.MarshalIndent(oc, "", "  ")
 	if err != nil {

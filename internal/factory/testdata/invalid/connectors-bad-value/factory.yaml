@@ -1,0 +1,8 @@
+schemaVersion: "0.2.0"
+name: test
+repositories: []
+workerDefaults: {model: m1}
+x-agentorbit:
+  connectors:
+    github: required
+    sentry: mandatory

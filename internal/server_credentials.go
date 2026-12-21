@@ -6,6 +6,10 @@ import (
 	"strings"
 )
 
+// handleCredentials serves /api/credentials: non-MCP secrets such as runner
+// registry credentials (read by CredentialRegistryAuth). MCP servers and
+// their tokens live in the connectors catalog, so a POST ignores the old MCP
+// fields (allowed_templates, scopes) and refuses a catalog server's name.
 func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 	service := strings.TrimPrefix(r.URL.Path, "/api/credentials/")
 	service = strings.Trim(service, "/")
@@ -35,11 +39,9 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 
 	case "POST":
 		var req struct {
-			ServiceName      string          `json:"service_name"`
-			AuthType         string          `json:"auth_type"`
-			Token            string          `json:"token"`
-			AllowedTemplates []string        `json:"allowed_templates"`
-			Scopes           json.RawMessage `json:"scopes"`
+			ServiceName string `json:"service_name"`
+			AuthType    string `json:"auth_type"`
+			Token       string `json:"token"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSONError(w, "invalid body", http.StatusBadRequest)
@@ -53,18 +55,25 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, "the host: prefix is reserved for hosts", http.StatusBadRequest)
 			return
 		}
+		if conns := s.mcpProxy.Connectors(); conns != nil {
+			srv, err := conns.GetServer(r.Context(), req.ServiceName)
+			if err != nil {
+				writeJSONError(w, "check connectors: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if srv != nil {
+				writeJSONError(w, req.ServiceName+" is an MCP connector, not a credential: manage its connections on the Connectors page", http.StatusConflict)
+				return
+			}
+		}
 		if req.AuthType == "" {
 			req.AuthType = "None"
-		}
-		if len(req.AllowedTemplates) == 0 {
-			req.AllowedTemplates = []string{"*"}
 		}
 		cred := &Credential{
 			ServiceName:      req.ServiceName,
 			AuthType:         req.AuthType,
 			Token:            []byte(req.Token),
-			AllowedTemplates: req.AllowedTemplates,
-			Scopes:           req.Scopes,
+			AllowedTemplates: []string{},
 		}
 		if err := s.mcpProxy.CredStore().CreateCredential(cred); err != nil {
 			writeJSONError(w, "create credential: "+err.Error(), http.StatusInternalServerError)

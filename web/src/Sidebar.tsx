@@ -1,5 +1,5 @@
 import { Link, matchPath, NavLink, useLocation } from 'react-router-dom'
-import { useWaiting, useWorkstreams } from './hooks'
+import { useMe, useWaiting, useWorkstreams } from './hooks'
 import type { Workstream } from './types'
 
 /**
@@ -30,6 +30,7 @@ function WsItem({ w, active }: { w: Workstream; active: boolean }) {
 export function Sidebar({ onNew, onSignOut }: { onNew: () => void; onSignOut: () => void }) {
   const { pathname } = useLocation()
   const { data, isLoading } = useWorkstreams()
+  const isAdmin = useMe().data?.is_admin === true
   const activeId = matchPath('/workstreams/:id/*', pathname)?.params.id
   // Automations are per workstream: inside one, jump to its Automations tab; otherwise the
   // closest existing page is the executions dashboard (there is no global automations page).
@@ -57,12 +58,17 @@ export function Sidebar({ onNew, onSignOut }: { onNew: () => void; onSignOut: ()
       <NavLink className={({ isActive }) => `it${isActive ? ' on' : ''}`} to="/reviews">
         Reviews
       </NavLink>
-      <NavLink className={({ isActive }) => `it${isActive ? ' on' : ''}`} to="/hosts">
-        Hosts
+      <NavLink className={({ isActive }) => `it${isActive ? ' on' : ''}`} to="/connectors">
+        Connectors
       </NavLink>
       <NavLink className={({ isActive }) => `it${isActive ? ' on' : ''}`} to="/factories">
         Factories
       </NavLink>
+      {isAdmin && (
+        <NavLink className={({ isActive }) => `it${isActive ? ' on' : ''}`} to="/hosts">
+          Hosts
+        </NavLink>
+      )}
       <div className="hd">Workstreams</div>
       {isLoading && <div className="none">Loading...</div>}
       {!isLoading && (data ?? []).length === 0 && <div className="none">None yet</div>}

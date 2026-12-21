@@ -1,7 +1,8 @@
-import type { Activity, Host, HostInput, HostQueue, HostStatus, AgentInfo, Automation, AutomationInput, AppNotification, FileContent, FileEntry, MergeMethod, PRFull, PRSummary, ReviewEvent, FactorySummary, FactoryListItem, FactoryProblem, FactoryVersion, BlueprintGraph, Task, Waiting, Workstream, WorkstreamSettings, WorkstreamUsage } from './types'
+import type { Activity, CatalogServer, Preflight, Connector, ConnectionResult, Me, ProbeResult, RemoveServerResult, ServerInput, UnknownConnector, Host, HostInput, HostQueue, HostStatus, AgentInfo, Automation, AutomationInput, AppNotification, FileContent, FileEntry, MergeMethod, PRFull, PRSummary, ReviewEvent, FactorySummary, FactoryListItem, FactoryProblem, FactoryVersion, BlueprintGraph, Task, Waiting, Workstream, WorkstreamSettings, WorkstreamUsage } from './types'
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  /** `data` is the error body's data, when it has one (a 409 from creating a workstream carries its preflight). */
+  constructor(public status: number, message: string, public data?: unknown) {
     super(message)
   }
 }
@@ -10,13 +11,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { credentials: 'same-origin', ...init })
   if (!res.ok) {
     let msg = res.statusText
+    let data: unknown
     try {
       const body = await res.json()
       msg = body.error ?? msg
+      data = body.data
     } catch {
       /* not json */
     }
-    throw new ApiError(res.status, msg)
+    throw new ApiError(res.status, msg, data)
   }
   // The server wraps every success body as {ok: true, data: ...}.
   const body = await res.json()
@@ -50,8 +53,11 @@ export const api = {
   },
   workstreams: () => request<Workstream[]>('/api/workstreams'),
   workstream: (id: string) => request<Workstream>(`/api/workstreams/${id}`),
+  /** A 409 means the workstream can't start yet: the ApiError's data is the Preflight. */
   createWorkstream: (b: { title: string; repo_url: string; goal: string; factory?: string; autonomy?: string }) =>
     request<Workstream>('/api/workstreams', json(b)),
+  /** The wizard's check: the factory's connectors for the signed-in user, and the repository. */
+  preflight: (b: { factory?: string; repo_url: string }) => request<Preflight>('/api/workstreams/preflight', json(b)),
   factories: () => request<FactorySummary[]>('/api/factories'),
   // Factory editor. `which` is a version number, 'draft', 'published' or
   // 'current' (the draft if any, else the published version).
@@ -157,6 +163,33 @@ export const api = {
   hostQueue: () => request<HostQueue>('/api/hosts/queue'),
   setGlobalLimit: (n: number) =>
     request<{ global_limit: number }>('/api/hosts/limits', { ...json({ global_limit: n }), method: 'PUT' }),
+  me: () => request<Me>('/api/me'),
+  connectors: () => request<Connector[]>('/api/connectors'),
+  /** Tests the token and stores it only if it works; a failing token rejects with the server's reason. */
+  connect: (name: string, token: string) =>
+    request<ConnectionResult>(`/api/connectors/${encodeURIComponent(name)}/connection`, { ...json({ token }), method: 'PUT' }),
+  disconnect: (name: string) =>
+    request<{ disconnected: string }>(`/api/connectors/${encodeURIComponent(name)}/connection`, { method: 'DELETE' }),
+  testConnection: (name: string) =>
+    request<ConnectionResult>(`/api/connectors/${encodeURIComponent(name)}/connection/test`, { method: 'POST' }),
+  // Admins: the catalog and shared connections.
+  addServer: (input: ServerInput) => request<CatalogServer>('/api/connectors', json(input)),
+  /** The name is fixed; users' tokens stay. */
+  updateServer: (name: string, input: ServerInput) =>
+    request<CatalogServer>(`/api/connectors/${encodeURIComponent(name)}`, { ...json(input), method: 'PUT' }),
+  /** Deletes every connection to the server too. Built-in servers answer 409. */
+  removeServer: (name: string) =>
+    request<RemoveServerResult>(`/api/connectors/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  /** Tests the token and stores it as the shared connection only if it works. */
+  setShared: (name: string, token: string) =>
+    request<ConnectionResult>(`/api/connectors/${encodeURIComponent(name)}/shared`, { ...json({ token }), method: 'PUT' }),
+  removeShared: (name: string) =>
+    request<{ disconnected: string }>(`/api/connectors/${encodeURIComponent(name)}/shared`, { method: 'DELETE' }),
+  /** Calls the server once and lists its tools; nothing is stored. Rejects when it didn't answer as an MCP server. */
+  probeServer: (input: { name?: string; url: string; auth_type: string; headers: Record<string, string>; token?: string }) =>
+    request<ProbeResult>('/api/connectors/probe', json(input)),
+  /** Published factories naming servers that are not in the catalog. */
+  unknownConnectors: () => request<UnknownConnector[]>('/api/connectors/unknown'),
   waiting: (id: string) => request<Waiting>(`/api/workstreams/${id}/waiting`),
   answer: (execId: string, answer: string, approved = true) =>
     request<{ execution_id: string }>(`/api/executions/${execId}/answer`, json({ answer, approved })),

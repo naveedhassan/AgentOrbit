@@ -32,6 +32,12 @@ func TestCompileAndMaterialize(t *testing.T) {
 	if !reflect.DeepEqual(coder.EgressAllow, []string{"registry.npmjs.org"}) {
 		t.Errorf("coder egress = %v", coder.EgressAllow)
 	}
+	if !reflect.DeepEqual(coder.Connectors, []string{"docs"}) {
+		t.Errorf("coder connectors = %v", coder.Connectors)
+	}
+	if h := c.Workers["helper"]; len(h.Connectors) != 0 { // clears mcpServers
+		t.Errorf("helper connectors = %v", h.Connectors)
+	}
 	if c.Workers["lead"].Spawnable {
 		t.Error("the foreman is not spawnable")
 	}
@@ -65,7 +71,7 @@ func TestCompileAndMaterialize(t *testing.T) {
 		oc.Skills.Paths[0] != "/home/agent/.templates/fv-3f9a12cd-coder/skills" {
 		t.Errorf("opencode.json = %+v", oc)
 	}
-	if oc.MCP["orchestrator"]["url"] != OrchestratorMCPURL || oc.MCP["docs"]["url"] != "https://docs.example.com/mcp" {
+	if oc.MCP["orchestrator"]["url"] != OrchestratorMCPURL || oc.MCP["docs"]["url"] != ConnectorProxyURL("docs") {
 		t.Errorf("mcp = %v", oc.MCP)
 	}
 	// Worker skills win on a name clash; other factory skills are kept.
@@ -81,8 +87,12 @@ func TestCompileAndMaterialize(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "fv-3f9a12cd-lead/skills/testing")); err == nil {
 		t.Error("worker-scoped skills must not reach other workers")
 	}
+	// mcpServers urls never reach opencode.json: the proxy decides.
+	if s := read("fv-3f9a12cd-coder/opencode.json"); strings.Contains(s, "docs.example.com") {
+		t.Errorf("coder opencode.json = %s", s)
+	}
 	// The helper clears mcpServers: only the orchestrator remains.
-	if s := read("fv-3f9a12cd-helper/opencode.json"); strings.Contains(s, "docs.example.com") {
+	if s := read("fv-3f9a12cd-helper/opencode.json"); strings.Contains(s, "docs") {
 		t.Errorf("helper opencode.json = %s", s)
 	}
 }

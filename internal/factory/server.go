@@ -3,6 +3,7 @@ package factory
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +37,9 @@ import (
 type Handler struct {
 	Store *Store
 	User  func(*http.Request) string
+	// UnknownConnectors returns the names that are not in the connectors
+	// catalog, which this package can't see (nil: none are reported).
+	UnknownConnectors func(ctx context.Context, names []string) []string
 }
 
 const maxImportBytes = MaxTreeBytes + 1<<20
@@ -63,13 +67,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case len(parts) == 1 && r.Method == http.MethodGet:
 		h.get(w, parts[0])
 	case len(parts) == 3 && parts[1] == "versions" && r.Method == http.MethodGet:
-		h.version(w, parts[0], parts[2])
+		h.version(w, r, parts[0], parts[2])
 	case len(parts) == 4 && parts[1] == "versions" && parts[3] == "export" && r.Method == http.MethodGet:
 		h.export(w, parts[0], parts[2])
 	case len(parts) == 3 && parts[1] == "draft" && parts[2] == "validate" && r.Method == http.MethodPost:
-		h.validate(w, parts[0])
+		h.validate(w, r, parts[0])
 	case len(parts) == 3 && parts[1] == "draft" && parts[2] == "publish" && r.Method == http.MethodPost:
-		h.publish(w, parts[0])
+		h.publish(w, r, parts[0])
 	case len(parts) == 5 && parts[1] == "draft" && parts[2] == "files":
 		h.file(w, r, parts[0], parts[3]+"/"+parts[4])
 	case len(parts) == 4 && parts[1] == "draft" && parts[2] == "files":
@@ -197,7 +201,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		storeError(w, err)
 		return
 	}
-	writeData(w, http.StatusCreated, map[string]any{"factory": rec, "version": versionView(v)})
+	writeData(w, http.StatusCreated, map[string]any{"factory": rec, "version": h.versionView(r.Context(), v)})
 }
 
 func (h *Handler) get(w http.ResponseWriter, id string) {
@@ -230,10 +234,19 @@ type VersionView struct {
 	// BuiltIn says the factory is read-only (duplicate to edit), so an
 	// editor showing this version needs nothing else to know it.
 	BuiltIn bool `json:"built_in"`
+	// Connectors are the catalog MCP servers the factory uses
+	// (x-agentorbit.connectors plus remote mcpServers names), sorted by name;
+	// UnknownConnectors those of them not in the catalog; LegacyMCPWarnings
+	// explain the remote mcpServers entries whose url and headers are unused.
+	// All empty when factory.yaml can't be read.
+	Connectors        []Need   `json:"connectors"`
+	UnknownConnectors []string `json:"unknown_connectors"`
+	LegacyMCPWarnings []string `json:"legacy_mcp_warnings"`
 }
 
-func versionView(v *Version) VersionView {
-	vv := VersionView{ID: v.ID, N: v.N, Status: v.Status, Files: map[string]string{}, ETags: map[string]string{}}
+func (h *Handler) versionView(ctx context.Context, v *Version) VersionView {
+	vv := VersionView{ID: v.ID, N: v.N, Status: v.Status, Files: map[string]string{}, ETags: map[string]string{},
+		Connectors: []Need{}, UnknownConnectors: []string{}, LegacyMCPWarnings: []string{}}
 	for p, b := range v.Files {
 		vv.Files[p] = string(b)
 		vv.ETags[p] = ETag(b)
@@ -243,6 +256,18 @@ func versionView(v *Version) VersionView {
 		problems = []Problem{}
 	}
 	vv.Problems, vv.Graph = problems, BlueprintGraph(f)
+	if f != nil {
+		vv.Connectors, vv.LegacyMCPWarnings = f.ConnectorNeeds(), f.LegacyMCPWarnings()
+		if h.UnknownConnectors != nil {
+			names := make([]string, len(vv.Connectors))
+			for i, n := range vv.Connectors {
+				names[i] = n.Name
+			}
+			if u := h.UnknownConnectors(ctx, names); u != nil {
+				vv.UnknownConnectors = u
+			}
+		}
+	}
 	return vv
 }
 
@@ -270,13 +295,13 @@ func (h *Handler) resolveVersion(id, which string) (*Version, error) {
 	return h.Store.VersionN(rec.ID, n)
 }
 
-func (h *Handler) version(w http.ResponseWriter, id, which string) {
+func (h *Handler) version(w http.ResponseWriter, r *http.Request, id, which string) {
 	v, err := h.resolveVersion(id, which)
 	if err != nil {
 		storeError(w, err)
 		return
 	}
-	vv := versionView(v)
+	vv := h.versionView(r.Context(), v)
 	if rec, err := h.Store.Get(v.FactoryID); err == nil && rec != nil {
 		vv.BuiltIn = rec.BuiltIn
 	}
@@ -312,21 +337,21 @@ func (h *Handler) file(w http.ResponseWriter, r *http.Request, id, filePath stri
 		storeError(w, err)
 		return
 	}
-	vv := versionView(v)
+	vv := h.versionView(r.Context(), v)
 	writeData(w, http.StatusOK, map[string]any{"path": filePath, "etag": vv.ETags[filePath], "version": vv})
 }
 
-func (h *Handler) validate(w http.ResponseWriter, id string) {
+func (h *Handler) validate(w http.ResponseWriter, r *http.Request, id string) {
 	v, err := h.resolveVersion(id, "current")
 	if err != nil {
 		storeError(w, err)
 		return
 	}
-	vv := versionView(v)
+	vv := h.versionView(r.Context(), v)
 	writeData(w, http.StatusOK, map[string]any{"problems": vv.Problems, "graph": vv.Graph})
 }
 
-func (h *Handler) publish(w http.ResponseWriter, id string) {
+func (h *Handler) publish(w http.ResponseWriter, r *http.Request, id string) {
 	v, err := h.Store.Publish(id)
 	if errors.Is(err, ErrInvalid) {
 		writeErrorWith(w, fmt.Sprintf("The draft has %d problems; fix them before publishing", len(v.Problems)),
@@ -337,7 +362,7 @@ func (h *Handler) publish(w http.ResponseWriter, id string) {
 		storeError(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, versionView(v))
+	writeData(w, http.StatusOK, h.versionView(r.Context(), v))
 }
 
 var reNameUnsafe = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
@@ -392,7 +417,7 @@ func (h *Handler) importZip(w http.ResponseWriter, r *http.Request) {
 		storeError(w, err)
 		return
 	}
-	writeData(w, http.StatusCreated, map[string]any{"factory": rec, "version": versionView(v)})
+	writeData(w, http.StatusCreated, map[string]any{"factory": rec, "version": h.versionView(r.Context(), v)})
 }
 
 // zipEpoch is the fixed modification time of exported entries, so the same

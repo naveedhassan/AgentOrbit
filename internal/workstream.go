@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"agentorbit/internal/connectors"
 	"agentorbit/internal/factory"
 )
 
@@ -49,6 +50,9 @@ type WorkstreamManager struct {
 	launcher  ExecutionLauncher // nil until SetLauncher: no lead or worker is started
 	templates *TemplateRegistry
 	factories *factory.Registry // nil: workstreams run the legacy lead/worker templates
+	// connResolver says which connection an agent's MCP servers resolve to
+	// (the Agents dock); nil without a connectors catalog.
+	connResolver connectors.Resolver
 
 	mu     sync.Mutex // serializes task writes with their mirror
 	fileMu sync.Mutex // serializes shared-folder writes

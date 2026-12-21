@@ -211,6 +211,7 @@ type AgentTemplate struct {
 	Delivery               *DeliveryConfig   `json:"delivery,omitempty"`
 	ConfidenceThresholds   *ConfidenceConfig `json:"confidence_thresholds,omitempty"`
 	CredentialRequirements []string          `json:"credentials_required,omitempty"`
+	Connectors             []string          `json:"connectors,omitempty"` // catalog MCP servers its agents may call (besides built-ins)
 	CronExpr               string            `json:"cron_expr,omitempty"`
 	CronTimezone           string            `json:"cron_timezone,omitempty"`
 	CronParams             json.RawMessage   `json:"cron_params,omitempty"`

@@ -7,7 +7,7 @@ afterEach(() => vi.unstubAllGlobals())
 
 const agents = [
   { execution_id: 'w1', role: 'worker', task_id: 'TASK-1', template: 'worker', state: 'completed', model: 'openrouter/anthropic/claude-sonnet-4.6',
-    model_source: 'override', skills: ['review'], mcp: ['context7'], idle: true, config: {} },
+    model_source: 'override', skills: ['review'], mcp: [{ name: 'github', source: 'yours' }, { name: 'docs', source: 'no_auth' }], idle: true, config: {} },
   { execution_id: 'l1', role: 'lead', template: 'lead', state: 'executing', model: 'openrouter/deepseek/deepseek-v4-flash',
     model_source: 'template', skills: [], mcp: [], config: {} },
   { execution_id: 'w2', role: 'worker', task_id: 'TASK-2', template: 'worker', state: 'executing', model: 'm2',
@@ -21,7 +21,7 @@ describe('AgentsPanel', () => {
     expect(await screen.findByText('openrouter/anthropic/claude-sonnet-4.6')).toBeTruthy()
     expect(screen.getByText(/\(override\)/)).toBeTruthy()
     expect(screen.getByText('Skills: review')).toBeTruthy()
-    expect(screen.getByText('MCP: context7')).toBeTruthy()
+    expect(screen.getByText('MCP: github (yours), docs (no sign-in)')).toBeTruthy()
     expect(screen.getByText('idle, reusable')).toBeTruthy()
     expect(screen.getAllByText('Skills: template default').length).toBe(2)
     expect(screen.getByText('openrouter/deepseek/deepseek-v4-flash')).toBeTruthy()
@@ -83,5 +83,16 @@ describe('AgentsPanel', () => {
     renderWithQuery(<AgentsPanel wsId="ws-1" />)
     expect((await screen.findByTestId('agent-error')).textContent).toBe('image lacks: git')
   })
-})
 
+  it('names each MCP server with the connection it uses, or just the name without a catalog', async () => {
+    stubApi({
+      'GET /api/workstreams/ws-1/agents': [
+        { ...agents[1], mcp: [{ name: 'github', source: 'shared' }, { name: 'sentry', source: 'none' }, { name: 'wiki', source: 'not_in_catalog' }] },
+        { ...agents[2], mcp: [{ name: 'context7', source: '' }] },
+      ],
+    })
+    renderWithQuery(<AgentsPanel wsId="ws-1" />)
+    expect(await screen.findByText('MCP: github (shared), sentry (not connected), wiki (not in catalog)')).toBeTruthy()
+    expect(screen.getByText('MCP: context7')).toBeTruthy()
+  })
+})

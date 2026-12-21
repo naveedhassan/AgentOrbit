@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"agentorbit/internal/connectors"
 )
 
 type prEnv struct {
@@ -21,6 +23,7 @@ type prEnv struct {
 	api     *fakeGitHubAPI
 	tracker *PRTracker
 	clock   *fakeClock
+	conns   *connectors.Store // github with a shared connection (testGitToken)
 }
 
 // newPREnv has one workstream (repo o/r) with TASK-1 whose PR is #7.
@@ -44,12 +47,10 @@ func newPREnv(t *testing.T) *prEnv {
 		"head": map[string]string{"sha": "sha1"},
 	}}
 	api.checks = map[string][]CheckRun{"sha1": {{Name: "ci", Status: "in_progress"}}}
-	creds := &memCredStore{creds: map[string]*Credential{
-		GitHubCredential: {ServiceName: GitHubCredential, Token: []byte(testGitToken)},
-	}}
+	conns := newGitHubConns(t, w.store, testGitToken)
 	clock := newFakeClock()
-	tr := NewPRTracker(w.ws, NewGitHubClient(creds, api.srv.URL), clock, 0)
-	return &prEnv{wsEnv: w, wsID: ws.ID, api: api, tracker: tr, clock: clock}
+	tr := NewPRTracker(w.ws, NewGitHubClient(conns, api.srv.URL).PRSources(), clock, 0)
+	return &prEnv{wsEnv: w, wsID: ws.ID, api: api, tracker: tr, clock: clock, conns: conns}
 }
 
 func eventSummary(e WorkstreamEvent) string {
@@ -76,9 +77,7 @@ func (p *prEnv) prEvents(t *testing.T) []WorkstreamEvent {
 func TestGitHubClientPRCalls(t *testing.T) {
 	p := newPREnv(t)
 	ctx := context.Background()
-	c := NewGitHubClient(&memCredStore{creds: map[string]*Credential{
-		GitHubCredential: {ServiceName: GitHubCredential, Token: []byte(testGitToken)},
-	}}, p.api.srv.URL)
+	c := NewGitHubClient(p.conns, p.api.srv.URL).For(connectors.Caller{})
 	repo := GitRepo{"o", "r"}
 
 	info, err := c.GetPR(ctx, repo, 7)
@@ -112,7 +111,8 @@ func TestGitHubClientPRCalls(t *testing.T) {
 	if _, err := c.GetPR(ctx, repo, 99); err == nil {
 		t.Error("missing PR did not error")
 	}
-	if !c.HasToken() || NewGitHubClient(&memCredStore{creds: map[string]*Credential{}}, "").HasToken() {
+	empty := newGitHubConns(t, newTestStore(t), "")
+	if !c.HasToken() || NewGitHubClient(empty, "").For(connectors.Caller{}).HasToken() || NewGitHubClient(nil, "").For(connectors.Caller{}).HasToken() {
 		t.Error("HasToken wrong")
 	}
 }
@@ -204,9 +204,10 @@ func TestPRStatePollWritesRowAndEmitsOnChange(t *testing.T) {
 
 func TestPRStatePollerOffWithoutToken(t *testing.T) {
 	p := newPREnv(t)
-	noTok := NewGitHubClient(&memCredStore{creds: map[string]*Credential{}}, p.api.srv.URL)
-	tr := NewPRTracker(p.ws, noTok, p.clock, 0)
-	if n := tr.PollOnce(context.Background()); n != 0 {
+	if err := p.conns.DeleteConnection(context.Background(), GitHubCredential, ""); err != nil {
+		t.Fatal(err)
+	}
+	if n := p.tracker.PollOnce(context.Background()); n != 0 {
 		t.Errorf("polled %d without a token", n)
 	}
 	if rows, _ := p.store.ListPRStates(p.wsID); len(rows) != 0 {
@@ -400,7 +401,7 @@ func (s *slowPRSource) ListReviews(ctx context.Context, repo GitRepo, number int
 func TestConcurrentRefreshesApplyInFetchOrder(t *testing.T) {
 	p := newPREnv(t)
 	src := &slowPRSource{started: make(chan struct{}), gate: make(chan struct{})}
-	p.tracker.src = src
+	p.tracker.src = func(*Workstream) PRSource { return src }
 	// Seed the row so later snapshots are changes, not first sightings.
 	p.store.UpsertPRState(PRState{WorkstreamID: p.wsID, TaskID: "TASK-1", Number: 7, State: PROpen, Mergeable: "unknown", Checks: "none", ReviewState: "none", HeadSHA: "seed", UpdatedAt: time.Now()})
 	repo := GitRepo{"o", "r"}

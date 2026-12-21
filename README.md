@@ -233,8 +233,12 @@ make restart-recover
 # Tail logs
 make logs
 
-# Seed a credential into the running orchestrator
-make seed-credential ARGS="-service foo -auth-type Bearer -token xxx -base-url https://mcp.example.com/mcp -templates explorer"
+# Add an MCP server to the connectors catalog with a shared connection
+make seed-credential ARGS="-service foo -auth-type Bearer -token xxx -base-url https://mcp.example.com/mcp"
+# Set the shared GitHub token (git pushes, PRs and the built-in github MCP server)
+make seed-credential ARGS="-service github -token xxx"
+# Users connect their own tokens in the web app under Connectors (/app/connectors);
+# their workstreams then act as them, and fall back to the shared connection.
 ```
 
 ### Project structure

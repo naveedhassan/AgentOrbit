@@ -14,11 +14,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"agentorbit/internal/connectors"
 )
 
-// GitHubCredential is the credential-store service name of the one GitHub
-// token the orchestrator uses for the git proxy and open_pr. The token is
-// only ever added to requests the orchestrator makes; a sandbox never sees it.
+// GitHubCredential is the connectors catalog name of the GitHub server. The
+// git proxy and every GitHubClient call resolve it for the workstream owner:
+// their own connection, else the shared one. The token is only ever added to
+// requests the orchestrator makes; a sandbox never sees it.
 const GitHubCredential = "github"
 
 // maxPushCommandBytes bounds the command section of a push that the proxy
@@ -68,20 +71,22 @@ func TaskBranch(wsID, taskID string) string { return "ws-" + wsID + "/" + taskID
 // GitProxy serves /git-proxy/<workstream>/<owner>/<repo>/... to sandboxes. It
 // identifies the sandbox by source IP, allows only the sandbox's own
 // workstream and that workstream's repo, rejects pushes to any ref outside
-// refs/heads/ws-<id>/, and forwards the rest to GitHub with the token added.
+// refs/heads/ws-<id>/, and forwards the rest to GitHub with the sandbox
+// owner's GitHub token (their connection, else the shared one) added.
 type GitProxy struct {
 	store    *Store
-	creds    CredentialStore
-	upstream string // base URL of the git host, e.g. https://github.com
+	resolver connectors.Resolver
+	failer   connectionFailer // nil when the resolver can't record failures
+	upstream string           // base URL of the git host, e.g. https://github.com
 	client   *http.Client
 }
 
-func NewGitProxy(store *Store, creds CredentialStore, upstreamBase string) *GitProxy {
+func NewGitProxy(store *Store, resolver connectors.Resolver, upstreamBase string) *GitProxy {
 	if upstreamBase == "" {
 		upstreamBase = "https://github.com"
 	}
 	return &GitProxy{
-		store: store, creds: creds, upstream: strings.TrimRight(upstreamBase, "/"),
+		store: store, resolver: resolver, failer: failerOf(resolver), upstream: strings.TrimRight(upstreamBase, "/"),
 		client: &http.Client{
 			Timeout: 30 * time.Minute,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -146,12 +151,18 @@ func (p *GitProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, err := githubToken(p.creds)
+	// Git access is governed by the workstream's repo and branch rules above,
+	// not by the sandbox's MCP server list, so the caller has no allowed list.
+	gh, err := resolveGitHub(r.Context(), p.resolver, connectors.Caller{UserID: sb.UserID})
 	if err != nil {
-		log.Printf("git proxy: %v", err)
-		// 503, not 502: nothing upstream failed, the orchestrator is not set
-		// up for git. Say so, for whoever reads the proxy's reply.
-		http.Error(w, "git proxy: no github credential is configured on the orchestrator (store one with POST /api/credentials)", http.StatusServiceUnavailable)
+		log.Printf("git proxy: workstream %s: %v", wsID, err)
+		if !isNotConnected(err) {
+			http.Error(w, "git proxy: could not read the github connection", http.StatusInternalServerError)
+			return
+		}
+		// 503, not 502: nothing upstream failed, there is no GitHub token to
+		// push with. Say so, and how to fix it, for whoever reads the reply.
+		http.Error(w, "git proxy: no GitHub token for this workstream: "+err.Error(), http.StatusServiceUnavailable)
 		return
 	}
 
@@ -201,7 +212,7 @@ func (p *GitProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			req.Header.Set(h, v)
 		}
 	}
-	req.SetBasicAuth("x-access-token", token)
+	req.SetBasicAuth("x-access-token", gh.token)
 
 	resp, err := p.client.Do(req)
 	if err != nil {
@@ -210,6 +221,11 @@ func (p *GitProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		// GitHub refused the token: show the connection as failing on the
+		// Connectors page, even when only pushes break.
+		markGitHubFailing(r.Context(), p.failer, gh, "git "+service)
+	}
 	for _, h := range []string{"Content-Type", "Cache-Control", "Expires", "Pragma"} {
 		if v := resp.Header.Get(h); v != "" {
 			w.Header().Set(h, v)
@@ -234,18 +250,74 @@ func (p *GitProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func githubToken(creds CredentialStore) (string, error) {
-	if creds == nil {
-		return "", errors.New("credential store not configured")
+// resolveGitHubToken returns the GitHub token caller uses: their own
+// connection, else the shared one. A failure that a connection would fix
+// satisfies isNotConnected and its message names the Connectors page.
+func resolveGitHubToken(ctx context.Context, r connectors.Resolver, c connectors.Caller) (string, error) {
+	gh, err := resolveGitHub(ctx, r, c)
+	return gh.token, err
+}
+
+// gitHubConn is the GitHub token a call uses and the connection it came
+// from.
+type gitHubConn struct {
+	token        string
+	connectionID string
+	source       connectors.Source
+}
+
+// resolveGitHub is resolveGitHubToken plus the connection the token came
+// from, so a refused token can be recorded on it.
+func resolveGitHub(ctx context.Context, r connectors.Resolver, c connectors.Caller) (gitHubConn, error) {
+	if r == nil {
+		return gitHubConn{}, &connectors.Error{Kind: connectors.ErrNotConnected, Server: GitHubCredential,
+			Msg: "GitHub is not configured on the orchestrator (CREDENTIAL_MASTER_KEY is unset)"}
 	}
-	c, err := creds.GetCredential(GitHubCredential)
+	res, err := r.Resolve(ctx, c, GitHubCredential)
 	if err != nil {
-		return "", fmt.Errorf("get %s credential: %w", GitHubCredential, err)
+		return gitHubConn{}, err
 	}
-	if c == nil || len(c.Token) == 0 {
-		return "", fmt.Errorf("no %q credential stored", GitHubCredential)
+	tok := strings.TrimSpace(res.Token)
+	if tok == "" {
+		return gitHubConn{}, &connectors.Error{Kind: connectors.ErrNotConnected, Server: GitHubCredential,
+			Msg: GitHubCredential + " has no token for this run: connect it on the Connectors page"}
 	}
-	return strings.TrimSpace(string(c.Token)), nil
+	return gitHubConn{token: tok, connectionID: res.ConnectionID, source: res.Source}, nil
+}
+
+// connectionFailer records that an upstream refused a connection's token
+// (connectors.Store).
+type connectionFailer interface {
+	MarkFailing(ctx context.Context, id, reason string) error
+}
+
+// failerOf returns r as a connectionFailer when it can record failures.
+func failerOf(r connectors.Resolver) connectionFailer {
+	if f, ok := r.(connectionFailer); ok {
+		return f
+	}
+	return nil
+}
+
+// markGitHubFailing marks the personal or shared GitHub connection gh came
+// from as failing after GitHub answered 401 to what (a REST call or a git
+// service). The row on the Connectors page then shows failing even when
+// only pushes and PR calls break, not MCP tools.
+func markGitHubFailing(ctx context.Context, f connectionFailer, gh gitHubConn, what string) {
+	if f == nil || gh.connectionID == "" {
+		return
+	}
+	reason := fmt.Sprintf("GitHub refused the token (401 Unauthorized) on %s", what)
+	// The request may be ending; the record must still be written.
+	if err := f.MarkFailing(context.WithoutCancel(ctx), gh.connectionID, reason); err != nil {
+		log.Printf("github: mark %s connection failing: %v", gh.source, err)
+	}
+}
+
+// isNotConnected reports whether err means there is no GitHub token to use
+// (as opposed to a failure reading one).
+func isNotConnected(err error) bool {
+	return errors.Is(err, connectors.ErrNotConnected) || errors.Is(err, connectors.ErrUnknownServer)
 }
 
 // checkPushCommands reads the command section of a git-receive-pack request
@@ -307,19 +379,49 @@ func checkPushCommands(r io.Reader, wsID string) ([]byte, error) {
 	return consumed.Bytes(), nil
 }
 
-// GitHubClient calls the GitHub REST API with the stored token. APIBase is
-// configurable so tests (and GitHub Enterprise) can point it elsewhere.
+// GitHubClient calls the GitHub REST API. It holds no token: For binds it to
+// a caller, and each call resolves that caller's GitHub connection. APIBase
+// is configurable so tests (and GitHub Enterprise) can point it elsewhere.
 type GitHubClient struct {
-	creds   CredentialStore
-	apiBase string
-	client  *http.Client
+	resolver connectors.Resolver
+	failer   connectionFailer // nil when the resolver can't record failures
+	apiBase  string
+	client   *http.Client
 }
 
-func NewGitHubClient(creds CredentialStore, apiBase string) *GitHubClient {
+func NewGitHubClient(resolver connectors.Resolver, apiBase string) *GitHubClient {
 	if apiBase == "" {
 		apiBase = "https://api.github.com"
 	}
-	return &GitHubClient{creds: creds, apiBase: strings.TrimRight(apiBase, "/"), client: &http.Client{Timeout: 30 * time.Second}}
+	return &GitHubClient{resolver: resolver, failer: failerOf(resolver), apiBase: strings.TrimRight(apiBase, "/"), client: &http.Client{Timeout: 30 * time.Second}}
+}
+
+// For returns the client acting as c.
+func (g *GitHubClient) For(c connectors.Caller) *GitHubAs { return &GitHubAs{g: g, caller: c} }
+
+// ForWorkstream returns the client acting as the workstream's owner. Every
+// workstream GitHub action uses the owner's token, whoever triggered it.
+func (g *GitHubClient) ForWorkstream(ws *Workstream) *GitHubAs { return g.For(callerForWorkstream(ws)) }
+
+// PRSources, PRPageSources and PROpeners are the per-workstream factories
+// the PR tracker, the PR page and open_pr hold.
+func (g *GitHubClient) PRSources() func(*Workstream) PRSource {
+	return func(ws *Workstream) PRSource { return g.ForWorkstream(ws) }
+}
+
+func (g *GitHubClient) PRPageSources() func(*Workstream) PRPageSource {
+	return func(ws *Workstream) PRPageSource { return g.ForWorkstream(ws) }
+}
+
+func (g *GitHubClient) PROpeners() func(*Workstream) PROpener {
+	return func(ws *Workstream) PROpener { return g.ForWorkstream(ws) }
+}
+
+// GitHubAs is a GitHubClient bound to one caller. It implements PRSource,
+// PRActor, PRPageSource, PROpener and DraftPROpener.
+type GitHubAs struct {
+	g      *GitHubClient
+	caller connectors.Caller
 }
 
 // PROpener creates a pull request and returns its URL.
@@ -327,19 +429,20 @@ type PROpener interface {
 	OpenPR(ctx context.Context, repo GitRepo, head, title, body string) (string, error)
 }
 
-func (g *GitHubClient) do(ctx context.Context, method, path string, in, out any) (int, error) {
-	return g.doURL(ctx, method, g.apiBase+path, in, out)
+func (a *GitHubAs) do(ctx context.Context, method, path string, in, out any) (int, error) {
+	return a.doURL(ctx, method, a.g.apiBase+path, in, out)
 }
 
-func (g *GitHubClient) doURL(ctx context.Context, method, target string, in, out any) (int, error) {
-	return g.doAccept(ctx, method, target, "application/vnd.github+json", in, out)
+func (a *GitHubAs) doURL(ctx context.Context, method, target string, in, out any) (int, error) {
+	return a.doAccept(ctx, method, target, "application/vnd.github+json", in, out)
 }
 
 // doAccept is doURL with a chosen Accept header (the diff media type).
 // When out is a *string the raw body is stored there instead of decoded.
-func (g *GitHubClient) doAccept(ctx context.Context, method, target, accept string, in, out any) (int, error) {
+func (a *GitHubAs) doAccept(ctx context.Context, method, target, accept string, in, out any) (int, error) {
+	g := a.g
 	path := strings.TrimPrefix(target, g.apiBase)
-	token, err := githubToken(g.creds)
+	gh, err := resolveGitHub(ctx, g.resolver, a.caller)
 	if err != nil {
 		return 0, err
 	}
@@ -352,7 +455,7 @@ func (g *GitHubClient) doAccept(ctx context.Context, method, target, accept stri
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Authorization", "Bearer "+gh.token)
 	req.Header.Set("Accept", accept)
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -363,6 +466,10 @@ func (g *GitHubClient) doAccept(ctx context.Context, method, target, accept stri
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode == http.StatusUnauthorized {
+		route, _, _ := strings.Cut(path, "?")
+		markGitHubFailing(ctx, g.failer, gh, method+" "+route)
+	}
 	if resp.StatusCode >= 300 {
 		return resp.StatusCode, fmt.Errorf("github %s %s: %d %s", method, path, resp.StatusCode, truncate(string(raw), 300))
 	}
@@ -379,8 +486,8 @@ func (g *GitHubClient) doAccept(ctx context.Context, method, target, accept stri
 }
 
 // OpenPR opens a PR from head into the repository's default branch.
-func (g *GitHubClient) OpenPR(ctx context.Context, repo GitRepo, head, title, body string) (string, error) {
-	return g.OpenPRDraft(ctx, repo, head, title, body, false)
+func (a *GitHubAs) OpenPR(ctx context.Context, repo GitRepo, head, title, body string) (string, error) {
+	return a.OpenPRDraft(ctx, repo, head, title, body, false)
 }
 
 // DraftPROpener can open a PR as a draft (used by the max_open_prs queue).
@@ -389,12 +496,12 @@ type DraftPROpener interface {
 }
 
 // OpenPRDraft opens a PR, as a draft when draft is true.
-func (g *GitHubClient) OpenPRDraft(ctx context.Context, repo GitRepo, head, title, body string, draft bool) (string, error) {
+func (a *GitHubAs) OpenPRDraft(ctx context.Context, repo GitRepo, head, title, body string, draft bool) (string, error) {
 	var info struct {
 		DefaultBranch string `json:"default_branch"`
 	}
 	base := "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name)
-	if _, err := g.do(ctx, http.MethodGet, base, nil, &info); err != nil {
+	if _, err := a.do(ctx, http.MethodGet, base, nil, &info); err != nil {
 		return "", err
 	}
 	if info.DefaultBranch == "" {
@@ -407,7 +514,7 @@ func (g *GitHubClient) OpenPRDraft(ctx context.Context, repo GitRepo, head, titl
 	if draft {
 		req["draft"] = true
 	}
-	_, err := g.do(ctx, http.MethodPost, base+"/pulls", req, &pr)
+	_, err := a.do(ctx, http.MethodPost, base+"/pulls", req, &pr)
 	if err != nil {
 		return "", err
 	}
@@ -419,9 +526,10 @@ func (g *GitHubClient) OpenPRDraft(ctx context.Context, repo GitRepo, head, titl
 
 // ---- PR state (REST + one GraphQL mutation) ----
 
-// HasToken reports whether a GitHub token is stored. The PR poller stays off without one.
-func (g *GitHubClient) HasToken() bool {
-	_, err := githubToken(g.creds)
+// HasToken reports whether the caller has a GitHub token: their own
+// connection or the shared one. The PR poller skips workstreams without one.
+func (a *GitHubAs) HasToken() bool {
+	_, err := resolveGitHubToken(context.Background(), a.g.resolver, a.caller)
 	return err == nil
 }
 
@@ -460,7 +568,7 @@ type PRReview struct {
 }
 
 // GetPR reads a pull request.
-func (g *GitHubClient) GetPR(ctx context.Context, repo GitRepo, number int) (*PRInfo, error) {
+func (a *GitHubAs) GetPR(ctx context.Context, repo GitRepo, number int) (*PRInfo, error) {
 	var raw struct {
 		Number         int    `json:"number"`
 		NodeID         string `json:"node_id"`
@@ -473,7 +581,7 @@ func (g *GitHubClient) GetPR(ctx context.Context, repo GitRepo, number int) (*PR
 			SHA string `json:"sha"`
 		} `json:"head"`
 	}
-	if _, err := g.do(ctx, http.MethodGet, repoPath(repo)+"/pulls/"+strconv.Itoa(number), nil, &raw); err != nil {
+	if _, err := a.do(ctx, http.MethodGet, repoPath(repo)+"/pulls/"+strconv.Itoa(number), nil, &raw); err != nil {
 		return nil, err
 	}
 	return &PRInfo{Number: raw.Number, NodeID: raw.NodeID, State: raw.State, Merged: raw.Merged, Draft: raw.Draft,
@@ -485,14 +593,14 @@ const maxCheckPages = 10
 
 // ListChecks returns the check runs of a commit plus its legacy commit
 // statuses (mapped to check runs), reading up to maxCheckPages pages of 100.
-func (g *GitHubClient) ListChecks(ctx context.Context, repo GitRepo, sha string) ([]CheckRun, error) {
+func (a *GitHubAs) ListChecks(ctx context.Context, repo GitRepo, sha string) ([]CheckRun, error) {
 	base := repoPath(repo) + "/commits/" + url.PathEscape(sha)
 	var runs []CheckRun
 	for page := 1; page <= maxCheckPages; page++ {
 		var out struct {
 			CheckRuns []CheckRun `json:"check_runs"`
 		}
-		if _, err := g.do(ctx, http.MethodGet, fmt.Sprintf("%s/check-runs?per_page=100&page=%d", base, page), nil, &out); err != nil {
+		if _, err := a.do(ctx, http.MethodGet, fmt.Sprintf("%s/check-runs?per_page=100&page=%d", base, page), nil, &out); err != nil {
 			return nil, err
 		}
 		runs = append(runs, out.CheckRuns...)
@@ -509,7 +617,7 @@ func (g *GitHubClient) ListChecks(ctx context.Context, repo GitRepo, sha string)
 				State   string `json:"state"` // success | pending | failure | error
 			} `json:"statuses"`
 		}
-		if _, err := g.do(ctx, http.MethodGet, fmt.Sprintf("%s/status?per_page=100&page=%d", base, page), nil, &out); err != nil {
+		if _, err := a.do(ctx, http.MethodGet, fmt.Sprintf("%s/status?per_page=100&page=%d", base, page), nil, &out); err != nil {
 			break
 		}
 		for _, st := range out.Statuses {
@@ -531,14 +639,14 @@ func (g *GitHubClient) ListChecks(ctx context.Context, repo GitRepo, sha string)
 }
 
 // ListReviews returns the reviews of a pull request, oldest first (first 100).
-func (g *GitHubClient) ListReviews(ctx context.Context, repo GitRepo, number int) ([]PRReview, error) {
+func (a *GitHubAs) ListReviews(ctx context.Context, repo GitRepo, number int) ([]PRReview, error) {
 	var raw []struct {
 		PRReview
 		User struct {
 			Login string `json:"login"`
 		} `json:"user"`
 	}
-	if _, err := g.do(ctx, http.MethodGet, repoPath(repo)+"/pulls/"+strconv.Itoa(number)+"/reviews?per_page=100", nil, &raw); err != nil {
+	if _, err := a.do(ctx, http.MethodGet, repoPath(repo)+"/pulls/"+strconv.Itoa(number)+"/reviews?per_page=100", nil, &raw); err != nil {
 		return nil, err
 	}
 	out := make([]PRReview, 0, len(raw))
@@ -550,28 +658,28 @@ func (g *GitHubClient) ListReviews(ctx context.Context, repo GitRepo, number int
 }
 
 // Merge merges a pull request with method merge, squash or rebase.
-func (g *GitHubClient) Merge(ctx context.Context, repo GitRepo, number int, method string) error {
+func (a *GitHubAs) Merge(ctx context.Context, repo GitRepo, number int, method string) error {
 	switch method {
 	case "merge", "squash", "rebase":
 	default:
 		return fmt.Errorf("invalid merge method %q", method)
 	}
-	_, err := g.do(ctx, http.MethodPut, repoPath(repo)+"/pulls/"+strconv.Itoa(number)+"/merge",
+	_, err := a.do(ctx, http.MethodPut, repoPath(repo)+"/pulls/"+strconv.Itoa(number)+"/merge",
 		map[string]string{"merge_method": method}, nil)
 	return err
 }
 
 // UpdateBranch merges the base branch into the pull request's branch.
-func (g *GitHubClient) UpdateBranch(ctx context.Context, repo GitRepo, number int) error {
-	_, err := g.do(ctx, http.MethodPut, repoPath(repo)+"/pulls/"+strconv.Itoa(number)+"/update-branch", map[string]string{}, nil)
+func (a *GitHubAs) UpdateBranch(ctx context.Context, repo GitRepo, number int) error {
+	_, err := a.do(ctx, http.MethodPut, repoPath(repo)+"/pulls/"+strconv.Itoa(number)+"/update-branch", map[string]string{}, nil)
 	return err
 }
 
 // ReadyForReview takes a draft pull request out of draft (GraphQL only).
-func (g *GitHubClient) ReadyForReview(ctx context.Context, nodeID string) error {
-	endpoint := g.apiBase + "/graphql"
-	if strings.HasSuffix(g.apiBase, "/api/v3") { // GitHub Enterprise
-		endpoint = strings.TrimSuffix(g.apiBase, "/v3") + "/graphql"
+func (a *GitHubAs) ReadyForReview(ctx context.Context, nodeID string) error {
+	endpoint := a.g.apiBase + "/graphql"
+	if strings.HasSuffix(a.g.apiBase, "/api/v3") { // GitHub Enterprise
+		endpoint = strings.TrimSuffix(a.g.apiBase, "/v3") + "/graphql"
 	}
 	var out struct {
 		Errors []struct {
@@ -582,7 +690,7 @@ func (g *GitHubClient) ReadyForReview(ctx context.Context, nodeID string) error 
 		"query":     `mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id } } }`,
 		"variables": map[string]string{"id": nodeID},
 	}
-	if _, err := g.doURL(ctx, http.MethodPost, endpoint, in, &out); err != nil {
+	if _, err := a.doURL(ctx, http.MethodPost, endpoint, in, &out); err != nil {
 		return err
 	}
 	if len(out.Errors) > 0 {
