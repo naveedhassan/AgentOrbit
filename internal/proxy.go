@@ -249,18 +249,20 @@ func (p *MCPProxy) handleSSEMessage(w http.ResponseWriter, r *http.Request, sand
 	var messages []string
 	ct := resp.Header.Get("Content-Type")
 	if strings.Contains(ct, "text/event-stream") {
-		scanner := bufio.NewScanner(resp.Body)
-		var pending string
-		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.HasPrefix(line, "data: ") {
-				pending = strings.TrimPrefix(line, "data: ")
-			} else if line == "" && pending != "" {
-				messages = append(messages, pending)
-				pending = ""
-				cancel() // stop reading — one response per request
-				break
+		msg, err := readFirstSSEData(resp.Body)
+		cancel() // stop reading — one response per request
+		if err != nil {
+			// Never drop a reply silently: the client would wait for it
+			// forever (opencode marks the server failed: "Failed to get tools").
+			log.Printf("mcp proxy: sandbox %s: read reply from %s: %v", sandboxID, upstreamBaseURL, err)
+			if id := rpcRequestID(body); id != nil {
+				reply, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": rpcError{
+					Code: -32603, Message: "MCP proxy could not read the MCP server's reply: " + err.Error()}})
+				msg = string(reply)
 			}
+		}
+		if msg != "" {
+			messages = append(messages, msg)
 		}
 	} else {
 		raw, _ := io.ReadAll(resp.Body)
@@ -270,6 +272,33 @@ func (p *MCPProxy) handleSSEMessage(w http.ResponseWriter, r *http.Request, sand
 	}
 
 	p.replyMessages(w, sandboxID, messages)
+}
+
+// maxSSEEventSize bounds one upstream SSE event. A tools/list reply is one
+// data line holding every tool's schema: GitHub's runs past bufio's 64 KiB
+// default.
+const maxSSEEventSize = 16 << 20
+
+// readFirstSSEData returns the data of the first upstream SSE event that has
+// any ("" if the stream ends first). Multi-line data is joined with newlines,
+// as the SSE spec says, and "data:" may or may not be followed by a space.
+func readFirstSSEData(r io.Reader) (string, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64<<10), maxSSEEventSize)
+	var data []string
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		switch {
+		case strings.HasPrefix(line, "data:"):
+			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		case line == "" && len(data) > 0:
+			return strings.Join(data, "\n"), nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", err
+	}
+	return strings.Join(data, "\n"), nil
 }
 
 // replyMessages hands JSON-RPC replies back to the caller: through the open
@@ -336,6 +365,18 @@ func (p *MCPProxy) injectCredentials(req *http.Request, cred *Credential) {
 	default:
 		req.Header.Set("Authorization", "Bearer "+string(cred.Token))
 	}
+}
+
+// rpcRequestID returns the id of a JSON-RPC request, or nil for a
+// notification or a body that isn't one.
+func rpcRequestID(body []byte) json.RawMessage {
+	var m struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if json.Unmarshal(body, &m) != nil || len(m.ID) == 0 || string(m.ID) == "null" {
+		return nil
+	}
+	return m.ID
 }
 
 func (p *MCPProxy) auditLogProxyCall(sandboxID, execID, service, tool string) {

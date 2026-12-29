@@ -335,3 +335,46 @@ func TestMCPProxyCheckTemplateAccess(t *testing.T) {
 		t.Error("expected denial")
 	}
 }
+
+// A tools/list reply is one SSE data line with every tool's schema; GitHub's
+// is past bufio's 64 KiB default. The proxy must pass it on whole, and when it
+// cannot read a reply it answers with an error rather than nothing (opencode
+// otherwise waits, then marks the server "Failed to get tools").
+func TestMCPProxyPassesLargeSSEReplyAndNeverDropsOne(t *testing.T) {
+	p := newProxyEnv(t)
+	p.addCred("gh", []string{"*"}, p.upstream.URL)
+	big := `{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t","description":"` + strings.Repeat("x", 300<<10) + `"}]}}`
+	p.handler = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "event: message\ndata:"+big+"\n\n")
+	}
+	code, body, _ := p.do(t, "POST", "/mcp-proxy/gh/sse", `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	if code != 200 || body != big {
+		t.Errorf("large reply = %d, %d bytes; want 200 with the %d-byte event", code, len(body), len(big))
+	}
+
+	huge := strings.Repeat("y", maxSSEEventSize+1)
+	p.handler = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: "+huge+"\n\n")
+	}
+	code, body, _ = p.do(t, "POST", "/mcp-proxy/gh/sse", `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
+	if code != 200 || !strings.Contains(body, `"id":3`) || !strings.Contains(body, "could not read the MCP server's reply") {
+		t.Errorf("unreadable reply = %d %.200s; want a JSON-RPC error for id 3", code, body)
+	}
+}
+
+func TestReadFirstSSEData(t *testing.T) {
+	for in, want := range map[string]string{
+		"event: message\ndata: {\"a\":1}\n\ndata: later\n\n": `{"a":1}`,
+		"data:{\"a\":1}\r\n\r\n":                             `{"a":1}`,
+		"data: one\ndata: two\n\n":                           "one\ntwo",
+		": keepalive\n\ndata: x\n\n":                         "x",
+		"data: no blank line at the end":                     "no blank line at the end",
+		"":                                                   "",
+	} {
+		if got, err := readFirstSSEData(strings.NewReader(in)); err != nil || got != want {
+			t.Errorf("%q = %q, %v; want %q", in, got, err, want)
+		}
+	}
+}
