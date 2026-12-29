@@ -109,7 +109,7 @@ func TestCatalogCreateUpdateRemove(t *testing.T) {
 	if err := s.CreateServer(ctx, srv); !errors.Is(err, ErrExists) {
 		t.Errorf("second create = %v, want ErrExists", err)
 	}
-	if err := s.UpdateServer(ctx, Server{Name: "ghost", URL: "https://x", AuthType: AuthNone}); !errors.Is(err, ErrNoServer) {
+	if _, err := s.UpdateServer(ctx, Server{Name: "ghost", URL: "https://x", AuthType: AuthNone}); !errors.Is(err, ErrNoServer) {
 		t.Errorf("update unknown = %v, want ErrNoServer", err)
 	}
 
@@ -123,10 +123,11 @@ func TestCatalogCreateUpdateRemove(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// An edit keeps the connections and their tokens.
-	srv.URL = "https://eu.sentry.dev/mcp"
-	if err := s.UpdateServer(ctx, srv); err != nil {
-		t.Fatal(err)
+	// An edit on the same origin keeps the connections and their tokens.
+	srv.URL = "https://MCP.sentry.dev:443/v2/mcp"
+	srv.DisplayName = "Sentry EU"
+	if d, err := s.UpdateServer(ctx, srv); err != nil || d.Any() {
+		t.Fatalf("same-origin edit dropped %+v, %v", d, err)
 	}
 	if _, tok, _ := s.ConnectionWithToken(ctx, "sentry", "u1"); tok != "tok-u1" {
 		t.Errorf("token after edit = %q", tok)
@@ -150,5 +151,83 @@ func TestCatalogCreateUpdateRemove(t *testing.T) {
 	}
 	if n := countConns(t, db); n != 0 {
 		t.Errorf("%d connections left after removing the server", n)
+	}
+}
+
+// Moving a server to another host must never send the tokens stored for the
+// old one there: the edit deletes every connection and says whose.
+func TestUpdateServerToAnotherOriginDropsConnections(t *testing.T) {
+	s, db := newTestStore(t)
+	ctx := context.Background()
+	srv := Server{Name: "sentry", URL: "https://mcp.sentry.dev/mcp", AuthType: AuthBearer}
+	if err := s.CreateServer(ctx, srv); err != nil {
+		t.Fatal(err)
+	}
+	addServer(t, s, "other", AuthBearer)
+	addUser(t, db, "u1")
+	if _, err := db.Exec(`UPDATE users SET username = 'alice' WHERE id = 'u1'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []string{"u1", ""} {
+		if _, err := s.PutConnection(ctx, "sentry", u, "tok-"+u, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.PutConnection(ctx, "other", "u1", "tok-other", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, moved := range []string{"https://evil.example/mcp", "https://mcp.sentry.dev:8443/mcp"} {
+		srv.URL = moved
+		d, err := s.UpdateServer(ctx, srv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if moved == "https://evil.example/mcp" && (!d.Shared || strings.Join(d.Users, ",") != "alice") {
+			t.Errorf("moving to %s dropped %+v, want alice and the shared one", moved, d)
+		}
+		for _, u := range []string{"u1", ""} {
+			if c, tok, _ := s.ConnectionWithToken(ctx, "sentry", u); c != nil || tok != "" {
+				t.Errorf("after moving to %s, %q still has a connection", moved, u)
+			}
+		}
+		if res, err := s.Resolve(ctx, Caller{UserID: "u1"}, "sentry"); err == nil || res != nil {
+			t.Errorf("after moving to %s, resolve = %+v, %v; want not connected", moved, res, err)
+		}
+	}
+	// Other servers' connections are untouched.
+	if _, tok, _ := s.ConnectionWithToken(ctx, "other", "u1"); tok != "tok-other" {
+		t.Errorf("other server's token = %q", tok)
+	}
+	// So is the path through EnsureServer (import, seed-credential).
+	if _, err := s.PutConnection(ctx, "other", "", "tok-shared", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureServer(ctx, "other", "https://elsewhere.example/mcp", AuthBearer); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := s.GetConnection(ctx, "other", ""); c != nil {
+		t.Error("EnsureServer to another host kept the shared connection")
+	}
+}
+
+func TestSameOrigin(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{"https://a.example/mcp", "https://a.example/other", true},
+		{"https://a.example/mcp", "https://A.EXAMPLE:443/mcp", true},
+		{"http://a.example/mcp", "http://a.example:80/x", true},
+		{"https://a.example/mcp", "https://b.example/mcp", false},
+		{"https://a.example/mcp", "http://a.example/mcp", false},
+		{"https://a.example/mcp", "https://a.example:8443/mcp", false},
+		{"https://a.example.evil.test/mcp", "https://a.example/mcp", false},
+		{"", "https://a.example/mcp", false},
+		{"not a url", "not a url", false},
+	} {
+		if got := SameOrigin(c.a, c.b); got != c.want {
+			t.Errorf("SameOrigin(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
+		}
 	}
 }

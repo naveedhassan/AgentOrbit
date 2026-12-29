@@ -134,6 +134,7 @@ func (s *Store) stamp() string { return s.now().UTC().Format(timeFormat) }
 // one connection, so code inside a transaction must use the tx only.
 type queryer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
@@ -186,14 +187,41 @@ func (s *Store) ListServers(ctx context.Context) ([]Server, error) {
 }
 
 // PutServer creates a catalog entry or updates every editable field of an
-// existing one. created_at and built_in are kept on update; connections stay.
+// existing one. created_at and built_in are kept on update. Connections stay
+// unless the URL moves to another origin: then every connection to the server
+// is deleted (see Dropped).
 func (s *Store) PutServer(ctx context.Context, srv Server) error {
-	return putServer(ctx, s.db, srv, s.stamp())
+	_, err := s.putServerTx(ctx, srv)
+	return err
 }
 
-func putServer(ctx context.Context, q queryer, srv Server, now string) error {
+// Dropped lists the connections a server write deleted because its URL moved
+// to another origin (scheme, host or port). Their tokens were made for the
+// old server and are never sent to the new one: their owners connect again.
+type Dropped struct {
+	Users  []string // usernames whose personal connection was deleted, sorted
+	Shared bool     // the shared connection was deleted
+}
+
+// Any reports whether a connection was deleted.
+func (d Dropped) Any() bool { return d.Shared || len(d.Users) > 0 }
+
+func (s *Store) putServerTx(ctx context.Context, srv Server) (Dropped, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Dropped{}, err
+	}
+	defer tx.Rollback()
+	d, err := putServer(ctx, tx, srv, s.stamp())
+	if err != nil {
+		return Dropped{}, err
+	}
+	return d, tx.Commit()
+}
+
+func putServer(ctx context.Context, q queryer, srv Server, now string) (Dropped, error) {
 	if srv.Name == "" {
-		return errors.New("server name required")
+		return Dropped{}, errors.New("server name required")
 	}
 	if srv.DisplayName == "" {
 		srv.DisplayName = srv.Name
@@ -203,7 +231,17 @@ func putServer(ctx context.Context, q queryer, srv Server, now string) error {
 	}
 	headers, help, err := marshalMeta(srv)
 	if err != nil {
-		return err
+		return Dropped{}, err
+	}
+	var dropped Dropped
+	existing, err := getServer(ctx, q, srv.Name)
+	if err != nil {
+		return Dropped{}, err
+	}
+	if existing != nil && !SameOrigin(existing.URL, srv.URL) {
+		if dropped, err = dropConnections(ctx, q, srv.Name); err != nil {
+			return Dropped{}, err
+		}
 	}
 	builtIn := 0
 	if srv.BuiltIn {
@@ -215,7 +253,40 @@ func putServer(ctx context.Context, q queryer, srv Server, now string) error {
 			display_name = excluded.display_name, url = excluded.url, auth_type = excluded.auth_type,
 			headers = excluded.headers, token_help = excluded.token_help, updated_at = excluded.updated_at`,
 		srv.Name, srv.DisplayName, srv.URL, srv.AuthType, headers, help, builtIn, now, now)
-	return err
+	return dropped, err
+}
+
+// dropConnections deletes every connection to server and says whose they were.
+func dropConnections(ctx context.Context, q queryer, server string) (Dropped, error) {
+	var d Dropped
+	rows, err := q.QueryContext(ctx, `
+		SELECT c.user_id IS NULL, COALESCE(u.username, c.user_id, '') FROM mcp_connections c
+		LEFT JOIN users u ON u.id = c.user_id
+		WHERE c.server = ? ORDER BY 2`, server)
+	if err != nil {
+		return Dropped{}, err
+	}
+	for rows.Next() {
+		var shared bool
+		var user string
+		if err := rows.Scan(&shared, &user); err != nil {
+			rows.Close()
+			return Dropped{}, err
+		}
+		if shared {
+			d.Shared = true
+		} else {
+			d.Users = append(d.Users, user)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return Dropped{}, err
+	}
+	if _, err := q.ExecContext(ctx, `DELETE FROM mcp_connections WHERE server = ?`, server); err != nil {
+		return Dropped{}, err
+	}
+	return d, nil
 }
 
 // insertServerIfAbsent adds srv unless an entry with its name exists. It
@@ -259,7 +330,15 @@ func marshalMeta(srv Server) (string, string, error) {
 // authType unless it is built in (GitHub stays bearer). Used by the
 // credentials import and cmd/seed-credential.
 func (s *Store) EnsureServer(ctx context.Context, name, url, authType string) error {
-	return ensureServer(ctx, s.db, name, url, authType, s.stamp())
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := ensureServer(ctx, tx, name, url, authType, s.stamp()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func ensureServer(ctx context.Context, q queryer, name, url, authType, now string) error {
@@ -271,7 +350,8 @@ func ensureServer(ctx context.Context, q queryer, name, url, authType, now strin
 		if url == "" {
 			return fmt.Errorf("server %s: no URL", name)
 		}
-		return putServer(ctx, q, Server{Name: name, URL: url, AuthType: authType}, now)
+		_, err := putServer(ctx, q, Server{Name: name, URL: url, AuthType: authType}, now)
+		return err
 	}
 	if url != "" {
 		existing.URL = url
@@ -279,7 +359,8 @@ func ensureServer(ctx context.Context, q queryer, name, url, authType, now strin
 	if !existing.BuiltIn && authType != "" {
 		existing.AuthType = authType
 	}
-	return putServer(ctx, q, *existing, now)
+	_, err = putServer(ctx, q, *existing, now)
+	return err
 }
 
 // DeleteServer removes a catalog entry and, by cascade, its connections,

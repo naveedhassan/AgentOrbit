@@ -533,8 +533,10 @@ func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 }
 
 // updateServer serves PUT /api/connectors/{name} (admins): replace a catalog
-// entry's fields. The name is fixed; users' connections and tokens stay, and
-// a new URL or headers apply from everyone's next call.
+// entry's fields. The name is fixed. A new URL on the same origin, or new
+// headers, apply from everyone's next call with the stored tokens; a URL on
+// another origin deletes every connection instead (the answer lists them),
+// since those tokens were made for the old server.
 func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, name string) {
 	in, ok := decodeServerInput(w, r)
 	if !ok {
@@ -560,9 +562,14 @@ func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, name strin
 		writeCatalogError(w, name, err)
 		return
 	}
-	if err := s.conns.UpdateServer(ctx, srv); err != nil {
+	dropped, err := s.conns.UpdateServer(ctx, srv)
+	if err != nil {
 		writeCatalogError(w, name, err)
 		return
+	}
+	if dropped.Any() {
+		log.Printf("connectors: %s moved %s to another host; deleted %d personal connections (shared: %v)",
+			userFrom(r).Username, name, len(dropped.Users), dropped.Shared)
 	}
 	stored, err := s.conns.GetServer(ctx, name)
 	if err != nil || stored == nil {
@@ -574,7 +581,24 @@ func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, name strin
 		connectorsInternalError(w, "list connected users", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, newServerView(*stored, users[name]))
+	out := updateResult{serverView: newServerView(*stored, users[name]),
+		Disconnected: disconnectedView{Users: dropped.Users, Shared: dropped.Shared}}
+	if out.Disconnected.Users == nil {
+		out.Disconnected.Users = []string{}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// updateResult answers PUT /api/connectors/{name}: the stored entry, and the
+// connections deleted because the URL moved to another host.
+type updateResult struct {
+	serverView
+	Disconnected disconnectedView `json:"disconnected"`
+}
+
+type disconnectedView struct {
+	Users  []string `json:"users"`  // usernames whose connection was deleted
+	Shared bool     `json:"shared"` // the shared connection was deleted
 }
 
 // removeResult answers DELETE /api/connectors/{name}: who lost a connection.

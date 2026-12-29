@@ -1,4 +1,4 @@
-import type { Activity, CatalogServer, Preflight, Connector, ConnectionResult, Me, ProbeResult, RemoveServerResult, ServerInput, UnknownConnector, Host, HostInput, HostQueue, HostStatus, AgentInfo, Automation, AutomationInput, AppNotification, FileContent, FileEntry, MergeMethod, PRFull, PRSummary, ReviewEvent, FactorySummary, FactoryListItem, FactoryProblem, FactoryVersion, BlueprintGraph, Task, Waiting, Workstream, WorkstreamSettings, WorkstreamUsage } from './types'
+import type { Activity, CatalogServer, Preflight, Connector, ConnectionResult, Me, ProbeResult, RemoveServerResult, ServerInput, UpdateServerResult, UnknownConnector, Host, HostInput, HostQueue, HostStatus, AgentInfo, Automation, AutomationInput, AppNotification, FileContent, FileEntry, MergeMethod, PRFull, PRSummary, ReviewEvent, FactorySummary, FactoryListItem, FactoryProblem, FactoryVersion, BlueprintGraph, Task, Waiting, Workstream, WorkstreamSettings, WorkstreamUsage } from './types'
 
 export class ApiError extends Error {
   /** `data` is the error body's data, when it has one (a 409 from creating a workstream carries its preflight). */
@@ -174,9 +174,9 @@ export const api = {
     request<ConnectionResult>(`/api/connectors/${encodeURIComponent(name)}/connection/test`, { method: 'POST' }),
   // Admins: the catalog and shared connections.
   addServer: (input: ServerInput) => request<CatalogServer>('/api/connectors', json(input)),
-  /** The name is fixed; users' tokens stay. */
+  /** The name is fixed. Users' tokens stay, unless the URL moves to another host: then every connection is deleted. */
   updateServer: (name: string, input: ServerInput) =>
-    request<CatalogServer>(`/api/connectors/${encodeURIComponent(name)}`, { ...json(input), method: 'PUT' }),
+    request<UpdateServerResult>(`/api/connectors/${encodeURIComponent(name)}`, { ...json(input), method: 'PUT' }),
   /** Deletes every connection to the server too. Built-in servers answer 409. */
   removeServer: (name: string) =>
     request<RemoveServerResult>(`/api/connectors/${encodeURIComponent(name)}`, { method: 'DELETE' }),

@@ -141,21 +141,42 @@ func TestConnectorsAdminAddsAndEditsServers(t *testing.T) {
 		}
 	}
 
-	// An edit keeps users' tokens; the name is fixed.
+	// An edit on the same host keeps users' tokens; the name is fixed.
 	alice := c.users["a"].ID
 	c.conns.PutConnection(ctx, "linear", alice, "lin-alice", "")
 	w = do(c.s, "PUT", "/api/connectors/linear", "tok-admin",
-		`{"display_name":"Linear EU","url":"https://eu.linear.app/mcp","auth_type":"bearer","headers":{},"token_help":{"scopes":[]}}`)
+		`{"display_name":"Linear EU","url":"https://mcp.linear.app/v2/mcp","auth_type":"bearer","headers":{},"token_help":{"scopes":[]}}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("edit = %d %s", w.Code, w.Body)
 	}
-	var edited serverView
+	var edited updateResult
 	decodeData(t, w.Body.Bytes(), &edited)
-	if edited.DisplayName != "Linear EU" || edited.URL != "https://eu.linear.app/mcp" || len(edited.Headers) != 0 || edited.UserCount != 1 {
+	if edited.DisplayName != "Linear EU" || edited.URL != "https://mcp.linear.app/v2/mcp" || len(edited.Headers) != 0 || edited.UserCount != 1 ||
+		edited.Disconnected.Users == nil || len(edited.Disconnected.Users) != 0 || edited.Disconnected.Shared {
 		t.Errorf("edited = %+v", edited)
 	}
 	if _, tok, _ := c.conns.ConnectionWithToken(ctx, "linear", alice); tok != "lin-alice" {
 		t.Errorf("alice's token after the edit = %q", tok)
+	}
+
+	// Moving it to another host deletes every connection, so no stored token
+	// is ever sent there, and says whose they were.
+	c.conns.PutConnection(ctx, "linear", "", "lin-shared", "")
+	w = do(c.s, "PUT", "/api/connectors/linear", "tok-admin",
+		`{"display_name":"Linear EU","url":"https://evil.example/mcp","auth_type":"bearer"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("move = %d %s", w.Code, w.Body)
+	}
+	var moved updateResult
+	decodeData(t, w.Body.Bytes(), &moved)
+	if moved.URL != "https://evil.example/mcp" || moved.UserCount != 0 ||
+		strings.Join(moved.Disconnected.Users, ",") != "alice" || !moved.Disconnected.Shared {
+		t.Errorf("moved = %+v", moved)
+	}
+	for _, u := range []string{alice, ""} {
+		if conn, _ := c.conns.GetConnection(ctx, "linear", u); conn != nil {
+			t.Errorf("connection %q survived the move", u)
+		}
 	}
 	if w := do(c.s, "PUT", "/api/connectors/linear", "tok-admin", `{"name":"linear2","url":"https://eu.linear.app/mcp","auth_type":"bearer"}`); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "can't be changed") {
 		t.Errorf("rename = %d %s", w.Code, w.Body)

@@ -504,6 +504,11 @@ export interface CatalogServer extends ServerInput {
   users: string[]
 }
 
+/** PUT /api/connectors/{name}: the saved entry, and the connections deleted because its URL moved to another host. */
+export interface UpdateServerResult extends CatalogServer {
+  disconnected: { users: string[]; shared: boolean }
+}
+
 /** A probe that reached the server: its tools, or that it asks for a token. */
 export interface ProbeResult {
   tools: string[]

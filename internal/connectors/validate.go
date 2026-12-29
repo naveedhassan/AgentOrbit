@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -237,17 +238,47 @@ func (s *Store) CreateServer(ctx context.Context, srv Server) error {
 	return nil
 }
 
-// UpdateServer replaces the editable fields of an existing entry. Its name,
-// built_in flag and connections stay. It fails with ErrNoServer when absent.
-func (s *Store) UpdateServer(ctx context.Context, srv Server) error {
+// UpdateServer replaces the editable fields of an existing entry. Its name
+// and built_in flag stay. Its connections stay too, unless the URL moves to
+// another origin: then they are deleted and listed in the result, so no
+// stored token is ever sent to a host it wasn't made for. It fails with
+// ErrNoServer when absent.
+func (s *Store) UpdateServer(ctx context.Context, srv Server) (Dropped, error) {
 	existing, err := s.GetServer(ctx, srv.Name)
 	if err != nil {
-		return err
+		return Dropped{}, err
 	}
 	if existing == nil {
-		return ErrNoServer
+		return Dropped{}, ErrNoServer
 	}
-	return s.PutServer(ctx, srv)
+	return s.putServerTx(ctx, srv)
+}
+
+// SameOrigin reports whether two server URLs share scheme, host and port
+// (an absent port is the scheme's default). URLs that don't parse never
+// match.
+func SameOrigin(a, b string) bool {
+	oa, okA := origin(a)
+	ob, okB := origin(b)
+	return okA && okB && oa == ob
+}
+
+func origin(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port), true
 }
 
 // RemoveServer deletes a catalog entry and its connections, unless it is

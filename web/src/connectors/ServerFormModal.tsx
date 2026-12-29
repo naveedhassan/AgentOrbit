@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api'
-import type { Connector, ConnectorAuthType, ProbeResult, ServerInput } from '../types'
+import type { Connector, ConnectorAuthType, ProbeResult, ServerInput, UpdateServerResult } from '../types'
 
 /** Parses "Name: value" lines. Blank lines are skipped; a line without a colon is an error. */
 export function parseHeaders(text: string): { headers: Record<string, string>; error: string | null } {
@@ -29,6 +29,26 @@ export const parseScopes = (text: string) =>
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
+
+/** Whether two URLs share scheme, host and port (the server's own rule for keeping tokens). */
+export function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a.trim()).origin === new URL(b.trim()).origin
+  } catch {
+    return false
+  }
+}
+
+/** "alice", "alice and bob", "alice, bob and carol". */
+const listNames = (names: string[]) =>
+  names.length <= 1 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+
+/** Who a move to another host disconnects, as one phrase, or null for nobody. */
+function whoLoses(users: string[], shared: boolean): string | null {
+  const parts = [...users]
+  if (shared) parts.push('the shared connection')
+  return parts.length ? listNames(parts) : null
+}
 
 const NAME_RULE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
@@ -61,7 +81,11 @@ export function ServerFormModal({ server, onClose }: { server: Connector | null;
   const [sharedToken, setSharedToken] = useState('')
   const [probe, setProbe] = useState<Probe | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
-  const [saved, setSaved] = useState<{ sharedError: string | null; probe: ProbeResult | null } | null>(null)
+  const [saved, setSaved] = useState<{
+    sharedError: string | null
+    probe: ProbeResult | null
+    disconnected: UpdateServerResult['disconnected'] | null
+  } | null>(null)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -77,6 +101,10 @@ export function ServerFormModal({ server, onClose }: { server: Connector | null;
   // A probe answers for these values; change any and it is stale.
   const probeKey = JSON.stringify([url.trim(), authType, headers, token])
   const current = probe?.key === probeKey ? probe : null
+  // Moving an entry to another host deletes its connections (their tokens were made for the
+  // old server). Say who loses theirs before the admin saves.
+  const movedHost = editing && !!server.url && !!url.trim() && !sameOrigin(server.url, url)
+  const losing = movedHost ? whoLoses(server.users ?? [], server.shared !== null) : null
 
   const input = (): ServerInput => ({
     name: name.trim(),
@@ -118,7 +146,8 @@ export function ServerFormModal({ server, onClose }: { server: Connector | null;
         if (!used.ok) return 'probe-failed'
       }
       const body = input()
-      if (editing) await api.updateServer(server.name, body)
+      let disconnected: UpdateServerResult['disconnected'] | null = null
+      if (editing) disconnected = (await api.updateServer(server.name, body)).disconnected
       else await api.addServer(body)
       let sharedError: string | null = null
       if (token) {
@@ -129,7 +158,7 @@ export function ServerFormModal({ server, onClose }: { server: Connector | null;
         }
       }
       setSharedToken('')
-      setSaved({ sharedError, probe: used.ok ? used.result : null })
+      setSaved({ sharedError, probe: used.ok ? used.result : null, disconnected })
       return 'saved'
     },
     onSuccess: (r) => {
@@ -177,6 +206,12 @@ export function ServerFormModal({ server, onClose }: { server: Connector | null;
               ✓ {editing ? 'Saved' : 'Added'} {name.trim()}
               {saved.probe && ` · ${saved.probe.needs_token ? 'the server asks for a token' : toolCount(saved.probe.tools.length)}`}
             </p>
+            {saved.disconnected && whoLoses(saved.disconnected.users, saved.disconnected.shared) && (
+              <p className="move-warn" role="status">
+                Disconnected {whoLoses(saved.disconnected.users, saved.disconnected.shared)}: the server moved to
+                another host, so their tokens were deleted. They need to connect again.
+              </p>
+            )}
             {saved.sharedError && (
               <p className="error" role="alert">
                 The shared token was not stored: {saved.sharedError} Add it from the server's row.
@@ -222,6 +257,12 @@ export function ServerFormModal({ server, onClose }: { server: Connector | null;
               />
             </label>
             <p className="hint">https only. Agents can reach only the servers in this catalog.</p>
+            {losing && (
+              <p className="move-warn" role="alert">
+                This moves {server?.name} to another host. Saving disconnects {losing}: stored tokens are
+                never sent to a new host, so they need to connect again.
+              </p>
+            )}
             <label>
               Sign-in
               <select value={authType} onChange={(e) => setAuthType(e.target.value as ConnectorAuthType)}>

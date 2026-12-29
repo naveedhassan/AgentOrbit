@@ -353,6 +353,7 @@ ul.plain > li.card + li.card { margin-top: var(--space-3); }
 .conn-row .error, .conn-row .ok-line { font-size: var(--fs-sm); margin-top: var(--space-2); }
 .ok-line { color: var(--green-ink); font-size: var(--fs-sm); margin-top: var(--space-5); }
 .connect-modal .hint { font-size: var(--fs-sm); color: var(--mute); margin: var(--space-2) 0 var(--space-5); }
+.connect-modal .move-warn { font-size: var(--fs-sm); color: var(--amber-ink); background: var(--amber-soft); border-radius: var(--radius-xs); padding: var(--space-2) var(--space-3); margin: 0 0 var(--space-5); }
 .connect-modal label + .hint { margin-top: calc(-1 * var(--space-2)); }
 /* Admin "Catalog & shared" tab and the Add server form. */
 .tabs [role="tab"] .st { margin-left: var(--space-2); }

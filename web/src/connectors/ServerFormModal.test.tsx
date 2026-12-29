@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen } from '@testing-library/react'
-import { ServerFormModal, formatHeaders, parseHeaders, parseScopes } from './ServerFormModal'
+import { ServerFormModal, formatHeaders, parseHeaders, parseScopes, sameOrigin } from './ServerFormModal'
 import { renderWithQuery, reply, stubApi } from '../workspace/testutil'
 import type { Connector } from '../types'
 
@@ -174,9 +174,9 @@ describe('ServerFormModal', () => {
   it('edits a server with its name fixed and no shared token field', async () => {
     const calls = stubApi({
       'POST /api/connectors/probe': tools(30),
-      'PUT /api/connectors/github': { name: 'github' },
+      'PUT /api/connectors/github': { name: 'github', disconnected: { users: ['alice'], shared: true } },
     })
-    renderWithQuery(<ServerFormModal server={github} onClose={() => {}} />)
+    renderWithQuery(<ServerFormModal server={{ ...github, users: ['alice'], user_count: 1 }} onClose={() => {}} />)
     expect(screen.getByRole('dialog', { name: 'Edit github' })).toBeTruthy()
     expect(field('Name').value).toBe('github')
     expect(field('Name').readOnly).toBe(true)
@@ -184,9 +184,15 @@ describe('ServerFormModal', () => {
     expect(field('Scopes to ask for').value).toBe('repo, read:org')
     expect(field('Fixed headers (one per line, no secrets)').value).toBe('X-MCP-Toolsets: repos,issues')
     expect(screen.queryByLabelText('Shared connection token (optional)')).toBeNull()
+    // A path on the same host keeps everyone's connection: no warning.
+    type('URL', 'https://api.githubcopilot.com/mcp/v2')
+    expect(screen.queryByText(/Saving disconnects/)).toBeNull()
+    // Another host: say who loses their connection before saving.
     type('URL', 'https://copilot-api.acme.ghe.com/mcp')
+    expect(screen.getByRole('alert').textContent).toContain('Saving disconnects alice and the shared connection')
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     expect(await screen.findByText('✓ Saved github · 30 tools')).toBeTruthy()
+    expect(screen.getByText(/Disconnected alice and the shared connection/)).toBeTruthy()
     const put = calls.find((c) => c.method === 'PUT')!
     expect(put.url).toBe('/api/connectors/github')
     expect(put.body).toMatchObject({ name: 'github', url: 'https://copilot-api.acme.ghe.com/mcp', auth_type: 'bearer' })
@@ -218,6 +224,14 @@ describe('server form helpers', () => {
     expect(formatHeaders({ A: '1', B: '2' })).toBe('A: 1\nB: 2')
     expect(formatHeaders(undefined)).toBe('')
     expect(parseScopes(' repo, , read:org ')).toEqual(['repo', 'read:org'])
+  })
+
+  it('compares origins the way the server does', () => {
+    expect(sameOrigin('https://a.example/mcp', 'https://A.example:443/other')).toBe(true)
+    expect(sameOrigin('https://a.example/mcp', 'https://b.example/mcp')).toBe(false)
+    expect(sameOrigin('https://a.example/mcp', 'https://a.example:8443/mcp')).toBe(false)
+    expect(sameOrigin('https://a.example/mcp', 'http://a.example/mcp')).toBe(false)
+    expect(sameOrigin('https://a.example/mcp', 'https://')).toBe(false)
   })
 })
 
