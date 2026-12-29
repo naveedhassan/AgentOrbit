@@ -207,12 +207,12 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mu.RUnlock()
 
 	if sigErr != nil {
-		fired := 0
+		fired, duplicate := 0, 0
 		if wsm != nil {
-			fired, _ = wsm.FireWebhookAutomations(source, eventType, body, r.Header)
+			fired, _, duplicate = wsm.FireWebhookAutomations(source, eventType, body, r.Header)
 		}
-		if fired > 0 {
-			writeJSON(w, http.StatusOK, map[string]any{"automations_fired": fired})
+		if fired > 0 || duplicate > 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"automations_fired": fired, "duplicate": duplicate})
 			return
 		}
 		writeJSONError(w, "Signature verification failed", http.StatusUnauthorized)
@@ -236,14 +236,16 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Workstream webhook automations see the delivery after the PR stream
 	// (above) and before the template triggers.
-	fired, rejected := 0, 0
+	fired, rejected, duplicate := 0, 0, 0
 	if wsm != nil {
-		fired, rejected = wsm.FireWebhookAutomations(source, eventType, body, r.Header)
+		fired, rejected, duplicate = wsm.FireWebhookAutomations(source, eventType, body, r.Header)
 	}
 
 	tmpl := h.resolveTemplate(source, eventType)
-	if tmpl == nil && fired > 0 {
-		writeJSON(w, http.StatusOK, map[string]any{"automations_fired": fired})
+	if tmpl == nil && (fired > 0 || duplicate > 0) {
+		// A repeat is answered 200 like the first delivery, so the sender
+		// stops retrying it.
+		writeJSON(w, http.StatusOK, map[string]any{"automations_fired": fired, "duplicate": duplicate})
 		return
 	}
 	if tmpl == nil && rejected > 0 {

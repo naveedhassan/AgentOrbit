@@ -222,8 +222,56 @@ func TestAutomationWebhookTriggerOnGenericHook(t *testing.T) {
 	if code := post("finished", body, signedHook(a.NewSecret, body)); code != http.StatusUnauthorized {
 		t.Fatalf("old secret after rotate: code %d", code)
 	}
-	if code := post("finished", body, signedHook(rot.NewSecret, body)); code != http.StatusOK {
+	fresh := `{"title":"v1.3 shipped"}`
+	if code := post("finished", fresh, signedHook(rot.NewSecret, fresh)); code != http.StatusOK {
 		t.Fatalf("new secret: code %d", code)
+	}
+}
+
+// A sender's retry, or anyone replaying a captured signed request, must not
+// fire the automation again: the signature has no timestamp and the delivery
+// headers are not signed, so the body identifies a delivery. After the replay
+// window the same body fires again.
+func TestAutomationWebhookFiresOncePerSignedBody(t *testing.T) {
+	w := newWakeEnv(t)
+	a, err := w.ws.CreateAutomation(w.wsID, AutomationInput{Name: "deploy", TriggerType: TriggerWebhook,
+		Filter: map[string]string{"source": "deploys"}, MessageTemplate: "{{summary}}"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewWebhookHandler(w.store, w.o, w.tmpls)
+	h.SetWorkstreams(w.ws)
+	post := func(body, deliveryID string) (int, string) {
+		req := httptest.NewRequest("POST", "/hooks/deploys", strings.NewReader(body))
+		req.Header.Set("X-Event-Name", "finished")
+		req.Header.Set("X-Deploys-Webhook-Id", deliveryID)
+		req.Header.Set("X-Signature-256", signedHook(a.NewSecret, body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	body := `{"title":"v2 shipped"}`
+	if code, _ := post(body, "d-1"); code != http.StatusOK || len(w.autoEvents(t)) != 1 {
+		t.Fatalf("first delivery: code %d, %d events", code, len(w.autoEvents(t)))
+	}
+	// Same body: a retry with the same delivery ID, and a replay under a new one.
+	for _, id := range []string{"d-1", "forged-2"} {
+		code, resp := post(body, id)
+		if code != http.StatusOK || !strings.Contains(resp, `"duplicate":1`) {
+			t.Errorf("repeat %s: code %d %s, want 200 with duplicate", id, code, resp)
+		}
+	}
+	if n := len(w.autoEvents(t)); n != 1 {
+		t.Fatalf("%d events after repeats, want 1", n)
+	}
+	// A different body is a new delivery.
+	if code, _ := post(`{"title":"v3 shipped"}`, "d-3"); code != http.StatusOK || len(w.autoEvents(t)) != 2 {
+		t.Fatalf("new body: code %d, %d events", code, len(w.autoEvents(t)))
+	}
+	// Once the window has passed, the old body fires again.
+	w.clock.Advance(webhookReplayWindow + time.Minute)
+	if code, _ := post(body, "d-4"); code != http.StatusOK || len(w.autoEvents(t)) != 3 {
+		t.Fatalf("after the window: code %d, %d events", code, len(w.autoEvents(t)))
 	}
 }
 

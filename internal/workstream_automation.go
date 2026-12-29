@@ -187,7 +187,48 @@ func (s *Store) migrateAutomations() error {
 			return fmt.Errorf("automations.webhook_secret: %w", err)
 		}
 	}
+	// Signed webhook bodies each automation has fired on recently, so a
+	// redelivered or replayed body fires it once (see claimAutomationDelivery).
+	if _, err := s.db.Exec(`
+	CREATE TABLE IF NOT EXISTS automation_deliveries (
+		automation_id TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+		digest        TEXT NOT NULL,
+		seen_at       TEXT NOT NULL,
+		PRIMARY KEY (automation_id, digest)
+	)`); err != nil {
+		return fmt.Errorf("automation_deliveries table: %w", err)
+	}
 	return nil
+}
+
+// webhookReplayWindow is how long a signed body is remembered per automation.
+// The signature covers only the body (no timestamp, and delivery-ID headers
+// are not signed), so the body itself is what identifies a delivery.
+const webhookReplayWindow = 24 * time.Hour
+
+// claimAutomationDelivery records that automation id is firing on a body with
+// this digest. It reports false when the same body already fired it within
+// webhookReplayWindow: a sender's retry or a replay of a captured request.
+func (s *Store) claimAutomationDelivery(id, digest string, now time.Time) (bool, error) {
+	cutoff := now.Add(-webhookReplayWindow).UTC().Format(timeFormat)
+	if _, err := s.db.Exec(`DELETE FROM automation_deliveries WHERE automation_id = ? AND seen_at < ?`, id, cutoff); err != nil {
+		return false, err
+	}
+	res, err := s.db.Exec(`INSERT OR IGNORE INTO automation_deliveries (automation_id, digest, seen_at) VALUES (?, ?, ?)`,
+		id, digest, now.UTC().Format(timeFormat))
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// releaseAutomationDelivery forgets a claim whose fire failed, so the
+// sender's retry can fire it.
+func (s *Store) releaseAutomationDelivery(id, digest string) {
+	if _, err := s.db.Exec(`DELETE FROM automation_deliveries WHERE automation_id = ? AND digest = ?`, id, digest); err != nil {
+		log.Printf("automation %s: release delivery: %v", id, err)
+	}
 }
 
 func scanAutomation(sc interface{ Scan(...any) error }) (*Automation, error) {
@@ -673,13 +714,15 @@ func webhookSummary(source, event string, body []byte) string {
 // delivery (event is the event header, "default" when absent). Each matching
 // automation checks the delivery's signature against its own secret; those
 // that fail are counted as rejected and do not fire.
-func (w *WorkstreamManager) FireWebhookAutomations(source, event string, body []byte, hdr http.Header) (fired, rejected int) {
+func (w *WorkstreamManager) FireWebhookAutomations(source, event string, body []byte, hdr http.Header) (fired, rejected, duplicate int) {
 	list, err := w.store.ListFirableAutomations(TriggerWebhook)
 	if err != nil {
 		log.Printf("automations: list webhook: %v", err)
-		return 0, 0
+		return 0, 0, 0
 	}
 	summary := webhookSummary(source, event, body)
+	sum := sha256.Sum256(body)
+	digest := hex.EncodeToString(sum[:])
 	for _, a := range list {
 		if a.Filter["source"] != source {
 			continue
@@ -691,13 +734,24 @@ func (w *WorkstreamManager) FireWebhookAutomations(source, event string, body []
 			rejected++
 			continue
 		}
+		claimed, err := w.store.claimAutomationDelivery(a.ID, digest, w.clock.Now())
+		if err != nil {
+			log.Printf("automation %s: claim delivery: %v", a.ID, err)
+			continue
+		}
+		if !claimed {
+			log.Printf("automation %s: ignored a repeat of a delivery it already fired on", a.ID)
+			duplicate++
+			continue
+		}
 		if err := w.FireAutomation(a, automationVars{"source": source, "event": event, "summary": summary}); err != nil {
 			log.Printf("automation %s: %v", a.ID, err)
+			w.store.releaseAutomationDelivery(a.ID, digest)
 			continue
 		}
 		fired++
 	}
-	return fired, rejected
+	return fired, rejected, duplicate
 }
 
 // ---- scheduler ----
