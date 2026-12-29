@@ -3,7 +3,7 @@
   "name": "Knowledge Explorer",
   "version": "1.0.0",
   "description": "Explores the knowledge base to find relevant information based on the provided parameters.",
-  "model": "openrouter/anthropic/claude-sonnet-4",
+  "model": "openrouter/anthropic/claude-sonnet-4.6",
   "data_sources": ["/home/agent/knowledge-base"],
   "credentials": [],
   "sandbox_strategy": "per-execution",

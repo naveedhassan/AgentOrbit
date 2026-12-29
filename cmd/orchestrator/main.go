@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -27,6 +28,10 @@ func main() {
 	}
 	defer store.Close()
 
+	if err := internal.EnsureBootstrapAdmin(store, cfg); err != nil {
+		log.Fatalf("auth: %v", err)
+	}
+
 	templates := internal.NewTemplateRegistry()
 	if err := templates.LoadTemplates(cfg.TemplatesDir); err != nil {
 		log.Printf("templates: %v (continuing)", err)
@@ -35,8 +40,20 @@ func main() {
 	mgr := internal.NewManager(
 		cfg.SandboxImage, cfg.DockerNetwork, cfg.DataRoot, cfg.ArtifactsVolume,
 		cfg.TemplatesDir, cfg.SharedTemplatesDir, cfg.SharedTemplatesVolume,
-		cfg.LLMProviderBaseURL, cfg.OpenRouterBaseURL, cfg.OrchestratorInternalURL,
+		strings.TrimRight(cfg.OrchestratorInternalURL, "/")+"/llm-proxy/openrouter", cfg.OpenRouterBaseURL, cfg.OrchestratorInternalURL,
 	)
+	mgr.SetLimits(internal.SandboxLimits{Memory: cfg.SandboxMemory, CPUs: cfg.SandboxCPUs, PidsLimit: cfg.SandboxPidsLimit})
+	if cfg.EgressProxyAddr != "" {
+		mgr.SetEgressProxy(cfg.EgressProxyURL)
+	}
+
+	workstreams := internal.NewWorkstreamManager(store, cfg)
+	mgr.SetBindMounts(cfg.HostBindMounts)
+	mgr.SetWorkstreams(cfg.WorkstreamsVolume, store.ExecutionWorkstreamID)
+	mgr.SetAgentConfigSource(store.GetExecutionAgentConfig)
+	if err := workstreams.RebuildMirrors(); err != nil {
+		log.Printf("workstreams: rebuild mirrors: %v", err)
+	}
 
 	if cfg.SharedTemplatesDir != "" {
 		mgr.InitSharedTemplates()
@@ -46,6 +63,39 @@ func main() {
 
 	broker := internal.NewSSEBroker()
 	broker.StartCleanupLoop()
+
+	mgr.SetSandboxLookup(store.GetSandboxByContainerIP)
+	var credStore internal.CredentialStore
+	var credKey []byte
+	if rawKey := cfg.CredentialMasterKey; rawKey != "" {
+		key, err := hex.DecodeString(rawKey)
+		if err == nil {
+			credKey = key
+			credStore = internal.NewSQLiteCredentialStore(store.DB(), key)
+		}
+	}
+
+	// Hosts: the local Docker daemon plus any remote Docker hosts, behind one
+	// runtime-agnostic router. Everything below uses rt, not mgr.
+	hostScheduler := internal.NewHostScheduler(store)
+	var identitySecret []byte
+	if credKey != nil {
+		identitySecret = internal.HostIdentitySecret(credKey)
+	}
+	hostRegistry := internal.NewHostRegistry(store, mgr, internal.NewRemoteDockerFactory(credStore, internal.RemoteDockerDeps{
+		Image:          cfg.SandboxImage,
+		Limits:         internal.SandboxLimits{Memory: cfg.SandboxMemory, CPUs: cfg.SandboxCPUs, PidsLimit: cfg.SandboxPidsLimit},
+		LLMBaseURL:     cfg.OpenRouterBaseURL,
+		DataRoot:       cfg.DataRoot,
+		TemplatesDir:   cfg.TemplatesDir,
+		IdentitySecret: identitySecret,
+		Tunnel:         internal.OptionsTunnel{},
+		AgentConfigFor: store.GetExecutionAgentConfig,
+		LookupSandbox:  store.GetSandboxByContainerID,
+	}))
+	rt := internal.NewHostRouter(hostRegistry, store)
+	store.SetIdentifier(rt.Identify)
+	go hostRegistry.RunHealth(context.Background(), 30*time.Second)
 
 	poolManager := internal.NewPoolManager(store, mgr, templates, cfg)
 	for _, tmpl := range templates.List() {
@@ -64,15 +114,7 @@ func main() {
 
 	chatRelay := internal.NewChatRelay(store, broker)
 
-	orch := internal.NewOrchestrator(store, mgr, oc, templates, cfg, broker, poolManager, deliveryAdapters, chatRelay)
-
-	var credStore internal.CredentialStore
-	if rawKey := cfg.CredentialMasterKey; rawKey != "" {
-		key, err := hex.DecodeString(rawKey)
-		if err == nil {
-			credStore = internal.NewSQLiteCredentialStore(store.DB(), key)
-		}
-	}
+	orch := internal.NewOrchestrator(store, rt, oc, templates, cfg, broker, poolManager, deliveryAdapters, chatRelay)
 
 	redactEngine := internal.NewRedactionEngine(cfg)
 	if err := internal.ValidateRedactPatterns(cfg); err != nil {
@@ -83,12 +125,34 @@ func main() {
 		seedPublicCredentials(credStore, templates)
 	}
 
+	workstreams.SetLauncher(orch, templates)
+	workstreams.RecoverWakes()
+	workstreams.SettleAll()
+
 	var mcpProxy *internal.MCPProxy
+	var prTracker *internal.PRTracker
 	if credStore != nil {
 		mcpProxy = internal.NewMCPProxy(credStore, store, redactEngine, cfg)
+		orchMCP := internal.NewWorkstreamMCP(workstreams)
+		ghClient := internal.NewGitHubClient(credStore, cfg.GitHubAPIURL)
+		orchMCP.SetPROpener(ghClient)
+		prTracker = internal.NewPRTracker(workstreams, ghClient, nil, 0)
+		mcpProxy.RegisterBuiltin("orchestrator", orchMCP)
+	} else {
+		log.Printf("workstreams: CREDENTIAL_MASTER_KEY unset, the orchestrator MCP service is unavailable")
 	}
 
 	llmProxy := internal.NewLLMProxy(store, templates, cfg)
+
+	if cfg.EgressProxyAddr != "" {
+		egress := internal.NewEgressProxy(store, templates, cfg.EgressDefaultAllow)
+		go func() {
+			log.Printf("egress proxy listening on %s", cfg.EgressProxyAddr)
+			if err := (&http.Server{Addr: cfg.EgressProxyAddr, Handler: egress}).ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("egress proxy: %v", err)
+			}
+		}()
+	}
 
 	scheduler := internal.NewScheduler(orch, templates)
 	templates.RegisterOnReload(scheduler.Reload)
@@ -109,6 +173,21 @@ func main() {
 	defer watcher.Stop()
 
 	webhookHandler := internal.NewWebhookHandler(store, orch, templates)
+	if credKey != nil {
+		webhookHandler.SetSecretKey(credKey)
+		if err := store.SetSecretKey(credKey); err != nil {
+			log.Printf("automations: seal webhook secrets: %v", err)
+		}
+	}
+	if err := webhookHandler.LoadSecrets(); err != nil {
+		log.Printf("webhook: load secrets: %v", err)
+	}
+	webhookHandler.SetWorkstreams(workstreams)
+	go internal.NewAutomationScheduler(workstreams, nil, 0).Run(context.Background())
+	if prTracker != nil {
+		webhookHandler.SetPRTracker(prTracker)
+		go prTracker.Run(context.Background()) // idle until a github token is stored
+	}
 
 	ctx := context.Background()
 	go func() {
@@ -118,9 +197,16 @@ func main() {
 	}()
 
 	executor := internal.NewExecutor(orch, store, cfg, templates)
+	executor.SetHostScheduler(hostScheduler)
 	executor.Start()
 
-	srv := internal.NewServer(cfg, store, orch, templates, mgr, broker, mcpProxy, llmProxy, redactEngine, poolManager, webhookHandler, chatRelay)
+	srv := internal.NewServer(cfg, store, orch, templates, rt, broker, mcpProxy, llmProxy, redactEngine, poolManager, webhookHandler, chatRelay)
+	srv.SetWorkstreams(workstreams)
+	srv.SetHosts(internal.NewHostService(store, credStore, hostRegistry, hostScheduler))
+	if credStore != nil {
+		srv.SetPRPage(internal.NewGitHubClient(credStore, cfg.GitHubAPIURL), prTracker)
+		srv.SetGitProxy(internal.NewGitProxy(store, credStore, cfg.GitHubBaseURL))
+	}
 
 	httpServer := &http.Server{
 		Addr:    cfg.ListenAddr,
@@ -155,7 +241,7 @@ func seedPublicCredentials(cs internal.CredentialStore, tmpls *internal.Template
 	seen := map[string]bool{}
 	for _, tmpl := range tmpls.List() {
 		for _, svc := range tmpl.CredentialRequirements {
-			if seen[svc] {
+			if seen[svc] || svc == "orchestrator" { // built-in service, no credential
 				continue
 			}
 			seen[svc] = true

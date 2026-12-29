@@ -35,7 +35,7 @@ func TestBackoffDuration(t *testing.T) {
 
 func TestIsRetryable(t *testing.T) {
 	tests := []struct {
-		err      string
+		err       string
 		retryable bool
 	}{
 		{"docker: connection refused", true},

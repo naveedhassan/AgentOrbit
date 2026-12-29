@@ -51,7 +51,7 @@ func (o *Orchestrator) recoverExecution(ctx context.Context, ex *Execution) {
 }
 
 func (o *Orchestrator) recoverAwaitingApproval(ctx context.Context, ex *Execution) {
-	if ex.PendingAction != nil && !ex.PendingAction.ExpiresAt.IsZero() && now().After(ex.PendingAction.ExpiresAt) {
+	if ex.PendingAction != nil && !ex.PendingAction.ExpiresAt.IsZero() && o.now().After(ex.PendingAction.ExpiresAt) {
 		log.Printf("recovery: exec %s approval expired, transitioning to dead_letter", ex.ID)
 		o.transition(ex, StateTimedOut, "recovery: approval expired", &Execution{
 			Error: "approval expired",
@@ -79,10 +79,13 @@ func (o *Orchestrator) recoverProvisioning(ctx context.Context, ex *Execution) {
 			o.store.DeleteSandbox(sb.ID)
 		}
 	}
-	o.transition(ex, StateQueued, "recovery: re-provision", &Execution{
-		SandboxID: "",
-		SessionID: "",
-	})
+	// transition ignores empty opts, so clear the in-memory ids here: the row
+	// they pointed at is gone and writing them back violates the foreign key.
+	ex.SandboxID = ""
+	ex.SessionID = ""
+	if err := o.transition(ex, StateQueued, "recovery: re-provision", nil); err != nil {
+		log.Printf("recovery: exec %s requeue: %v", ex.ID, err)
+	}
 }
 
 func (o *Orchestrator) recoverExecuting(ctx context.Context, ex *Execution) {
@@ -93,7 +96,7 @@ func (o *Orchestrator) recoverExecuting(ctx context.Context, ex *Execution) {
 		if ex.SandboxID != "" && ex.SessionID != "" {
 			sb, _ := o.store.GetSandbox(ex.SandboxID)
 			if sb != nil && o.manager.IsRunning(sb.ContainerID) {
-				containerAddr := fmt.Sprintf("%s:4096", sb.ContainerID)
+				containerAddr := agentAddr(o.manager, sb.ContainerID)
 				if o.chatRelay != nil {
 					o.chatRelay.StartRelay(ex.ID, containerAddr, sb.Password, ex.SessionID)
 				}
@@ -104,6 +107,14 @@ func (o *Orchestrator) recoverExecuting(ctx context.Context, ex *Execution) {
 		// Container gone — fail this parked chat so the user can start fresh.
 		log.Printf("recovery: exec %s parked UI chat container gone, failing", ex.ID[:8])
 		o.handleExecutionError(ex, fmt.Errorf("chat session lost on restart"))
+		return
+	}
+
+	// An answered or woken turn was in flight: its driver died with the
+	// process. Redo the turn from the preserved session instead of requeuing
+	// the execution, which would run the whole assignment again.
+	if msg := o.store.ResumeMessage(ex.ID); msg != "" && ex.SessionPath != "" {
+		o.recoverResumedTurn(ctx, ex, msg)
 		return
 	}
 
@@ -138,9 +149,9 @@ func (o *Orchestrator) recoverExecuting(ctx context.Context, ex *Execution) {
 		return
 	}
 
-	oc := NewOpenCodeClient(sb.Password)
+	oc := o.newAgent(sb.Password)
 	containerName := "sb-" + ex.ID
-	containerAddr := fmt.Sprintf("%s:4096", containerName)
+	containerAddr := agentAddr(o.manager, containerName)
 
 	resumeCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
@@ -159,7 +170,59 @@ func (o *Orchestrator) recoverExecuting(ctx context.Context, ex *Execution) {
 	}
 }
 
-func (o *Orchestrator) resumePolling(ctx context.Context, ex *Execution, oc *OpenCodeClient, addr string) error {
+// recoverResumedTurn redoes a resumed turn that was cut off by a restart: the
+// half-finished continuation container is cleared, the turn runs again from
+// the session saved before it began, and finishAnswered completes it as it
+// would have. A lead whose redo cannot start settles back to completed so
+// later events can wake it; anything else is failed as a normal error.
+func (o *Orchestrator) recoverResumedTurn(ctx context.Context, ex *Execution, msg string) {
+	log.Printf("recovery: exec %s lost a resumed turn, redoing it", ex.ID[:8])
+	if ex.SandboxID != "" {
+		if sb, _ := o.store.GetSandbox(ex.SandboxID); sb != nil && sb.ContainerID != "" {
+			o.manager.ForceRemoveContainer(sb.ContainerID)
+		}
+	}
+	o.manager.ForceRemoveContainer("sc-" + ex.ID)
+
+	role, _ := o.store.ExecutionRoleWorkstream(ex.ID)
+	wait := &answerWait{done: make(chan struct{}), settleOnError: role == RoleLead}
+	o.answerWaits.Store(ex.ID, wait)
+	if _, err := o.resume(ctx, ex, msg, nil); err != nil {
+		o.answerWaits.Delete(ex.ID)
+		log.Printf("recovery: exec %s redo failed: %v", ex.ID[:8], err)
+		if wait.settleOnError {
+			o.transition(ex, StateCompleted, "recovery: redo failed: "+err.Error(), nil)
+		} else {
+			o.handleExecutionError(ex, fmt.Errorf("recovery: redo resumed turn: %w", err))
+		}
+		return
+	}
+	go o.finishAnswered(ex.ID, wait)
+}
+
+// finishedAssistantTurn reports whether the session's last message is an
+// assistant reply that has finished, and so the turn is over. An earlier
+// finished reply does not count: after a resume the prompt is the last
+// message until the agent answers it. A reply that ended in a model error
+// comes back as that error.
+func finishedAssistantTurn(msgs []SessionMessagesResponse) (SessionMessagesResponse, bool, error) {
+	if len(msgs) == 0 {
+		return SessionMessagesResponse{}, false, nil
+	}
+	last := msgs[len(msgs)-1]
+	if last.Info.Role != "assistant" {
+		return SessionMessagesResponse{}, false, nil
+	}
+	if err := last.Info.turnError(); err != nil {
+		return SessionMessagesResponse{}, false, err
+	}
+	if last.Info.Time != nil && last.Info.Time.Completed == 0 {
+		return SessionMessagesResponse{}, false, nil
+	}
+	return last, true, nil
+}
+
+func (o *Orchestrator) resumePolling(ctx context.Context, ex *Execution, oc AgentClient, addr string) error {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
@@ -174,14 +237,18 @@ func (o *Orchestrator) resumePolling(ctx context.Context, ex *Execution, oc *Ope
 				log.Printf("recovery: exec %s get messages: %v", ex.ID, err)
 				errStr := err.Error()
 				if strings.Contains(errStr, "404") || strings.Contains(errStr, "not found") || strings.Contains(errStr, "NotFound") ||
-				strings.Contains(errStr, "no such host") || strings.Contains(errStr, "connection refused") || strings.Contains(errStr, "dial tcp") {
-				o.handleExecutionError(ex, fmt.Errorf("recovery: session lost: %w", err))
-				return err
-			}
+					strings.Contains(errStr, "no such host") || strings.Contains(errStr, "connection refused") || strings.Contains(errStr, "dial tcp") {
+					o.handleExecutionError(ex, fmt.Errorf("recovery: session lost: %w", err))
+					return err
+				}
 				continue
 			}
-			if len(msgs) >= 2 {
-				last := msgs[len(msgs)-1]
+			last, finished, turnErr := finishedAssistantTurn(msgs)
+			if turnErr != nil {
+				o.handleExecutionError(ex, fmt.Errorf("recovery: agent turn failed: %w", turnErr))
+				return turnErr
+			}
+			if finished {
 				output := map[string]interface{}{
 					"message_id": last.Info.ID,
 					"parts":      last.Parts,
@@ -189,7 +256,7 @@ func (o *Orchestrator) resumePolling(ctx context.Context, ex *Execution, oc *Ope
 				raw, _ := json.Marshal(output)
 				chatLog, _ := json.Marshal(normalizeChatLog(msgs))
 
-				artifacts := o.collectArtifacts(ex.SandboxID)
+				artifacts := o.collectArtifacts(ex.ID)
 
 				o.transition(ex, StateCollecting, "recovery: agent finished", &Execution{
 					Output:  raw,
@@ -207,7 +274,7 @@ func (o *Orchestrator) resumePolling(ctx context.Context, ex *Execution, oc *Ope
 }
 
 func (o *Orchestrator) recoverCollecting(ctx context.Context, ex *Execution) {
-	artifacts := o.collectArtifacts(ex.SandboxID)
+	artifacts := o.collectArtifacts(ex.ID)
 	o.transition(ex, StateDelivering, "recovery: collect artifacts", &Execution{
 		Artifacts: artifacts,
 	})
@@ -220,7 +287,7 @@ func (o *Orchestrator) recoverDelivering(ctx context.Context, ex *Execution) {
 		if isRetryable(err) && ex.Attempt < ex.MaxAttempts {
 			nextAttempt := ex.Attempt + 1
 			backoff := o.backoffDuration(nextAttempt)
-			nextRetry := now().Add(backoff)
+			nextRetry := o.now().Add(backoff)
 			o.transition(ex, StateDeliveryRetrying, "recovery: "+err.Error(), &Execution{
 				Attempt:     nextAttempt,
 				NextRetryAt: &nextRetry,
@@ -242,7 +309,7 @@ func (o *Orchestrator) recoverTimedOut(_ context.Context, ex *Execution) {
 	if ex.Attempt < ex.MaxAttempts {
 		nextAttempt := ex.Attempt + 1
 		backoff := o.backoffDuration(nextAttempt)
-		nextRetry := now().Add(backoff)
+		nextRetry := o.now().Add(backoff)
 		o.transition(ex, StateRetrying, "recovery: timeout retry", &Execution{
 			Attempt:     nextAttempt,
 			NextRetryAt: &nextRetry,
@@ -263,7 +330,7 @@ func (o *Orchestrator) recoverDeliveryRetrying(ctx context.Context, ex *Executio
 		if isRetryable(err) && ex.Attempt < ex.MaxAttempts {
 			nextAttempt := ex.Attempt + 1
 			backoff := o.backoffDuration(nextAttempt)
-			nextRetry := now().Add(backoff)
+			nextRetry := o.now().Add(backoff)
 			o.transition(ex, StateDeliveryRetrying, "recovery: "+err.Error(), &Execution{
 				Attempt:     nextAttempt,
 				NextRetryAt: &nextRetry,

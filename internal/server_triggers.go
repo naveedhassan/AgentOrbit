@@ -51,7 +51,12 @@ func (s *Server) handleCreateTrigger(w http.ResponseWriter, r *http.Request) {
 
 	var secretBytes []byte
 	if req.Secret != "" {
-		secretBytes = []byte(req.Secret)
+		sealed, err := s.webhookHandler.SealSecret([]byte(req.Secret))
+		if err != nil {
+			writeJSONError(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		secretBytes = sealed
 	}
 
 	now := now()
@@ -133,11 +138,11 @@ func (s *Server) handleUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 	}
 
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) < 4 || parts[2] != "triggers" {
+	if len(parts) != 3 || parts[0] != "api" || parts[1] != "triggers" { // api triggers <id>
 		http.NotFound(w, r)
 		return
 	}
-	id := parts[3]
+	id := parts[2]
 
 	existing, err := s.store.GetTrigger(id)
 	if err != nil {
@@ -177,7 +182,12 @@ func (s *Server) handleUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 		existing.EventFilter = string(b)
 	}
 	if req.Secret != "" {
-		existing.WebhookSecret = []byte(req.Secret)
+		sealed, err := s.webhookHandler.SealSecret([]byte(req.Secret))
+		if err != nil {
+			writeJSONError(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		existing.WebhookSecret = sealed
 	}
 	if req.ParamExtractors != nil {
 		b, _ := json.Marshal(req.ParamExtractors)

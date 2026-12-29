@@ -2,6 +2,7 @@ package internal
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -144,10 +145,16 @@ func (k *KeyRing) Degrade(idx int) {
 }
 
 func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	sb, err := p.store.ResolveSandboxFromRequest(r)
-	if err != nil || sb == nil {
-		log.Printf("llm proxy: resolve sandbox: %v", err)
-		writeJSONError(w, "sandbox resolution failed", http.StatusBadGateway)
+	sb, status, msg := p.store.proxySandbox(r)
+	if sb == nil {
+		writeJSONError(w, msg, status)
+		return
+	}
+
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if subtle.ConstantTimeCompare([]byte(token), []byte(LLMProxyToken(sb.Password))) != 1 {
+		log.Printf("llm proxy: rejected request from sandbox %s: bad token", sb.ID)
+		writeJSONError(w, "invalid sandbox token", http.StatusUnauthorized)
 		return
 	}
 
@@ -330,14 +337,8 @@ func (p *LLMProxy) trackRequest(sandboxID, templateID string) {
 	)
 }
 
+// resolveExecutionID attributes a sandbox's call to its execution, resumed
+// turns included (Store.ExecutionForSandbox).
 func (p *LLMProxy) resolveExecutionID(sandboxID string) string {
-	var execID string
-	err := p.store.db.QueryRow(
-		`SELECT id FROM executions WHERE sandbox_id = ? AND state NOT IN ('completed', 'failed', 'rejected', 'dead_letter') LIMIT 1`,
-		sandboxID,
-	).Scan(&execID)
-	if err != nil {
-		return ""
-	}
-	return execID
+	return p.store.ExecutionForSandbox(sandboxID)
 }

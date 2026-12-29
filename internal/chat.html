@@ -16,6 +16,7 @@
 <body>
 <div class="chat-header">
   <span class="brand">AgentOrbit</span>
+  {{with .Workstream}}<a class="header-btn" id="back-to-workstream" href="/app/workstreams/{{.ID}}" title="Back to the workstream">&larr; {{.Title}}</a>{{end}}
   <button class="header-btn" id="new-chat-btn" title="New Chat">+ New Chat</button>
   <button class="header-btn" id="shortcuts-btn" title="Keyboard Shortcuts" style="margin-left:auto">?</button>
 </div>

@@ -11,7 +11,7 @@ import (
 )
 
 type RedactConfig struct {
-	StripFields    []string       `json:"strip_fields"`
+	StripFields    []string        `json:"strip_fields"`
 	RedactPatterns []RedactPattern `json:"redact_patterns"`
 }
 

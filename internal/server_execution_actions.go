@@ -3,10 +3,12 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -16,14 +18,8 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, execID st
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("get execution %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateAwaitingApproval {
@@ -33,6 +29,11 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, execID st
 
 	if ex.PendingAction == nil {
 		writeJSONError(w, "No pending gate", http.StatusBadRequest)
+		return
+	}
+
+	if ex.PendingAction.Kind == PendingKindQuestion {
+		writeJSONError(w, "This is a question; answer it with /answer", http.StatusBadRequest)
 		return
 	}
 
@@ -48,8 +49,8 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, execID st
 	}
 
 	oc := NewOpenCodeClient(sb.Password)
-	containerName := "sb-" + ex.ID
-	containerAddr := fmt.Sprintf("%s:4096", containerName)
+	containerName := containerNameFrom(ex, sb)
+	containerAddr := agentAddr(s.manager, containerName)
 
 	if err := oc.RespondPermission(r.Context(), containerAddr, ex.SessionID, ex.PendingAction.PermissionID, "once"); err != nil {
 		log.Printf("approve %s: respond permission: %v", execID, err)
@@ -63,6 +64,48 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, execID st
 	})
 
 	go s.orchestrator.ContinueAfterGate(context.Background(), ex)
+}
+
+// handleAnswer answers a question (or a tool gate) the execution is waiting
+// on. Body: {"answer": "...", "approved": true}; approved matters for tool
+// gates only (default true).
+func (s *Server) handleAnswer(w http.ResponseWriter, r *http.Request, execID string) {
+	if r.Method != "POST" {
+		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Answer   string `json:"answer"`
+		Approved *bool  `json:"approved"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
+		return
+	}
+	if ex.State != StateAwaitingApproval || ex.PendingAction == nil {
+		writeJSONError(w, fmt.Sprintf("Execution is in state %s, not awaiting an answer", ex.State), http.StatusConflict)
+		return
+	}
+	if ex.PendingAction.Kind == PendingKindQuestion && strings.TrimSpace(req.Answer) == "" {
+		writeJSONError(w, "answer is required", http.StatusBadRequest)
+		return
+	}
+	approved := req.Approved == nil || *req.Approved
+	switch err := s.orchestrator.AnswerExecution(context.Background(), ex, req.Answer, approved); {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]interface{}{"execution_id": execID, "state": StateExecuting})
+	case errors.Is(err, ErrStateConflict), errors.Is(err, ErrNotAnswerable):
+		writeJSONError(w, "Already answered or no longer waiting", http.StatusConflict)
+	case errors.Is(err, ErrAnswerExpired):
+		writeJSONError(w, "The question expired", http.StatusGone)
+	default:
+		log.Printf("answer %s: %v", execID, err)
+		writeJSONError(w, "Could not resume the execution: "+err.Error(), http.StatusInternalServerError)
+	}
 }
 
 func (s *Server) deliverAndComplete(w http.ResponseWriter, r *http.Request, ex *Execution) {
@@ -85,9 +128,9 @@ func (s *Server) deliverAndComplete(w http.ResponseWriter, r *http.Request, ex *
 
 	s.orchestrator.transition(ex, StateCompleted, "operator approved", nil)
 
-	containerName := "sb-" + ex.ID
+	containerName := s.orchestrator.containerNameFor(ex)
 	if ex.PoolPS == nil {
-		if err := preserveSession(context.Background(), ex, containerName, s.orchestrator.cfg.DataRoot); err != nil {
+		if err := s.orchestrator.manager.PreserveSession(context.Background(), ex, containerName, s.orchestrator.cfg.DataRoot); err != nil {
 			log.Printf("approve %s: preserve session: %v", ex.ID, err)
 		}
 	}
@@ -113,14 +156,8 @@ func (s *Server) handleApproveWithEdit(w http.ResponseWriter, r *http.Request, e
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("get execution %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateAwaitingApproval {
@@ -140,8 +177,8 @@ func (s *Server) handleApproveWithEdit(w http.ResponseWriter, r *http.Request, e
 	}
 
 	oc := NewOpenCodeClient(sb.Password)
-	containerName := "sb-" + ex.ID
-	containerAddr := fmt.Sprintf("%s:4096", containerName)
+	containerName := containerNameFrom(ex, sb)
+	containerAddr := agentAddr(s.manager, containerName)
 
 	if err := oc.RespondPermission(r.Context(), containerAddr, ex.SessionID, ex.PendingAction.PermissionID, "once"); err != nil {
 		log.Printf("approve-with-edit %s: respond permission: %v", execID, err)
@@ -179,14 +216,8 @@ func (s *Server) handleReject(w http.ResponseWriter, r *http.Request, execID str
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("get execution %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateAwaitingApproval {
@@ -198,8 +229,8 @@ func (s *Server) handleReject(w http.ResponseWriter, r *http.Request, execID str
 		sb, err := s.store.GetSandbox(ex.SandboxID)
 		if err == nil && sb != nil {
 			oc := NewOpenCodeClient(sb.Password)
-			containerName := "sb-" + ex.ID
-			containerAddr := fmt.Sprintf("%s:4096", containerName)
+			containerName := containerNameFrom(ex, sb)
+			containerAddr := agentAddr(s.manager, containerName)
 			oc.RespondPermission(r.Context(), containerAddr, ex.SessionID, ex.PendingAction.PermissionID, "reject")
 		}
 	}
@@ -219,14 +250,8 @@ func (s *Server) handleReinvestigate(w http.ResponseWriter, r *http.Request, exe
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("get execution %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateAwaitingApproval {
@@ -235,9 +260,9 @@ func (s *Server) handleReinvestigate(w http.ResponseWriter, r *http.Request, exe
 	}
 
 	s.orchestrator.transition(ex, StateQueued, "re-investigate", &Execution{
-		Attempt:    ex.Attempt + 1,
-		SandboxID:  "",
-		SessionID:  "",
+		Attempt:   ex.Attempt + 1,
+		SandboxID: "",
+		SessionID: "",
 	})
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -252,14 +277,8 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request, execID strin
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("stop %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateExecuting {
@@ -275,8 +294,8 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request, execID strin
 		sb, err := s.store.GetSandbox(ex.SandboxID)
 		if err == nil && sb != nil {
 			oc := NewOpenCodeClient(sb.Password)
-			containerName := "sb-" + ex.ID
-			containerAddr := fmt.Sprintf("%s:4096", containerName)
+			containerName := containerNameFrom(ex, sb)
+			containerAddr := agentAddr(s.manager, containerName)
 			if err := oc.DeleteSession(r.Context(), containerAddr, ex.SessionID); err != nil {
 				log.Printf("stop %s: delete session: %v", execID, err)
 			}
@@ -295,14 +314,11 @@ func (s *Server) handleSteer(w http.ResponseWriter, r *http.Request, execID stri
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("steer %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	if s.refuseWorkstreamAgent(w, ex) {
 		return
 	}
 	if ex.State != StateExecuting {
@@ -341,7 +357,7 @@ func (s *Server) handlePendingExecutions(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	execs, err := s.store.GetByState(StateAwaitingApproval, "")
+	execs, err := s.store.GetByStateFor(userFrom(r), StateAwaitingApproval, "")
 	if err != nil {
 		log.Printf("list pending: %v", err)
 		writeJSONError(w, "Internal error", http.StatusInternalServerError)
@@ -384,7 +400,7 @@ func (s *Server) handleDeadLetters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	execs, err := s.store.GetByState(StateDeadLetter, "")
+	execs, err := s.store.GetByStateFor(userFrom(r), StateDeadLetter, "")
 	if err != nil {
 		log.Printf("list dead letters: %v", err)
 		writeJSONError(w, "Internal error", http.StatusInternalServerError)
@@ -446,14 +462,8 @@ func (s *Server) handleRetryDeadLetter(w http.ResponseWriter, r *http.Request, e
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("retry dead letter %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateDeadLetter {
@@ -494,14 +504,8 @@ func (s *Server) handleReassignDeadLetter(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		log.Printf("reassign dead letter %s: %v", execID, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 	if ex.State != StateDeadLetter {

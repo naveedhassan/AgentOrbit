@@ -375,9 +375,9 @@ func transformEvent(raw OpenCodeSSEEvent, sessionID string) *ChatClientEvent {
 			return &ChatClientEvent{
 				Type: "tool_start",
 				Payload: map[string]interface{}{
-					"call_id":    extractNestedString(propsMap, "part", "callID"),
-					"tool_name":  toolName,
-					"tool_args":  string(inputRaw),
+					"call_id":   extractNestedString(propsMap, "part", "callID"),
+					"tool_name": toolName,
+					"tool_args": string(inputRaw),
 				},
 			}
 		}

@@ -3,7 +3,7 @@
   "name": "Quick E2E Test",
   "version": "1.0.0",
   "description": "Minimal agent for end-to-end testing: reads a param and writes a response file.",
-  "model": "openrouter/anthropic/claude-sonnet-4",
+  "model": "openrouter/deepseek/deepseek-v4-flash",
   "data_sources": [],
   "credentials": [],
   "sandbox_strategy": "per-execution",

@@ -71,22 +71,31 @@ func init() {
 }
 
 type Server struct {
+	heartbeat      time.Duration // SSE comment interval for workstream streams; 0 = default
 	cfg            *Config
 	store          *Store
 	orchestrator   *Orchestrator
 	templates      *TemplateRegistry
-	manager        *Manager
+	manager        ContainerRuntime
 	broker         *SSEBroker
 	mcpProxy       *MCPProxy
+	gitProxy       *GitProxy
 	llmProxy       *LLMProxy
 	redactEngine   *RedactionEngine
 	pool           *PoolManager
 	webhookHandler *WebhookHandler
 	chatRelay      *ChatRelay
+	workstreams    *WorkstreamManager
+	prPage         PRPageSource
+	prTracker      *PRTracker
+	hosts          *HostService
 	mux            *http.ServeMux
 }
 
-func NewServer(cfg *Config, store *Store, orch *Orchestrator, tmpls *TemplateRegistry, mgr *Manager, broker *SSEBroker, mcpProxy *MCPProxy, llmProxy *LLMProxy, redactEngine *RedactionEngine, pool *PoolManager, webhookHandler *WebhookHandler, chatRelay *ChatRelay) *Server {
+func NewServer(cfg *Config, store *Store, orch *Orchestrator, tmpls *TemplateRegistry, mgr ContainerRuntime, broker *SSEBroker, mcpProxy *MCPProxy, llmProxy *LLMProxy, redactEngine *RedactionEngine, pool *PoolManager, webhookHandler *WebhookHandler, chatRelay *ChatRelay) *Server {
+	if mgr == nil && orch != nil {
+		mgr = orch.manager
+	}
 	s := &Server{
 		cfg:            cfg,
 		store:          store,
@@ -100,22 +109,31 @@ func NewServer(cfg *Config, store *Store, orch *Orchestrator, tmpls *TemplateReg
 		pool:           pool,
 		webhookHandler: webhookHandler,
 		chatRelay:      chatRelay,
+		workstreams:    NewWorkstreamManager(store, cfg),
 		mux:            http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
 }
 
+// SetGitProxy enables /git-proxy/; call before the first request.
+func (s *Server) SetGitProxy(p *GitProxy) {
+	s.gitProxy = p
+	s.mux.Handle("/git-proxy/", p)
+}
+
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/login", s.handleLogin)
+	s.mux.HandleFunc("/logout", s.handleLogout)
+	s.mux.HandleFunc("/api/users", s.requireAuth(s.handleUsers))
 	s.mux.HandleFunc("/dashboard", s.requireAuth(s.handleDashboard))
 	s.mux.HandleFunc("/api/invoke", s.requireAuth(s.handleInvoke))
 	s.mux.HandleFunc("/api/executions/", s.requireAuth(s.handleExecutions))
 	s.mux.HandleFunc("/api/templates", s.requireAuth(s.handleListTemplates))
 	if s.mcpProxy != nil {
 		s.mux.Handle("/mcp-proxy/", s.mcpProxy)
-		s.mux.HandleFunc("/api/credentials", s.requireAuth(s.handleCredentials))
-		s.mux.HandleFunc("/api/credentials/", s.requireAuth(s.handleCredentials))
+		s.mux.HandleFunc("/api/credentials", s.requireAdmin(s.handleCredentials))
+		s.mux.HandleFunc("/api/credentials/", s.requireAdmin(s.handleCredentials))
 	}
 
 	if s.llmProxy != nil {
@@ -124,8 +142,8 @@ func (s *Server) registerRoutes() {
 
 	s.mux.Handle("/hooks/", s.webhookHandler)
 
-	s.mux.HandleFunc("/api/triggers", s.requireAuth(s.handleTriggers))
-	s.mux.HandleFunc("/api/triggers/", s.requireAuth(s.handleTriggers))
+	s.mux.HandleFunc("/api/triggers", s.requireAdmin(s.handleTriggers))
+	s.mux.HandleFunc("/api/triggers/", s.requireAdmin(s.handleTriggers))
 
 	s.mux.HandleFunc("/api/sessions/explore", s.requireAuth(s.handleExploreSession))
 	s.mux.HandleFunc("/api/sessions/assist", s.requireAuth(s.handleAssistSession))
@@ -134,7 +152,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/sandboxes/", s.requireAuth(s.handleSandboxes))
 	s.mux.HandleFunc("/api/sandbox/", s.requireAuth(s.handleSandboxArtifacts))
 
-	s.mux.HandleFunc("/api/metrics", s.requireAuth(s.handleMetrics))
+	s.mux.HandleFunc("/api/metrics", s.requireAdmin(s.handleMetrics))
 	s.mux.HandleFunc("/api/templates/", s.requireAuth(s.handleTemplates))
 
 	s.mux.HandleFunc("/api/executions/dead-letters", s.requireAuth(s.handleDeadLetters))
@@ -154,6 +172,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/chat", s.requireAuth(s.handleChatPage))
 	s.mux.HandleFunc("/chat/", s.requireAuth(s.handleChatPageByID))
 	s.mux.HandleFunc("/static/", s.handleStaticFiles)
+
+	s.registerWorkstreamRoutes()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -163,6 +183,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// of the Host header (sandboxes call http://orchestrator:8080/...).
 	if strings.HasPrefix(r.URL.Path, "/mcp-proxy/") ||
 		strings.HasPrefix(r.URL.Path, "/llm-proxy/") ||
+		strings.HasPrefix(r.URL.Path, "/git-proxy/") ||
 		strings.HasPrefix(r.URL.Path, "/hooks/") {
 		s.mux.ServeHTTP(w, r)
 		return
@@ -186,43 +207,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.NotFound(w, r)
-}
-
-func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case "GET":
-		s.renderTemplate(w, "login", nil)
-	case "POST":
-		if err := r.ParseForm(); err != nil {
-			http.Error(w, "Bad request", http.StatusBadRequest)
-			return
-		}
-		if r.FormValue("password") != s.cfg.SharedPassword {
-			http.Error(w, "Invalid password", http.StatusUnauthorized)
-			return
-		}
-
-		userID := uuid.New().String()
-		sessionToken := uuid.New().String()
-		if err := s.store.CreateUser(userID, sessionToken); err != nil {
-			log.Printf("create user: %v", err)
-			http.Error(w, "Internal error", http.StatusInternalServerError)
-			return
-		}
-
-		http.SetCookie(w, &http.Cookie{
-			Name:     "session_token",
-			Value:    sessionToken,
-			Path:     "/",
-			HttpOnly: true,
-			Secure:   s.cfg.Scheme == "https",
-			SameSite: http.SameSiteLaxMode,
-			MaxAge:   86400 * 30,
-		})
-		http.Redirect(w, r, "/dashboard", http.StatusFound)
-	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-	}
 }
 
 type invokeRequest struct {
@@ -264,6 +248,7 @@ func (s *Server) handleInvoke(w http.ResponseWriter, r *http.Request) {
 
 	ex := &Execution{
 		ID:            uuid.New().String(),
+		UserID:        userFrom(r).ID,
 		EventID:       eventID,
 		TriggerType:   "api",
 		TriggerSource: req.TriggerSource,
@@ -278,7 +263,7 @@ func (s *Server) handleInvoke(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.orchestrator.SubmitExecution(ex); err != nil {
 		if err == ErrDuplicateEventID {
-			existing, _ := s.store.GetByState(StateReceived, "event_id = ?", eventID)
+			existing, _ := s.store.GetByState(StateReceived, "event_id = ? AND user_id = ?", eventID, userFrom(r).ID)
 			if len(existing) > 0 {
 				writeJSON(w, http.StatusOK, map[string]interface{}{
 					"execution_id": existing[0].ID,
@@ -358,6 +343,9 @@ func (s *Server) handleExecutions(w http.ResponseWriter, r *http.Request) {
 		case "approve":
 			s.handleApprove(w, r, id)
 			return
+		case "answer":
+			s.handleAnswer(w, r, id)
+			return
 		case "approve-with-edit":
 			s.handleApproveWithEdit(w, r, id)
 			return
@@ -399,14 +387,8 @@ func (s *Server) handleExecutions(w http.ResponseWriter, r *http.Request) {
 	}
 	id := parts[2]
 
-	ex, err := s.store.GetExecution(id)
-	if err != nil {
-		log.Printf("get execution %s: %v", id, err)
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, id)
+	if !ok {
 		return
 	}
 
@@ -433,7 +415,7 @@ func (s *Server) handleExecutions(w http.ResponseWriter, r *http.Request) {
 			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 			defer cancel()
 			oc := NewOpenCodeClient(sb.Password)
-			si, err := oc.GetSession(ctx, sb.ContainerID+":4096", ex.SessionID)
+			si, err := oc.GetSession(ctx, agentAddr(s.manager, sb.ContainerID), ex.SessionID)
 			if err == nil {
 				sessionDirectory = si.Directory
 			}
@@ -493,12 +475,12 @@ func (s *Server) handleTemplateDetail(w http.ResponseWriter, r *http.Request, te
 	}
 
 	pendingCount := 0
-	if pending, err := s.store.GetByState(StateAwaitingApproval, "template_id = ?", templateID); err == nil {
+	if pending, err := s.store.GetByStateFor(userFrom(r), StateAwaitingApproval, "template_id = ?", templateID); err == nil {
 		pendingCount = len(pending)
 	}
 
 	deadLetterCount := 0
-	if dl, err := s.store.GetByState(StateDeadLetter, "template_id = ?", templateID); err == nil {
+	if dl, err := s.store.GetByStateFor(userFrom(r), StateDeadLetter, "template_id = ?", templateID); err == nil {
 		deadLetterCount = len(dl)
 	}
 
@@ -527,11 +509,11 @@ func (s *Server) handleTemplateDetail(w http.ResponseWriter, r *http.Request, te
 	var triggerList []map[string]interface{}
 	for _, t := range triggers {
 		triggerList = append(triggerList, map[string]interface{}{
-			"id":         t.ID,
-			"source":     t.Source,
+			"id":           t.ID,
+			"source":       t.Source,
 			"event_filter": t.EventFilter,
-			"cron_expr":  t.CronExpr,
-			"enabled":    t.Enabled,
+			"cron_expr":    t.CronExpr,
+			"enabled":      t.Enabled,
 		})
 	}
 	if triggerList == nil {
@@ -547,14 +529,14 @@ func (s *Server) handleTemplateDetail(w http.ResponseWriter, r *http.Request, te
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"template":        tmpl,
+		"template": tmpl,
 		"execution_counts": map[string]int{
 			"pending":     pendingCount,
 			"dead_letter": deadLetterCount,
 		},
 		"credentials": credentialInfo,
-		"triggers":   triggerList,
-		"pool":       poolInfo,
+		"triggers":    triggerList,
+		"pool":        poolInfo,
 	})
 }
 
@@ -594,7 +576,7 @@ func (s *Server) handleSandboxes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeadLetterPage(w http.ResponseWriter, r *http.Request) {
-	execs, err := s.store.GetByState(StateDeadLetter, "")
+	execs, err := s.store.GetByStateFor(userFrom(r), StateDeadLetter, "")
 	if err != nil {
 		log.Printf("dead letter page: %v", err)
 		execs = nil
@@ -643,11 +625,11 @@ func (s *Server) handleTemplateDetailPage(w http.ResponseWriter, r *http.Request
 	}
 
 	pendingCount := 0
-	if pending, err := s.store.GetByState(StateAwaitingApproval, "template_id = ?", templateID); err == nil {
+	if pending, err := s.store.GetByStateFor(userFrom(r), StateAwaitingApproval, "template_id = ?", templateID); err == nil {
 		pendingCount = len(pending)
 	}
 	deadLetterCount := 0
-	if dl, err := s.store.GetByState(StateDeadLetter, "template_id = ?", templateID); err == nil {
+	if dl, err := s.store.GetByStateFor(userFrom(r), StateDeadLetter, "template_id = ?", templateID); err == nil {
 		deadLetterCount = len(dl)
 	}
 
@@ -667,7 +649,7 @@ func (s *Server) handleTemplateDetailPage(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleSandboxPage(w http.ResponseWriter, r *http.Request) {
-	sandboxes, err := s.store.ListSandboxes()
+	sandboxes, err := s.store.ListSandboxes(userFrom(r))
 	if err != nil {
 		log.Printf("sandbox page: %v", err)
 		sandboxes = nil
@@ -705,12 +687,14 @@ func (s *Server) handleSandboxPage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("sandbox page: docker list: %v", err)
 	}
+	isAdmin := userFrom(r) != nil && userFrom(r).IsAdmin
 	for _, dc := range dockerContainers {
 		if info, ok := tracked[dc.Name]; ok {
 			// Update DB-tracked entry with real Docker status.
 			info.Status = dc.Status
-		} else {
+		} else if isAdmin {
 			// Container exists in Docker but not in DB (e.g. sc- restore containers).
+			// Untracked containers have no owner, so only admins see them.
 			sbList = append(sbList, &sbInfo{
 				ID:      dc.Name,
 				Name:    dc.Name,
@@ -723,7 +707,7 @@ func (s *Server) handleSandboxPage(w http.ResponseWriter, r *http.Request) {
 	// Convert to value slice for template.
 	type sbVal struct {
 		ID, Name, Subdomain, TemplateID, Status, LastActive string
-		Tracked                                              bool
+		Tracked                                             bool
 	}
 	var vals []sbVal
 	for _, v := range sbList {
@@ -744,7 +728,7 @@ func (s *Server) handleSandboxPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReviewQueuePage(w http.ResponseWriter, r *http.Request) {
-	execs, err := s.store.GetByState(StateAwaitingApproval, "")
+	execs, err := s.store.GetByStateFor(userFrom(r), StateAwaitingApproval, "")
 	if err != nil {
 		log.Printf("review queue page: %v", err)
 		execs = nil
@@ -772,7 +756,7 @@ func (s *Server) handleReviewQueuePage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	execs, err := s.store.ListExecutions(50)
+	execs, err := s.store.ListExecutions(userFrom(r), 50)
 	if err != nil {
 		log.Printf("list executions: %v", err)
 		execs = nil
@@ -818,7 +802,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pendingCount := 0
-	if pending, err := s.store.GetByState(StateAwaitingApproval, ""); err == nil {
+	if pending, err := s.store.GetByStateFor(userFrom(r), StateAwaitingApproval, ""); err == nil {
 		pendingCount = len(pending)
 	}
 
@@ -843,7 +827,7 @@ func (s *Server) handleSandboxProxy(w http.ResponseWriter, r *http.Request, subd
 
 	s.store.UpdateSandboxLastActive(sb.ID)
 
-	targetURL, _ := url.Parse(fmt.Sprintf("http://%s:4096", sb.ContainerID))
+	targetURL, _ := url.Parse("http://" + agentAddr(s.manager, sb.ContainerID))
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)
@@ -889,31 +873,6 @@ func (s *Server) handleSandboxProxy(w http.ResponseWriter, r *http.Request, subd
 	proxy.ServeHTTP(w, r)
 }
 
-func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		cookie, err := r.Cookie("session_token")
-		if err != nil {
-			if strings.HasPrefix(r.URL.Path, "/api/") {
-				writeJSONError(w, "Unauthorized", http.StatusUnauthorized)
-				return
-			}
-			http.Redirect(w, r, "/login", http.StatusFound)
-			return
-		}
-		user, err := s.store.GetUserBySession(cookie.Value)
-		if err != nil || user == nil {
-			if strings.HasPrefix(r.URL.Path, "/api/") {
-				writeJSONError(w, "Unauthorized", http.StatusUnauthorized)
-				return
-			}
-			http.Redirect(w, r, "/login", http.StatusFound)
-			return
-		}
-		ctx := context.WithValue(r.Context(), "user", user)
-		next(w, r.WithContext(ctx))
-	}
-}
-
 func (s *Server) renderTemplate(w http.ResponseWriter, name string, data interface{}) {
 	var buf bytes.Buffer
 	if err := tpls.ExecuteTemplate(&buf, name, data); err != nil {
@@ -946,19 +905,14 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, executionI
 		return
 	}
 
+	ex, ok := s.loadExecution(w, r, executionID)
+	if !ok {
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-
-	ex, err := s.store.GetExecution(executionID)
-	if err != nil {
-		http.Error(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
-		return
-	}
 
 	ch := s.broker.Subscribe(executionID)
 	defer s.broker.Unsubscribe(executionID, ch)
@@ -1080,22 +1034,7 @@ func (s *Server) handleChatPage(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	var recentExecs []map[string]interface{}
-	execs, err := s.store.ListExecutions(20)
-	if err == nil {
-		for _, ex := range execs {
-			recentExecs = append(recentExecs, map[string]interface{}{
-				"ID":         ex.ID,
-				"TemplateID": ex.TemplateID,
-				"State":      ex.State,
-				"CreatedAt":  ex.CreatedAt.Format(time.RFC3339),
-				"UpdatedAt":  ex.UpdatedAt.Format(time.RFC3339),
-			})
-		}
-	}
-	if recentExecs == nil {
-		recentExecs = []map[string]interface{}{}
-	}
+	recentExecs := s.chatRecentExecutions(r)
 
 	templatesJSON, _ := json.Marshal(templates)
 	recentExecsJSON, _ := json.Marshal(recentExecs)
@@ -1117,7 +1056,7 @@ func (s *Server) handleChatPageByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ex, err := s.store.GetExecution(execID)
-	if err != nil || ex == nil {
+	if err != nil || ex == nil || !userFrom(r).CanAccess(ex.UserID) {
 		http.NotFound(w, r)
 		return
 	}
@@ -1139,35 +1078,50 @@ func (s *Server) handleChatPageByID(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	var recentExecs []map[string]interface{}
-	execs, err := s.store.ListExecutions(20)
-	if err == nil {
-		for _, ex2 := range execs {
-			recentExecs = append(recentExecs, map[string]interface{}{
-				"ID":         ex2.ID,
-				"TemplateID": ex2.TemplateID,
-				"State":      ex2.State,
-				"CreatedAt":  ex2.CreatedAt.Format(time.RFC3339),
-				"UpdatedAt":  ex2.UpdatedAt.Format(time.RFC3339),
-			})
-		}
-	}
-	if recentExecs == nil {
-		recentExecs = []map[string]interface{}{}
-	}
+	recentExecs := s.chatRecentExecutions(r)
 
 	sandboxAlive, _, _ := s.getContainerStatus(ex)
-	mode := determineMode(ex, sandboxAlive)
+	mode := s.chatMode(ex, sandboxAlive)
 
 	templatesJSON, _ := json.Marshal(templates)
 	recentExecsJSON, _ := json.Marshal(recentExecs)
 
+	var workstream interface{}
+	if info, ok := s.store.ExecutionWorkstreamInfo(execID); ok {
+		workstream = map[string]string{"ID": info.WorkstreamID, "Title": info.Title}
+	}
+
 	s.renderTemplate(w, "chat", map[string]interface{}{
 		"ExecutionID":      execID,
+		"Workstream":       workstream,
 		"Templates":        template.JS(templatesJSON),
 		"RecentExecutions": template.JS(recentExecsJSON),
 		"InitialMode":      mode,
 	})
+}
+
+// chatRecentExecutions builds the chat sidebar list. Executions that belong
+// to a workstream are named after it, so a bare "worker" says which one.
+func (s *Server) chatRecentExecutions(r *http.Request) []map[string]interface{} {
+	out := []map[string]interface{}{}
+	execs, err := s.store.ListExecutions(userFrom(r), 20)
+	if err != nil {
+		return out
+	}
+	for _, ex := range execs {
+		item := map[string]interface{}{
+			"ID":         ex.ID,
+			"TemplateID": ex.TemplateID,
+			"State":      ex.State,
+			"CreatedAt":  ex.CreatedAt.Format(time.RFC3339),
+			"UpdatedAt":  ex.UpdatedAt.Format(time.RFC3339),
+		}
+		if info, ok := s.store.ExecutionWorkstreamInfo(ex.ID); ok {
+			item["Name"] = info.Label()
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 func formatTimePtr(t *time.Time) string {

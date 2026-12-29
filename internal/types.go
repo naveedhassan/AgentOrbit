@@ -36,9 +36,10 @@ func (s ExecutionState) IsTerminal() bool {
 }
 
 type User struct {
-	ID           string    `json:"id"`
-	SessionToken string    `json:"session_token"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID        string    `json:"id"`
+	Username  string    `json:"username"`
+	IsAdmin   bool      `json:"is_admin"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type Sandbox struct {
@@ -56,6 +57,7 @@ type Sandbox struct {
 
 type Execution struct {
 	ID             string          `json:"id"`
+	UserID         string          `json:"user_id,omitempty"`
 	EventID        string          `json:"event_id"`
 	TriggerType    string          `json:"trigger_type"`
 	TriggerSource  string          `json:"trigger_source"`
@@ -84,39 +86,47 @@ type Execution struct {
 	Priority       string          `json:"priority,omitempty"`
 	SessionPath    string          `json:"session_path,omitempty"`
 	Conversation   json.RawMessage `json:"conversation,omitempty"`
+	AgentConfig    *AgentConfig    `json:"-"` // set only when submitting; stored in executions.agent_config
 	Template       *AgentTemplate  `json:"-"` // runtime-only, not persisted
 	PoolPS         *PoolSandbox    `json:"-"` // runtime-only, not persisted
 }
 
 type StateTransition struct {
-	ID          int64           `json:"id"`
-	ExecutionID string          `json:"execution_id"`
-	FromState   ExecutionState  `json:"from_state"`
-	ToState     ExecutionState  `json:"to_state"`
-	Reason      string          `json:"reason"`
-	Timestamp   time.Time       `json:"timestamp"`
+	ID          int64          `json:"id"`
+	ExecutionID string         `json:"execution_id"`
+	FromState   ExecutionState `json:"from_state"`
+	ToState     ExecutionState `json:"to_state"`
+	Reason      string         `json:"reason"`
+	Timestamp   time.Time      `json:"timestamp"`
 }
 
 type PendingAction struct {
-	Tool          string          `json:"tool"`
-	Args          json.RawMessage `json:"args"`
-	AgentDraft    string          `json:"agent_draft"`
-	GatedAt       time.Time       `json:"gated_at"`
-	ExpiresAt     time.Time       `json:"expires_at"`
-	PermissionID  string          `json:"permission_id,omitempty"`
-	Title         string          `json:"title,omitempty"`
+	Tool         string          `json:"tool"`
+	Args         json.RawMessage `json:"args"`
+	AgentDraft   string          `json:"agent_draft"`
+	GatedAt      time.Time       `json:"gated_at"`
+	ExpiresAt    time.Time       `json:"expires_at"`
+	PermissionID string          `json:"permission_id,omitempty"`
+	Title        string          `json:"title,omitempty"`
+	// Kind is PendingKindQuestion for an ask_user question; empty for tool
+	// gates and confidence reviews.
+	Kind     string `json:"kind,omitempty"`
+	Question string `json:"question,omitempty"`
 }
 
+// PendingKindQuestion marks a PendingAction created by the ask_user tool.
+const PendingKindQuestion = "question"
+
 type TriggerConfig struct {
-	Source           string            `json:"source"`
-	EventFilter      []string          `json:"event_filter,omitempty"`
-	ParamExtractors  map[string]string `json:"param_extractors,omitempty"`
+	Source          string            `json:"source"`
+	EventFilter     []string          `json:"event_filter,omitempty"`
+	ParamExtractors map[string]string `json:"param_extractors,omitempty"`
 }
 
 type DeliveryConfig struct {
-	Adapter         string            `json:"adapter"`
-	WebhookURL      string            `json:"webhook_url,omitempty"`
-	WebhookHeaders  map[string]string `json:"webhook_headers,omitempty"`
+	Adapter        string            `json:"adapter"`
+	WebhookURL     string            `json:"webhook_url,omitempty"`
+	WebhookHeaders map[string]string `json:"webhook_headers,omitempty"`
 }
 
 type ConfidenceConfig struct {
@@ -177,17 +187,17 @@ type GateAction struct {
 }
 
 type AgentTemplate struct {
-	ID          string          `json:"id"`
-	Name        string          `json:"name"`
-	Version     string          `json:"version"`
-	Description string          `json:"description"`
-	Model       string          `json:"model"`
-	DataSources []string        `json:"data_sources"`
-	Credentials []string        `json:"credentials"`
-	Strategy    string          `json:"sandbox_strategy"`
-	Retention   string          `json:"artifact_retention"`
-	Params      json.RawMessage `json:"params,omitempty"`
-	Examples    []string        `json:"examples,omitempty"`
+	ID                     string            `json:"id"`
+	Name                   string            `json:"name"`
+	Version                string            `json:"version"`
+	Description            string            `json:"description"`
+	Model                  string            `json:"model"`
+	DataSources            []string          `json:"data_sources"`
+	Credentials            []string          `json:"credentials"`
+	Strategy               string            `json:"sandbox_strategy"`
+	Retention              string            `json:"artifact_retention"`
+	Params                 json.RawMessage   `json:"params,omitempty"`
+	Examples               []string          `json:"examples,omitempty"`
 	Path                   string            `json:"-"`
 	Triggers               []TriggerConfig   `json:"triggers,omitempty"`
 	PoolSize               int               `json:"pool_size,omitempty"`
@@ -199,7 +209,10 @@ type AgentTemplate struct {
 	CronParams             json.RawMessage   `json:"cron_params,omitempty"`
 	LLMConfig              *LLMConfig        `json:"llm,omitempty"`
 	DefaultPrompt          string            `json:"default_prompt,omitempty"`
-	Deleted                bool              `json:"-"` // runtime-only, not persisted
+	EgressAllow            []string          `json:"egress_allow,omitempty"`
+	ActivityTimeout        string            `json:"activity_timeout,omitempty"` // e.g. "30m"; overrides the role default
+	CeilingTimeout         string            `json:"ceiling_timeout,omitempty"`  // e.g. "4h"; wall-clock limit
+	Deleted                bool              `json:"-"`                          // runtime-only, not persisted
 }
 
 func now() time.Time {

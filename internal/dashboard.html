@@ -89,7 +89,7 @@ button { padding: 8px 16px; border: none; border-radius: var(--radius-sm); font-
 </nav>
 <main>
   <div>
-    <div class="card">
+    <div class="card" id="executions-card">
       <h2>Executions</h2>
       {{if .Executions}}
       <table>
@@ -252,6 +252,28 @@ function closeDetail() {
 }
 
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDetail(); });
+
+// Keep the executions list live: re-read the page every few seconds and swap in
+// the list only when it changed, so the invoke form and open dialogs stay as they are.
+(function followExecutions() {
+  const card = document.getElementById('executions-card');
+  if (!card) return;
+  let busy = false;
+  async function refresh() {
+    if (busy || document.hidden) return;
+    busy = true;
+    try {
+      const res = await fetch(window.location.pathname, { credentials: 'same-origin', headers: { 'Accept': 'text/html' } });
+      if (!res.ok) return;
+      const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+      const fresh = doc.getElementById('executions-card');
+      if (fresh && fresh.innerHTML !== card.innerHTML) card.innerHTML = fresh.innerHTML;
+    } catch (e) { /* offline or restarting: try again next tick */ }
+    finally { busy = false; }
+  }
+  setInterval(refresh, 4000);
+  document.addEventListener('visibilitychange', refresh);
+})();
 
 document.getElementById('invoke-form').addEventListener('submit', async (e) => {
   e.preventDefault();

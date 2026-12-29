@@ -5,3 +5,6 @@ internal/store_test.db
 *.db-shm
 *.db-wal
 .DS_Store
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep

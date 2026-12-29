@@ -2,9 +2,12 @@ package internal
 
 import (
 	"database/sql"
+	"encoding/base64"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -16,6 +19,16 @@ func (s *Store) CreateSandbox(sb *Sandbox) error {
 	containerIP := sb.ContainerIP
 	if containerIP == "" {
 		containerIP = ""
+	}
+	// A continuation reuses the sc-<execution> container name and subdomain, so
+	// an earlier row for the same container is stale. Retire it (freeing the
+	// unique subdomain and its IP) instead of failing the insert.
+	if _, err := s.db.Exec(
+		`UPDATE sandboxes SET status = 'stopped', container_ip = '', subdomain = subdomain || '~' || id
+		 WHERE (subdomain = ? OR (container_id = ? AND container_id != '')) AND id != ?`,
+		sb.Subdomain, sb.ContainerID, sb.ID,
+	); err != nil {
+		return err
 	}
 	_, err := s.db.Exec(
 		`INSERT INTO sandboxes (id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at)
@@ -83,7 +96,13 @@ func (s *Store) listSandboxRows(rows *sql.Rows, err error) ([]*Sandbox, error) {
 	return result, rows.Err()
 }
 
+// UpdateSandboxStatus sets a sandbox's status. Stopping it also clears its
+// address, which Docker may give to another container.
 func (s *Store) UpdateSandboxStatus(id, status string) error {
+	if status == "stopped" {
+		_, err := s.db.Exec(`UPDATE sandboxes SET status = ?, container_ip = '' WHERE id = ?`, status, id)
+		return err
+	}
 	_, err := s.db.Exec(`UPDATE sandboxes SET status = ? WHERE id = ?`, status, id)
 	return err
 }
@@ -102,7 +121,14 @@ func (s *Store) ListIdleSandboxes(timeout time.Duration) ([]*Sandbox, error) {
 		 FROM sandboxes s
 		 LEFT JOIN executions e ON e.sandbox_id = s.id
 		     AND e.state NOT IN ('completed', 'failed', 'rejected', 'dead_letter')
-		 WHERE s.last_active < ? AND s.status IN ('running', 'idle') AND e.id IS NULL`, cutoff,
+		 WHERE s.last_active < ? AND s.status IN ('running', 'idle') AND e.id IS NULL
+		   -- A resumed turn runs in a restore container (sc-<exec>) that no
+		   -- execution row points at; it is in use while its execution is.
+		   AND NOT EXISTS (
+		       SELECT 1 FROM executions r
+		       WHERE r.state NOT IN ('completed', 'failed', 'rejected', 'dead_letter')
+		         AND s.container_id IN ('sb-' || r.id, 'sc-' || r.id)
+		   )`, cutoff,
 	)
 	return s.listSandboxRows(rows, err)
 }
@@ -112,25 +138,119 @@ func (s *Store) DeleteSandbox(id string) error {
 	return err
 }
 
-func (s *Store) ListSandboxes() ([]*Sandbox, error) {
+// ListSandboxes returns the sandboxes visible to u (all when u is nil).
+func (s *Store) ListSandboxes(u *User) ([]*Sandbox, error) {
+	where, args := ownerClause(u, "user_id")
 	rows, err := s.db.Query(
 		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at
-		 FROM sandboxes ORDER BY created_at DESC`,
+		 FROM sandboxes WHERE `+where+` ORDER BY created_at DESC`, args...,
 	)
 	return s.listSandboxRows(rows, err)
 }
 
+// GetSandboxByContainerIP returns the running sandbox with this address, or
+// nil. A stopped, paused or pooled row never matches: Docker reuses addresses,
+// and a request from another container that now holds a stale row's address
+// must not act as that sandbox (its workstream, git proxy and tokens).
 func (s *Store) GetSandboxByContainerIP(ip string) (*Sandbox, error) {
+	if ip == "" {
+		return nil, nil
+	}
 	return scanSandbox(s.db.QueryRow(
 		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at
-		 FROM sandboxes WHERE container_ip = ?`, ip,
+		 FROM sandboxes WHERE container_ip = ? AND status = 'running'
+		 ORDER BY created_at DESC LIMIT 1`, ip,
 	))
 }
 
-func (s *Store) ResolveSandboxFromRequest(r *http.Request) (*Sandbox, error) {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+// SetIdentifier wires the runtime's Identify (ContainerRuntime.Identify) as how
+// proxies map a request to its sandbox. Unset, the store falls back to the
+// source-IP lookup, which is what the Docker runtime does.
+func (s *Store) SetIdentifier(f func(remoteAddr, token string) (SandboxRef, bool)) {
+	s.identify = f
+}
+
+// IdentifySandbox resolves the sandbox a request's remote address belongs to
+// (nil, nil when none does). It carries no token; see IdentifyRequest.
+func (s *Store) IdentifySandbox(remoteAddr string) (*Sandbox, error) {
+	return s.identifySandbox(remoteAddr, "")
+}
+
+func (s *Store) identifySandbox(remoteAddr, token string) (*Sandbox, error) {
+	if s.identify != nil {
+		ref, ok := s.identify(remoteAddr, token)
+		if !ok {
+			return nil, nil
+		}
+		return s.GetSandbox(ref.ID)
+	}
+	if token != "" {
+		return nil, nil
+	}
+	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		return nil, fmt.Errorf("extract remote addr: %w", err)
 	}
 	return s.GetSandboxByContainerIP(host)
+}
+
+// RequestIdentityToken reads the sandbox identity token of a request: the
+// X-Sandbox-Token header, or the password of Proxy-Authorization: Basic (how an
+// HTTP proxy URL with credentials presents it). Empty when there is none.
+func RequestIdentityToken(r *http.Request) string {
+	if t := strings.TrimSpace(r.Header.Get(IdentityTokenHeader)); t != "" {
+		return t
+	}
+	if h := r.Header.Get("Proxy-Authorization"); strings.HasPrefix(h, "Basic ") {
+		if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(h[len("Basic "):])); err == nil {
+			if _, pw, ok := strings.Cut(string(raw), ":"); ok {
+				return pw
+			}
+		}
+	}
+	return ""
+}
+
+// IdentifyRequest resolves the sandbox behind a request, by its identity token
+// when it carries one and by source address otherwise.
+func (s *Store) IdentifyRequest(r *http.Request) (*Sandbox, error) {
+	return s.identifySandbox(r.RemoteAddr, RequestIdentityToken(r))
+}
+
+func (s *Store) ResolveSandboxFromRequest(r *http.Request) (*Sandbox, error) {
+	return s.IdentifyRequest(r)
+}
+
+// proxySandbox resolves the sandbox a proxy request came from. When it cannot,
+// it returns the status and message to answer with: 401 for a caller that is
+// not a running sandbox (a stale or foreign address), 500 when the lookup itself
+// failed, instead of a 502 that reads like an upstream outage.
+func (s *Store) proxySandbox(r *http.Request) (sb *Sandbox, status int, msg string) {
+	sb, err := s.ResolveSandboxFromRequest(r)
+	if err != nil {
+		log.Printf("proxy: resolve sandbox for %s: %v", r.RemoteAddr, err)
+		return nil, http.StatusInternalServerError, "sandbox lookup failed"
+	}
+	if sb == nil {
+		log.Printf("proxy: no sandbox owns %s", r.RemoteAddr)
+		return nil, http.StatusUnauthorized, "unknown sandbox: this request did not come from a running sandbox"
+	}
+	return sb, 0, ""
+}
+
+// UserCanAccessSandbox allows the owner, and for ownerless sandboxes (pool
+// containers) any user who has an execution on that sandbox, or an admin.
+func (s *Store) UserCanAccessSandbox(u *User, sb *Sandbox) bool {
+	if u == nil || sb == nil {
+		return false
+	}
+	if sb.UserID != "" {
+		return sb.UserID == u.ID
+	}
+	if u.IsAdmin {
+		return true
+	}
+	var n int
+	s.db.QueryRow(`SELECT COUNT(*) FROM executions WHERE sandbox_id = ? AND user_id = ?`, sb.ID, u.ID).Scan(&n)
+	return n > 0
 }

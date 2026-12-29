@@ -1,4 +1,4 @@
-.PHONY: build run test clean sandbox-image up down deploy restart-recover logs seed-credential seed-context7
+.PHONY: build run test web-test clean sandbox-image up down deploy restart-recover logs seed-credential
 
 build:
 	go build -o bin/orchestrator ./cmd/orchestrator
@@ -11,6 +11,9 @@ run: build
 
 test:
 	go test ./... -v
+
+web-test:
+	cd web && npm test
 
 clean:
 	rm -rf bin/
@@ -46,9 +49,3 @@ seed-credential:
 	GOOS=linux GOARCH=amd64 go build -o /tmp/seed-credential ./cmd/seed-credential
 	docker cp /tmp/seed-credential agentorbit-orchestrator-1:/tmp/seed-credential
 	docker compose exec orchestrator sh -c "CREDENTIAL_MASTER_KEY=$${CREDENTIAL_MASTER_KEY} DB_PATH=/data/orchestrator.db /tmp/seed-credential $(ARGS)"
-
-# Seed the Context7 MCP credential for the library-docs template.
-seed-context7:
-	GOOS=linux GOARCH=amd64 go build -o /tmp/seed-credential ./cmd/seed-credential
-	docker cp /tmp/seed-credential agentorbit-orchestrator-1:/tmp/seed-credential
-	docker compose exec orchestrator sh -c "CREDENTIAL_MASTER_KEY=$${CREDENTIAL_MASTER_KEY} DB_PATH=/data/orchestrator.db /tmp/seed-credential -service context7 -auth-type None -base-url https://mcp.context7.com/mcp -templates library-docs"

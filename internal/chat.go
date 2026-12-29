@@ -2,7 +2,6 @@ package internal
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -55,7 +54,7 @@ func (s *Server) getContainerStatus(ex *Execution) (alive bool, addr string, pas
 	containerName := "sb-" + ex.ID
 	alive = s.manager.IsRunning(containerName)
 	if alive {
-		addr = fmt.Sprintf("%s:4096", containerName)
+		addr = agentAddr(s.manager, containerName)
 		if ex.SandboxID != "" {
 			sb, _ := s.store.GetSandbox(ex.SandboxID)
 			if sb != nil {
@@ -81,24 +80,42 @@ func determineMode(ex *Execution, sandboxAlive bool) string {
 	return "view"
 }
 
+// refuseWorkstreamAgent answers 409 and returns true when ex belongs to a
+// workstream. Those agents are driven by the workstream (the lead wakes and
+// resumes them); a person messaging one directly would bypass the lead or run
+// a second turn beside it. Answering questions and approving gates, which the
+// workstream page offers, are separate routes and stay open.
+func (s *Server) refuseWorkstreamAgent(w http.ResponseWriter, ex *Execution) bool {
+	if s.store.ExecutionWorkstreamID(ex.ID) == "" {
+		return false
+	}
+	writeJSONError(w, "this agent belongs to a workstream and is driven by it: answer its questions and approvals from the workstream page", http.StatusConflict)
+	return true
+}
+
+// chatMode is determineMode with the workstream rule applied: a workstream
+// agent's page is read-only, except that a pending gate can still be answered.
+func (s *Server) chatMode(ex *Execution, sandboxAlive bool) string {
+	mode := determineMode(ex, sandboxAlive)
+	if (mode == "steer" || mode == "continue") && s.store.ExecutionWorkstreamID(ex.ID) != "" {
+		return "view"
+	}
+	return mode
+}
+
 func (s *Server) handleChatHistory(w http.ResponseWriter, r *http.Request, execID string) {
 	if r.Method != "GET" {
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
-		return
-	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
 
 	sandboxAlive, _, _ := s.getContainerStatus(ex)
-	mode := determineMode(ex, sandboxAlive)
+	mode := s.chatMode(ex, sandboxAlive)
 	resp := buildChatResponse(ex, mode)
 
 	writeJSON(w, http.StatusOK, resp)
@@ -113,6 +130,10 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request, execID
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming not supported", http.StatusInternalServerError)
+		return
+	}
+
+	if _, ok := s.loadExecution(w, r, execID); !ok {
 		return
 	}
 
@@ -138,13 +159,11 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request, execID s
 		return
 	}
 
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	if s.refuseWorkstreamAgent(w, ex) {
 		return
 	}
 
@@ -162,7 +181,7 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request, execID s
 	close(relayReady) // relay is set up — unblock SendMessage goroutine
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"ok":      true,
+		"ok":       true,
 		"restored": true,
 	})
 }
@@ -172,13 +191,11 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request, execID st
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ex, err := s.store.GetExecution(execID)
-	if err != nil {
-		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+	ex, ok := s.loadExecution(w, r, execID)
+	if !ok {
 		return
 	}
-	if ex == nil {
-		writeJSONError(w, "Execution not found", http.StatusNotFound)
+	if s.refuseWorkstreamAgent(w, ex) {
 		return
 	}
 	if ex.SessionPath == "" {
@@ -257,7 +274,7 @@ func (s *Server) handleExecutionFile(w http.ResponseWriter, r *http.Request, exe
 		return
 	}
 	ex, err := s.store.GetExecution(execID)
-	if err != nil || ex == nil {
+	if err != nil || ex == nil || !userFrom(r).CanAccess(ex.UserID) {
 		http.NotFound(w, r)
 		return
 	}

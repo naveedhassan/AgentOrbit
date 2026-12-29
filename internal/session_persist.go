@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -23,22 +22,21 @@ func sessionBackupPath(dataRoot string, execID string) string {
 	return filepath.Join(dataRoot, "sessions", execID)
 }
 
-func checkpointAndCopy(ctx context.Context, containerName, dbPath string) error {
-	walCheck := exec.CommandContext(ctx, "docker", "exec", containerName, "sqlite3", dbPath, "PRAGMA wal_checkpoint(TRUNCATE);")
-	if out, err := walCheck.CombinedOutput(); err != nil {
+func checkpointAndCopy(ctx context.Context, rt ContainerRuntime, containerName, dbPath string) error {
+	if out, err := rt.Exec(ctx, containerName, []string{"sqlite3", dbPath, "PRAGMA wal_checkpoint(TRUNCATE);"}, ExecOpts{}); err != nil {
 		log.Printf("wal checkpoint (non-fatal): %s: %v", strings.TrimSpace(string(out)), err)
 	}
 	return nil
 }
 
-func preserveSession(ctx context.Context, ex *Execution, containerName string, dataRoot string) error {
+func preserveSession(ctx context.Context, rt ContainerRuntime, ex *Execution, containerName string, dataRoot string) error {
 	sessionDir := "/home/agent/.local/share/opencode"
 	dbPath := sessionDir + "/opencode.db"
 
 	pCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	if err := checkpointAndCopy(pCtx, containerName, dbPath); err != nil {
+	if err := checkpointAndCopy(pCtx, rt, containerName, dbPath); err != nil {
 		log.Printf("preserve session checkpoint: %v", err)
 	}
 
@@ -47,11 +45,8 @@ func preserveSession(ctx context.Context, ex *Execution, containerName string, d
 		return fmt.Errorf("mkdir session backup: %w", err)
 	}
 
-	cpCmd := exec.CommandContext(pCtx, "docker", "cp",
-		containerName+":"+sessionDir+"/.",
-		backupPath+"/")
-	if out, err := cpCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("docker cp session: %s: %w", strings.TrimSpace(string(out)), err)
+	if err := rt.CopyOut(pCtx, containerName, sessionDir+"/.", backupPath+"/"); err != nil {
+		return fmt.Errorf("copy session out: %w", err)
 	}
 
 	ex.SessionPath = backupPath
@@ -59,23 +54,18 @@ func preserveSession(ctx context.Context, ex *Execution, containerName string, d
 	return nil
 }
 
-func restoreSession(ctx context.Context, ex *Execution, containerName string, dataRoot string) error {
+func restoreSession(ctx context.Context, rt ContainerRuntime, ex *Execution, containerName string, dataRoot string) error {
 	sessionDir := "/home/agent/.local/share/opencode"
 	backupPath := ex.SessionPath
 	if backupPath == "" {
 		return fmt.Errorf("no session path for execution %s", ex.ID)
 	}
 
-	cpCmd := exec.CommandContext(ctx, "docker", "cp",
-		backupPath+"/.",
-		containerName+":"+sessionDir+"/")
-	if out, err := cpCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("docker cp session in: %s: %w", strings.TrimSpace(string(out)), err)
+	if err := rt.CopyIn(ctx, containerName, backupPath+"/.", sessionDir+"/"); err != nil {
+		return fmt.Errorf("copy session in: %w", err)
 	}
 
-	chownCmd := exec.CommandContext(ctx, "docker", "exec", "-u", "0", containerName,
-		"chown", "-R", "agent:agent", sessionDir)
-	if out, err := chownCmd.CombinedOutput(); err != nil {
+	if out, err := rt.Exec(ctx, containerName, []string{"chown", "-R", "agent:agent", sessionDir}, ExecOpts{User: "0"}); err != nil {
 		return fmt.Errorf("chown session: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 

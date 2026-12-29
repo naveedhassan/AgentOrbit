@@ -64,7 +64,7 @@ make up
 open http://localhost:9091
 ```
 
-Default login password: `dev` (set by `SHARED_PASSWORD` in `docker-compose.yml`).
+Default login: `admin` / `dev-password` (set by `ADMIN_USERNAME` and `ADMIN_PASSWORD` in `docker-compose.yml`). The admin account is created on first start; an admin adds other users with `POST /api/users` (`{"username", "password", "is_admin"}`).
 
 ---
 
@@ -76,7 +76,8 @@ All configuration is via environment variables. The `docker-compose.yml` covers 
 |---|---|---|
 | `OPENROUTER_API_KEY` | — | **Required.** OpenRouter API key. |
 | `CREDENTIAL_MASTER_KEY` | — | 64-char hex key for encrypting stored credentials. |
-| `SHARED_PASSWORD` | — | Password for the dashboard login. |
+| `ADMIN_USERNAME` | `admin` | Username of the first (admin) account, created on first start. |
+| `ADMIN_PASSWORD` | — | **Required.** Password for the first account (min 8 characters). `SHARED_PASSWORD` is accepted as a fallback. |
 | `BASE_DOMAIN` | `lvh.me` | Wildcard domain for sandbox reverse proxy subdomains. |
 | `SCHEME` | `http` | `http` or `https`. |
 | `EXTERNAL_PORT` | `9091` | External port (used in proxy URLs). |
@@ -85,6 +86,9 @@ All configuration is via environment variables. The `docker-compose.yml` covers 
 | `SANDBOX_IMAGE` | `af-sandbox:latest` | Docker image used for sandboxes. |
 | `DOCKER_NETWORK` | `af-network` | Docker bridge network for sandbox communication. |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | LLM provider base URL. |
+| `HOST_BIND_MOUNTS` | `false` | Host-run mode: when running the orchestrator outside compose, set `true` so sandboxes bind-mount `$DATA_ROOT/artifacts/<exec>` and `$DATA_ROOT/workstreams/<ws>` instead of named-volume subpaths (which only exist inside the compose stack). Leave unset under compose. |
+| `GITHUB_REPO_ALLOWLIST` | — | Comma-separated `owner/repo` or `owner/*` entries: the repositories users who are not admins may start workstreams on. Workstream git pushes and PR calls use the orchestrator's GitHub token, so with no entry only admins can use a repository. Admins may use any. |
+| `NOTIFY_ALLOW_PRIVATE_WEBHOOKS` | `false` | Workstream notification webhooks refuse loopback, private (RFC1918, fc00::/7), link-local (169.254.0.0/16 incl. the cloud metadata address, fe80::/10) and unspecified targets, checked at validation and again when connecting. Set `true` only if your receiver is on an internal address. Does not affect template delivery webhooks. |
 | `SHARED_TEMPLATES_VOLUME` | — | Docker volume name for shared template files. |
 | `SHARED_TEMPLATES_DIR` | — | Mount path for shared templates inside the container. |
 
@@ -108,7 +112,6 @@ Templates are JSON files in `templates/` that define an agent's model, data sour
 | `explorer` | Claude Sonnet 4 | Explores the knowledge base and surfaces relevant documents. |
 | `kb-assistant` | Claude Sonnet 4 | Q&A assistant over the knowledge base. |
 | `data-analyzer` | Claude Sonnet 4 | Researches and analyzes live data, trends, and benchmarks. |
-| `library-docs` | Minimax M3 | Fetches up-to-date library documentation via Context7 MCP. |
 | `shell-tutor` | Claude Sonnet 4 | Teaches bash/shell commands interactively. |
 | `ipl-standings` | Claude Sonnet 4 | Cricket data analysis. |
 | `quick-test` | Claude Sonnet 4 | Minimal smoke-test template. |
@@ -231,7 +234,7 @@ make restart-recover
 make logs
 
 # Seed a credential into the running orchestrator
-make seed-credential ARGS="-service context7 -auth-type None -base-url https://mcp.context7.com/mcp -templates library-docs"
+make seed-credential ARGS="-service foo -auth-type Bearer -token xxx -base-url https://mcp.example.com/mcp -templates explorer"
 ```
 
 ### Project structure

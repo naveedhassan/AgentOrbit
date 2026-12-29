@@ -3,7 +3,7 @@
   "name": "IPL Points Table",
   "version": "1.0.0",
   "description": "Fetches the live IPL (Indian Premier League) points table using web search and returns a structured summary of team standings.",
-  "model": "openrouter/anthropic/claude-sonnet-4",
+  "model": "openrouter/anthropic/claude-sonnet-4.6",
   "data_sources": [],
   "credentials": [],
   "sandbox_strategy": "per-execution",

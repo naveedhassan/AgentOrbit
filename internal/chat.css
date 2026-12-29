@@ -58,6 +58,7 @@ body {
   cursor: pointer;
   transition: all 0.15s;
 }
+.chat-header a.header-btn { text-decoration: none; display: inline-block; margin-left: 12px; }
 .chat-header .header-btn:hover { border-color: var(--accent); color: var(--text); }
 
 /* Three-panel layout */

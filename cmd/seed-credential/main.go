@@ -12,11 +12,11 @@ import (
 )
 
 func main() {
-	service  := flag.String("service", "", "Service name (required)")
+	service := flag.String("service", "", "Service name (required)")
 	authType := flag.String("auth-type", "None", "Auth type: None, Bearer, Basic, APIKey")
-	token    := flag.String("token", "", "Token/secret (leave empty for None auth type)")
-	baseURL  := flag.String("base-url", "", "Upstream MCP server base URL (required)")
-	tmpls    := flag.String("templates", "", "Comma-separated allowed template IDs (required)")
+	token := flag.String("token", "", "Token/secret (leave empty for None auth type)")
+	baseURL := flag.String("base-url", "", "Upstream MCP server base URL (required)")
+	tmpls := flag.String("templates", "", "Comma-separated allowed template IDs (required)")
 	flag.Parse()
 
 	if *service == "" || *baseURL == "" || *tmpls == "" {
