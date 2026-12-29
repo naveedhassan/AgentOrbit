@@ -195,3 +195,42 @@ func TestListAgentsShowsMCPSources(t *testing.T) {
 		t.Errorf("json = %s", b)
 	}
 }
+
+// The wizard must not show a repository as ready when creating the
+// workstream would be refused: reachable only with the shared GitHub
+// connection, by a user who is not an admin, outside GITHUB_REPO_ALLOWLIST.
+func TestPreflightAppliesTheSharedRepoAllowlist(t *testing.T) {
+	c := newConnectorsAPI(t)
+	seedFactories(t, c.e, c.s.workstreams)
+	if _, err := c.conns.PutConnection(context.Background(), "github", "", "good-bot", "@bot"); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"factory":"feature-work","repo_url":"https://github.com/o/r"}`
+	c.s.cfg.GitHubRepoAllowlist = nil
+
+	res := preflight(t, c, "tok-a", body)
+	if res.CanStart || res.Repo == nil || res.Repo.OK || !strings.Contains(res.Repo.Error, "GITHUB_REPO_ALLOWLIST") ||
+		!strings.Contains(res.Repo.Error, "connect your own GitHub account") {
+		t.Errorf("non-admin on the shared connection = %+v / %+v, want a blocked repo line naming the fix", res, res.Repo)
+	}
+	// The create route answers the same way the wizard now says.
+	if w := do(c.s, "POST", "/api/workstreams", "tok-a", `{"title":"T","factory":"feature-work","repo_url":"https://github.com/o/r"}`); w.Code != http.StatusForbidden {
+		t.Errorf("create = %d %s, want 403", w.Code, w.Body)
+	}
+
+	if res := preflight(t, c, "tok-admin", body); !res.CanStart || !res.Repo.OK {
+		t.Errorf("admin = %+v / %+v, want ready", res, res.Repo)
+	}
+	c.s.cfg.GitHubRepoAllowlist = []string{"o/r"}
+	if res := preflight(t, c, "tok-a", body); !res.CanStart || !res.Repo.OK {
+		t.Errorf("allowlisted = %+v / %+v, want ready", res, res.Repo)
+	}
+	// The user's own connection is not limited.
+	c.s.cfg.GitHubRepoAllowlist = nil
+	if _, err := c.conns.PutConnection(context.Background(), "github", c.users["a"].ID, "good-alice", "@alice"); err != nil {
+		t.Fatal(err)
+	}
+	if res := preflight(t, c, "tok-a", body); !res.CanStart || !res.Repo.OK || res.Repo.CheckedWith != connectors.SourceYours {
+		t.Errorf("own connection = %+v / %+v, want ready", res, res.Repo)
+	}
+}

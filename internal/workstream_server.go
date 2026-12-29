@@ -356,7 +356,35 @@ func (s *Server) workstreamPreflight(ctx context.Context, userID string, c *fact
 			needs = append(needs, connectors.Need{Name: n.Name, Required: n.Required})
 		}
 	}
-	return s.preflight.Preflight(ctx, userID, needs, repoURL)
+	res, err := s.preflight.Preflight(ctx, userID, needs, repoURL)
+	if err != nil {
+		return res, err
+	}
+	s.applySharedRepoPolicy(userID, &res)
+	return res, nil
+}
+
+// applySharedRepoPolicy fails the repository check when the repository is
+// reachable only with the shared GitHub connection and the user may not use
+// it there (SharedRepoPolicy: not an admin, not in GITHUB_REPO_ALLOWLIST).
+// Creating the workstream would be refused, so the wizard must not show the
+// repository as ready.
+func (s *Server) applySharedRepoPolicy(userID string, res *connectors.PreflightResult) {
+	rc := res.Repo
+	if rc == nil || !rc.OK || rc.CheckedWith != connectors.SourceShared {
+		return
+	}
+	owner, name, ok := strings.Cut(rc.Repo, "/")
+	if !ok {
+		return
+	}
+	repo := GitRepo{Owner: owner, Name: name}
+	if repoAllowed(s.cfg.GitHubRepoAllowlist, repo) || s.store.UserIsAdmin(userID) {
+		return
+	}
+	rc.OK = false
+	rc.Error = sharedRepoRefused(repo).Error()
+	res.CanStart = false
 }
 
 // handleWorkstreamPreflight serves POST /api/workstreams/preflight
