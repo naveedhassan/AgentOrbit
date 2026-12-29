@@ -293,6 +293,14 @@ func (s *Server) handleCreateWorkstream(w http.ResponseWriter, r *http.Request) 
 	if req.Autonomy != "" {
 		settings["autonomy"] = req.Autonomy
 	}
+	if err := s.checkWorkstreamRepo(userFrom(r), req.RepoURL); err != nil {
+		code := http.StatusForbidden
+		if errors.Is(err, ErrInvalidWorkstream) {
+			code = http.StatusBadRequest
+		}
+		writeJSONError(w, strings.TrimPrefix(err.Error(), ErrInvalidWorkstream.Error()+": "), code)
+		return
+	}
 	ws, err := s.workstreams.CreateWorkstreamWith(userFrom(r).ID, req.Title, req.RepoURL, req.Goal, settings)
 	if errors.Is(err, ErrInvalidWorkstream) {
 		msg := strings.TrimPrefix(err.Error(), ErrInvalidWorkstream.Error()+": ")
@@ -504,4 +512,41 @@ func (s *Server) handleWorkstreamFileComment(w http.ResponseWriter, r *http.Requ
 	default:
 		writeJSON(w, http.StatusAccepted, map[string]any{"queued": true})
 	}
+}
+
+// checkWorkstreamRepo decides whether u may start a workstream on repoURL.
+// The workstream's agents clone and push it, and open PRs on it, with the
+// orchestrator's GitHub token, so a user who is not an admin may use only the
+// repositories an admin allowed (GITHUB_REPO_ALLOWLIST). A repoURL that is
+// not owner/repo is invalid for everyone (ErrInvalidWorkstream).
+func (s *Server) checkWorkstreamRepo(u *User, repoURL string) error {
+	if strings.TrimSpace(repoURL) == "" {
+		return nil
+	}
+	repo, err := ParseGitRepo(repoURL)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidWorkstream, err)
+	}
+	if u != nil && u.IsAdmin {
+		return nil
+	}
+	if repoAllowed(s.cfg.GitHubRepoAllowlist, repo) {
+		return nil
+	}
+	return fmt.Errorf("%s/%s is not one of the repositories you may use: workstreams act on it with the orchestrator's GitHub token, so an admin must allow it (GITHUB_REPO_ALLOWLIST)", repo.Owner, repo.Name)
+}
+
+// repoAllowed reports whether repo matches an allowlist entry: "owner/repo"
+// or "owner/*", case-insensitively, as GitHub treats names.
+func repoAllowed(list []string, repo GitRepo) bool {
+	for _, e := range list {
+		owner, name, ok := strings.Cut(strings.TrimSpace(e), "/")
+		if !ok || owner == "" || name == "" {
+			continue
+		}
+		if strings.EqualFold(owner, repo.Owner) && (name == "*" || strings.EqualFold(name, repo.Name)) {
+			return true
+		}
+	}
+	return false
 }

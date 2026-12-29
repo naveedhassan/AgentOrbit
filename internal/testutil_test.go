@@ -459,6 +459,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	broker := NewSSEBroker()
 
 	cfg := &Config{
+		GitHubRepoAllowlist:     []string{"o/*"},
 		Scheme:                  "http",
 		BaseDomain:              "example.com",
 		ExternalPort:            "8080",

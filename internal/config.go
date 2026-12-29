@@ -57,6 +57,12 @@ type Config struct {
 	SandboxMemory              string
 	SandboxCPUs                string
 	SandboxPidsLimit           int
+
+	// GitHubRepoAllowlist (GITHUB_REPO_ALLOWLIST, comma-separated "owner/repo"
+	// or "owner/*") lists the repositories users who are not admins may start
+	// workstreams on. Workstream git and PR calls use the orchestrator's GitHub
+	// token, so without an entry only admins may use a repository.
+	GitHubRepoAllowlist []string
 }
 
 func (c *Config) SandboxURL(subdomain string) string {
@@ -113,6 +119,8 @@ func LoadConfig() (*Config, error) {
 		SandboxMemory:            getEnv("SANDBOX_MEMORY", DefaultSandboxLimits.Memory),
 		SandboxCPUs:              getEnv("SANDBOX_CPUS", DefaultSandboxLimits.CPUs),
 		SandboxPidsLimit:         DefaultSandboxLimits.PidsLimit,
+
+		GitHubRepoAllowlist: splitList(os.Getenv("GITHUB_REPO_ALLOWLIST")),
 	}
 
 	cfg.HostBindMounts, _ = strconv.ParseBool(os.Getenv("HOST_BIND_MOUNTS"))

@@ -471,3 +471,35 @@ func TestWorkstreamEventsHeartbeatAndReplay(t *testing.T) {
 		t.Fatalf("replayed event duplicated: %v", seen)
 	}
 }
+
+// Workstream git and PR calls use the orchestrator's GitHub token, so a user
+// who is not an admin may start a workstream only on an allowlisted repo.
+func TestCreateWorkstreamRepoNeedsAllowlistUnlessAdmin(t *testing.T) {
+	s, _, _ := newAuthServer(t) // test config allows o/*
+	for _, c := range []struct {
+		token, repo string
+		want        int
+	}{
+		{"tok-a", "https://github.com/o/r", http.StatusCreated},
+		{"tok-a", "git@github.com:O/Other.git", http.StatusCreated}, // owner wildcard, any case
+		{"tok-a", "https://github.com/acme/secret-infra", http.StatusForbidden},
+		{"tok-a", "https://github.com/not-a-repo", http.StatusBadRequest},
+		{"tok-admin", "https://github.com/acme/secret-infra", http.StatusCreated},
+		{"tok-admin", "https://github.com/a/b/c", http.StatusBadRequest},
+		{"tok-a", "", http.StatusCreated}, // no repository: nothing to check
+	} {
+		w := do(s, "POST", "/api/workstreams", c.token, `{"title":"T","repo_url":"`+c.repo+`"}`)
+		if w.Code != c.want {
+			t.Errorf("%s on %q = %d %s, want %d", c.token, c.repo, w.Code, w.Body, c.want)
+		}
+	}
+
+	s.cfg.GitHubRepoAllowlist = []string{"o/r"}
+	if w := do(s, "POST", "/api/workstreams", "tok-a", `{"title":"T","repo_url":"https://github.com/o/other"}`); w.Code != http.StatusForbidden {
+		t.Errorf("repo outside an exact entry = %d", w.Code)
+	}
+	s.cfg.GitHubRepoAllowlist = nil
+	if w := do(s, "POST", "/api/workstreams", "tok-a", `{"title":"T","repo_url":"https://github.com/o/r"}`); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "GITHUB_REPO_ALLOWLIST") {
+		t.Errorf("no allowlist = %d %s, want 403 naming the setting", w.Code, w.Body)
+	}
+}
