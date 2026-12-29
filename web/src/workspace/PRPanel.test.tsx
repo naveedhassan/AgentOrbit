@@ -120,6 +120,20 @@ describe('PRPage (main area)', () => {
     expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ event: 'REQUEST_CHANGES', body: 'fix it' })
   })
 
+  it('says when a change request on its own PR was posted as a comment', async () => {
+    stubApi({
+      ...routes(),
+      'POST /api/workstreams/ws-1/prs/7/review': { reviewed: 7, event: 'COMMENT', note: 'Posted as a comment: GitHub does not let the author request changes.' },
+    })
+    mount(<PRPage wsId="ws-1" number={7} />)
+    await screen.findByText('What changed')
+    fireEvent.click(screen.getByRole('button', { name: 'Review ▾' }))
+    fireEvent.change(screen.getByLabelText('Review type'), { target: { value: 'REQUEST_CHANGES' } })
+    fireEvent.change(screen.getByLabelText('Review body'), { target: { value: 'fix it' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Submit review' }))
+    expect(await screen.findByText(/Posted as a comment/)).toBeTruthy()
+  })
+
   it('hides merge for a merged PR', async () => {
     stubApi(routes({ state: 'merged' }))
     mount(<PRPage wsId="ws-1" number={7} />)

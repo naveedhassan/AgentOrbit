@@ -68,11 +68,14 @@ export function PRPage({ wsId, number }: { wsId: string; number: number }) {
       refresh()
     },
   })
+  const [reviewNote, setReviewNote] = useState('')
   const review = useMutation({
     mutationFn: () => api.reviewPR(wsId, number, event, body),
-    onSuccess: () => {
+    onMutate: () => setReviewNote(''),
+    onSuccess: (r) => {
       setBody('')
       setPopover('')
+      setReviewNote(r.note ?? '')
       refresh()
     },
   })
@@ -117,6 +120,11 @@ export function PRPage({ wsId, number }: { wsId: string; number: number }) {
           )}
         </span>
       </div>
+      {reviewNote && (
+        <p className="hint" role="status">
+          {reviewNote}
+        </p>
+      )}
       {popover === 'review' && (
         <div className="pop" role="group" aria-label="Review">
           <label>

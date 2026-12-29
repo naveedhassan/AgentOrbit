@@ -218,6 +218,32 @@ func TestPRPageReview(t *testing.T) {
 	}
 }
 
+// Workers open PRs with the same GitHub account the PR page reviews with, and
+// GitHub refuses an author's approval or change request. Approve says why
+// (and that merging is the approval); a change request keeps its feedback as
+// a comment and says so.
+func TestPRPageReviewOfOwnPullRequest(t *testing.T) {
+	p := newPRPageEnv(t)
+	p.api.mu.Lock()
+	p.api.ownPR = true
+	p.api.mu.Unlock()
+
+	rec := do(p.s, "POST", p.path("/7/review"), "tok-a", `{"event":"APPROVE"}`)
+	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "Merge it here") {
+		t.Errorf("approve own PR = %d %s, want 409 explaining", rec.Code, rec.Body)
+	}
+	rec = do(p.s, "POST", p.path("/7/review"), "tok-a", `{"event":"REQUEST_CHANGES","body":"fix it"}`)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"event":"COMMENT"`) || !strings.Contains(rec.Body.String(), "Posted as a comment") {
+		t.Errorf("request changes on own PR = %d %s, want 200 posted as a comment", rec.Code, rec.Body)
+	}
+	p.api.mu.Lock()
+	posted := append([]string(nil), p.api.posted...)
+	p.api.mu.Unlock()
+	if strings.Join(posted, "|") != "7:COMMENT:fix it" {
+		t.Errorf("posted = %v, want the feedback as one comment", posted)
+	}
+}
+
 func TestPRPageReviewInboxAcrossWorkstreams(t *testing.T) {
 	p := newPRPageEnv(t)
 	// A second workstream of alice with a PR already approved, one of bob's, and a draft.

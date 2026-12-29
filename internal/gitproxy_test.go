@@ -338,6 +338,7 @@ type fakeGitHubAPI struct {
 	files    map[int][]PRFile         // GET .../pulls/N/files
 	comments map[int][]map[string]any // GET .../issues/N/comments
 	posted   []string                 // "N:EVENT:body" review posts
+	ownPR    bool                     // refuse APPROVE and REQUEST_CHANGES as GitHub does for the PR's author
 }
 
 func newFakeGitHubAPI(t *testing.T) *fakeGitHubAPI {
@@ -370,6 +371,13 @@ func newFakeGitHubAPI(t *testing.T) *fakeGitHubAPI {
 		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/reviews"):
 			var in map[string]string
 			json.NewDecoder(r.Body).Decode(&in)
+			if f.ownPR && (in["event"] == "APPROVE" || in["event"] == "REQUEST_CHANGES") {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				verb := map[string]string{"APPROVE": "approve", "REQUEST_CHANGES": "request changes on"}[in["event"]]
+				json.NewEncoder(w).Encode(map[string]any{"message": "Unprocessable Entity",
+					"errors": []string{"Can not " + verb + " your own pull request"}})
+				return
+			}
 			f.posted = append(f.posted, strings.Split(r.URL.Path, "/")[5]+":"+in["event"]+":"+in["body"])
 			json.NewEncoder(w).Encode(map[string]any{"id": 1})
 		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/") && strings.Count(r.URL.Path, "/") == 5:

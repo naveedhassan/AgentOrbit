@@ -94,7 +94,8 @@ export const api = {
   mergePR: (id: string, n: number, method: MergeMethod) =>
     request<{ merged: number }>(`/api/workstreams/${id}/prs/${n}/merge`, json({ method })),
   reviewPR: (id: string, n: number, event: ReviewEvent, body: string) =>
-    request<{ reviewed: number }>(`/api/workstreams/${id}/prs/${n}/review`, json({ event, body })),
+    /** note: set when GitHub refused the event and the review was posted another way (a change request as a comment). */
+    request<{ reviewed: number; event: ReviewEvent; note?: string }>(`/api/workstreams/${id}/prs/${n}/review`, json({ event, body })),
   automations: (id: string) => request<Automation[]>(`/api/workstreams/${id}/automations`),
   createAutomation: (id: string, a: AutomationInput) =>
     request<Automation>(`/api/workstreams/${id}/automations`, json(a)),

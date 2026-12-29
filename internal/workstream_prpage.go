@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -146,9 +147,18 @@ func (g *GitHubClient) CreateReview(ctx context.Context, repo GitRepo, number in
 	if body != "" {
 		in["body"] = body
 	}
-	_, err := g.do(ctx, http.MethodPost, prPath(repo, number)+"/reviews", in, nil)
+	status, err := g.do(ctx, http.MethodPost, prPath(repo, number)+"/reviews", in, nil)
+	if err != nil && status == http.StatusUnprocessableEntity && strings.Contains(strings.ToLower(err.Error()), "your own pull request") {
+		return fmt.Errorf("%w: %v", ErrOwnPullRequest, err)
+	}
 	return err
 }
+
+// ErrOwnPullRequest is GitHub refusing to let a pull request's author approve
+// it or request changes on it. Workers open PRs with the orchestrator's
+// GitHub token, and reviews from the PR page use that same token, so the PR
+// page can only comment on them.
+var ErrOwnPullRequest = errors.New("GitHub does not let a pull request's author approve it or request changes on it")
 
 // PRPageSource is everything the PR routes call on GitHub.
 type PRPageSource interface {
@@ -387,7 +397,23 @@ func (s *Server) handleWorkstreamPRs(w http.ResponseWriter, r *http.Request, par
 			writeJSONError(w, "event must be APPROVE, REQUEST_CHANGES or COMMENT", http.StatusBadRequest)
 			return
 		}
-		if err := s.prPage.CreateReview(r.Context(), repo, number, req.Event, req.Body); err != nil {
+		event, note := req.Event, ""
+		err := s.prPage.CreateReview(r.Context(), repo, number, req.Event, req.Body)
+		if errors.Is(err, ErrOwnPullRequest) {
+			switch req.Event {
+			case ReviewRequestChanges:
+				// Keep the feedback: post it as a comment, which the author may
+				// leave, and say why it is not a "changes requested" review.
+				if err = s.prPage.CreateReview(r.Context(), repo, number, ReviewComment, req.Body); err == nil {
+					event = ReviewComment
+					note = "Posted as a comment: this pull request was opened with the same GitHub account the PR page reviews with, and GitHub does not let a pull request's author request changes on it."
+				}
+			case ReviewApprove:
+				writeJSONError(w, "GitHub does not let a pull request's author approve it, and this one was opened with the same GitHub account the PR page reviews with. Merge it here (merging is the approval), or approve it on GitHub from another account.", http.StatusConflict)
+				return
+			}
+		}
+		if err != nil {
 			ghFail("submit review", err)
 			return
 		}
@@ -396,7 +422,11 @@ func (s *Server) handleWorkstreamPRs(w http.ResponseWriter, r *http.Request, par
 				log.Printf("pr page %s #%d refresh after review: %v", ws.ID, number, err)
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"reviewed": number, "event": req.Event})
+		out := map[string]any{"reviewed": number, "event": event}
+		if note != "" {
+			out["note"] = note
+		}
+		writeJSON(w, http.StatusOK, out)
 	default:
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
 	}
