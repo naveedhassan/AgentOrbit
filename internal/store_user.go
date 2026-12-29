@@ -139,3 +139,13 @@ func (u *User) CanAccess(ownerID string) bool {
 	}
 	return ownerID == u.ID || (ownerID == "" && u.IsAdmin)
 }
+
+// UserIsAdmin reports whether the account id is an admin (false when there is
+// no such account or it cannot be read).
+func (s *Store) UserIsAdmin(id string) bool {
+	var admin int
+	if err := s.db.QueryRow(`SELECT is_admin FROM users WHERE id = ?`, id).Scan(&admin); err != nil {
+		return false
+	}
+	return admin == 1
+}

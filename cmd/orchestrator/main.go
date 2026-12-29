@@ -178,6 +178,7 @@ func main() {
 		// GitHub calls resolve the "github" connector per workstream owner:
 		// their connection, else the shared one.
 		ghClient = internal.NewGitHubClient(conns, cfg.GitHubAPIURL)
+		ghClient.SetSharedRepoPolicy(internal.NewSharedRepoPolicy(store, cfg.GitHubRepoAllowlist))
 		orchMCP.SetPROpener(ghClient.PROpeners())
 		prTracker = internal.NewPRTracker(workstreams, ghClient.PRSources(), nil, 0)
 		mcpProxy.RegisterBuiltin("orchestrator", orchMCP)
@@ -253,7 +254,9 @@ func main() {
 	}
 	if ghClient != nil {
 		srv.SetPRPage(ghClient.PRPageSources(), prTracker)
-		srv.SetGitProxy(internal.NewGitProxy(store, conns, cfg.GitHubBaseURL))
+		gitProxy := internal.NewGitProxy(store, conns, cfg.GitHubBaseURL)
+		gitProxy.SetSharedRepoPolicy(internal.NewSharedRepoPolicy(store, cfg.GitHubRepoAllowlist))
+		srv.SetGitProxy(gitProxy)
 	}
 
 	httpServer := &http.Server{

@@ -424,7 +424,7 @@ func (s *Server) handleCreateWorkstream(w http.ResponseWriter, r *http.Request) 
 	if req.Autonomy != "" {
 		settings["autonomy"] = req.Autonomy
 	}
-	if err := s.checkWorkstreamRepo(userFrom(r), req.RepoURL); err != nil {
+	if err := s.checkWorkstreamRepo(r.Context(), userFrom(r), req.RepoURL); err != nil {
 		code := http.StatusForbidden
 		if errors.Is(err, ErrInvalidWorkstream) {
 			code = http.StatusBadRequest
@@ -681,10 +681,12 @@ func (s *Server) handleWorkstreamFileComment(w http.ResponseWriter, r *http.Requ
 
 // checkWorkstreamRepo decides whether u may start a workstream on repoURL.
 // The workstream's agents clone and push it, and open PRs on it, with the
-// orchestrator's GitHub token, so a user who is not an admin may use only the
-// repositories an admin allowed (GITHUB_REPO_ALLOWLIST). A repoURL that is
-// not owner/repo is invalid for everyone (ErrInvalidWorkstream).
-func (s *Server) checkWorkstreamRepo(u *User, repoURL string) error {
+// owner's GitHub connection or else the shared one, an admin's token. A user
+// who is not an admin and has no GitHub connection of their own may use only
+// the repositories an admin allowed (GITHUB_REPO_ALLOWLIST); the git proxy and
+// the GitHub client apply the same rule on every call (SharedRepoPolicy). A
+// repoURL that is not owner/repo is invalid for everyone (ErrInvalidWorkstream).
+func (s *Server) checkWorkstreamRepo(ctx context.Context, u *User, repoURL string) error {
 	if strings.TrimSpace(repoURL) == "" {
 		return nil
 	}
@@ -698,7 +700,14 @@ func (s *Server) checkWorkstreamRepo(u *User, repoURL string) error {
 	if repoAllowed(s.cfg.GitHubRepoAllowlist, repo) {
 		return nil
 	}
-	return fmt.Errorf("%s/%s is not one of the repositories you may use: workstreams act on it with the orchestrator's GitHub token, so an admin must allow it (GITHUB_REPO_ALLOWLIST)", repo.Owner, repo.Name)
+	// The user's own GitHub connection acts as them; the preflight checks it
+	// can reach the repository. Only the shared connection is limited.
+	if u != nil && s.conns != nil {
+		if res, err := s.conns.Resolve(ctx, connectors.Caller{UserID: u.ID}, GitHubCredential); err == nil && res.Source == connectors.SourceYours {
+			return nil
+		}
+	}
+	return sharedRepoRefused(repo)
 }
 
 // repoAllowed reports whether repo matches an allowlist entry: "owner/repo"

@@ -79,7 +79,13 @@ type GitProxy struct {
 	failer   connectionFailer // nil when the resolver can't record failures
 	upstream string           // base URL of the git host, e.g. https://github.com
 	client   *http.Client
+	// sharedRepo limits the shared GitHub connection; nil allows every repo.
+	sharedRepo SharedRepoPolicy
 }
+
+// SetSharedRepoPolicy limits which repositories a workstream may push to
+// with the shared GitHub connection.
+func (p *GitProxy) SetSharedRepoPolicy(f SharedRepoPolicy) { p.sharedRepo = f }
 
 func NewGitProxy(store *Store, resolver connectors.Resolver, upstreamBase string) *GitProxy {
 	if upstreamBase == "" {
@@ -163,6 +169,10 @@ func (p *GitProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// 503, not 502: nothing upstream failed, there is no GitHub token to
 		// push with. Say so, and how to fix it, for whoever reads the reply.
 		http.Error(w, "git proxy: no GitHub token for this workstream: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	if gh.source == connectors.SourceShared && p.sharedRepo != nil && !p.sharedRepo(sb.UserID, want) {
+		http.Error(w, "git proxy: "+sharedRepoRefused(want).Error(), http.StatusForbidden)
 		return
 	}
 
@@ -387,7 +397,13 @@ type GitHubClient struct {
 	failer   connectionFailer // nil when the resolver can't record failures
 	apiBase  string
 	client   *http.Client
+	// sharedRepo limits the shared GitHub connection; nil allows every repo.
+	sharedRepo SharedRepoPolicy
 }
+
+// SetSharedRepoPolicy limits which repositories workstream GitHub calls may
+// reach with the shared GitHub connection.
+func (g *GitHubClient) SetSharedRepoPolicy(f SharedRepoPolicy) { g.sharedRepo = f }
 
 func NewGitHubClient(resolver connectors.Resolver, apiBase string) *GitHubClient {
 	if apiBase == "" {
@@ -445,6 +461,11 @@ func (a *GitHubAs) doAccept(ctx context.Context, method, target, accept string, 
 	gh, err := resolveGitHub(ctx, g.resolver, a.caller)
 	if err != nil {
 		return 0, err
+	}
+	if gh.source == connectors.SourceShared && g.sharedRepo != nil {
+		if repo, ok := repoFromAPIPath(path); ok && !g.sharedRepo(a.caller.UserID, repo) {
+			return http.StatusForbidden, sharedRepoRefused(repo)
+		}
 	}
 	var rd io.Reader
 	if in != nil {
