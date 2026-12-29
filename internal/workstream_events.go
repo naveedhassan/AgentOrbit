@@ -86,6 +86,15 @@ func (s *Store) HasEventFrom(wsID, kind, execID string) bool {
 	return n > 0
 }
 
+// HasEventFromSince is HasEventFrom limited to events at or after since (to
+// the second, as events are stored).
+func (s *Store) HasEventFromSince(wsID, kind, execID string, since time.Time) bool {
+	var n int
+	s.db.QueryRow(`SELECT COUNT(*) FROM events WHERE workstream_id = ? AND kind = ? AND payload LIKE ? AND created_at >= ?`,
+		wsID, kind, `%"execution_id":"`+execID+`"%`, since.UTC().Format(timeFormat)).Scan(&n)
+	return n > 0
+}
+
 // ---- activity feed ----
 
 // Activity kinds.

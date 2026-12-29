@@ -3,6 +3,7 @@ package internal
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // startedTask makes a workstream with TASK-1 handed to a worker, and returns
@@ -60,6 +61,46 @@ func TestLeadCanMarkDoneOnceTheWorkerReportedDone(t *testing.T) {
 	}
 	if _, err := w.call(t, lead, "update_task", `{"id":"TASK-1","status":"done"}`); err != nil {
 		t.Errorf("done after a worker's done report: %v", err)
+	}
+}
+
+// The done report wakes the lead while the worker is still winding down (its
+// turn ending, output being collected). That must not make the lead's close
+// fail: nothing wakes the lead again when the worker ends, so the workstream
+// stalled with the task in review. Seen live on the verify stack.
+func TestLeadCanMarkDoneWhileAWorkerThatReportedDoneWindsDown(t *testing.T) {
+	w, ws, lead, worker := startedTask(t)
+	turn := w.clock.Now().Add(-time.Minute).UTC().Format(timeFormat)
+	w.setState(t, worker, StateExecuting, map[string]any{"started_at": turn})
+	if err := w.ws.ReportStatus(ws.ID, worker.ID, "TASK-1", "done", "counted 1 file"); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range []ExecutionState{StateExecuting, StateCollecting} {
+		w.setState(t, worker, st, nil)
+		if err := w.ws.CheckLeadMayClose(ws.ID, "TASK-1", TaskDone); err != nil {
+			t.Errorf("worker %s after its done report: %v", st, err)
+		}
+	}
+	if _, err := w.call(t, lead, "update_task", `{"id":"TASK-1","status":"done"}`); err != nil {
+		t.Fatalf("done while the reporting worker winds down: %v", err)
+	}
+	if got := w.taskStatus(t, ws.ID, "TASK-1"); got != TaskDone {
+		t.Errorf("task = %s, want done", got)
+	}
+}
+
+// A done report from an earlier turn does not count: a worker resumed since
+// (a message, a PR fix) is working again, even with the task still in review.
+func TestLeadCannotCloseWhileAResumedWorkerRuns(t *testing.T) {
+	w, ws, lead, worker := startedTask(t)
+	w.setState(t, worker, StateExecuting, map[string]any{"started_at": w.clock.Now().Add(-time.Hour).UTC().Format(timeFormat)})
+	if err := w.ws.ReportStatus(ws.ID, worker.ID, "TASK-1", "done", "first pass"); err != nil {
+		t.Fatal(err)
+	}
+	w.setState(t, worker, StateExecuting, map[string]any{"started_at": w.clock.Now().Add(time.Minute).UTC().Format(timeFormat)})
+	_, err := w.call(t, lead, "update_task", `{"id":"TASK-1","status":"done"}`)
+	if err == nil || !strings.Contains(err.Error(), "still running") {
+		t.Errorf("done while a resumed worker runs: err = %v, want a 'still running' refusal", err)
 	}
 }
 

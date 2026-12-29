@@ -489,7 +489,9 @@ func (w *WorkstreamManager) UpdateTask(wsID, id string, u TaskUpdate) (*Task, er
 }
 
 // CheckLeadMayClose is the lead's guard on update_task: it may not send a task
-// to review or mark it done while that task's worker is still running, and may
+// to review or mark it done while that task's worker is still running (unless
+// the worker's current turn already reported done: it is only winding down,
+// and the report that woke the lead is its last word), and may
 // not mark it done when the worker ended without reporting done (failed,
 // blocked, rejected). The lead can still cancel the task, or take the work
 // over and move it to in_review first. A task nobody was assigned to is the
@@ -507,13 +509,26 @@ func (w *WorkstreamManager) CheckLeadMayClose(wsID, taskID, status string) error
 	if err != nil || owner == nil {
 		return nil
 	}
-	if !owner.State.IsTerminal() {
+	if !owner.State.IsTerminal() && !w.reportedDoneThisTurn(wsID, t, owner) {
 		return fmt.Errorf("%s's worker is still running (%s); wait for its report, which wakes you, or cancel the task to stop waiting", taskID, owner.State)
 	}
 	if status == TaskDone && t.Status != TaskInReview {
 		return fmt.Errorf("%s's worker ended (%s) but did not report done, and the task is %s. If the work is not finished, start a new worker; if you finished it yourself, set the status to in_review first, then done", taskID, owner.State, t.Status)
 	}
 	return nil
+}
+
+// reportedDoneThisTurn reports whether owner, still running, reported done on
+// t in its current turn: the report moved t to in_review and woke the lead,
+// and the worker is only ending (endWorkerAfterDone). Its wind-down must not
+// make the lead's close fail, since nothing wakes the lead again when it ends.
+// A done report from an earlier turn does not count: a resumed worker is
+// working again.
+func (w *WorkstreamManager) reportedDoneThisTurn(wsID string, t *Task, owner *Execution) bool {
+	if t.Status != TaskInReview || owner.StartedAt == nil {
+		return false
+	}
+	return w.store.HasEventFromSince(wsID, EventDone, owner.ID, *owner.StartedAt)
 }
 
 // settleCompletion marks the workstream completed once its work is over: it

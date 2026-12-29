@@ -33,7 +33,7 @@ func (m *WorkstreamMCP) Tools() []ToolSpec {
 	return []ToolSpec{
 		{"create_task", "Create a task in this workstream. Returns the task with its TASK-n id.",
 			schema(`{"title":{"type":"string"},"notes":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"},"description":"Task ids that must be done before this task's worker can start"}}`, "title"), leadOnly},
-		{"update_task", "Change a task's status (todo, in_progress, in_review, done, canceled), title or notes. A task with a worker can only be marked done after that worker reports done; you cannot close it while the worker is still running.",
+		{"update_task", "Change a task's status (todo, in_progress, in_review, done, canceled), title or notes. A task with a worker can only be marked done after that worker reports done (it may still be finishing up then); you cannot close it while the worker is still working on it.",
 			schema(`{"id":{"type":"string"},"status":{"type":"string"},"title":{"type":"string"},"notes":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"},"description":"Replaces the task's dependencies"},"sort_order":{"type":"integer"}}`, "id"), leadOnly},
 		{"delete_task", "Delete a task.", schema(`{"id":{"type":"string"}}`, "id"), leadOnly},
 		{"read_task", "Read one task.", schema(`{"id":{"type":"string"}}`, "id"), leadWorker},
