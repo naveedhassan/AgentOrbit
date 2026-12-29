@@ -1043,6 +1043,10 @@ func (w *WorkstreamManager) startWorker(wsID, taskID, brief, worker string, cfg 
 
 	cfg.Model = strings.TrimSpace(cfg.Model)
 	cfg.Skills, cfg.MCP = dedupe(cfg.Skills), dedupe(cfg.MCP)
+	// Naming a server the worker's template already has (its factory's
+	// connectors) adds nothing, so it needs no allow-list entry. Leads do
+	// this: "start a worker with github" when the factory declares github.
+	cfg.MCP = w.withoutTemplateMCP(templateID, cfg.MCP)
 	if !cfg.IsZero() {
 		st, err := w.store.GetSettings(wsID)
 		if err != nil {

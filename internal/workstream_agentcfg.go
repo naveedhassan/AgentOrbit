@@ -275,3 +275,21 @@ func agentError(state, errText string) string {
 	}
 	return ""
 }
+
+// withoutTemplateMCP drops from mcp the servers templateID already grants.
+func (w *WorkstreamManager) withoutTemplateMCP(templateID string, mcp []string) []string {
+	if len(mcp) == 0 || w.templates == nil {
+		return mcp
+	}
+	t := w.templates.Get(templateID)
+	if t == nil {
+		return mcp
+	}
+	var out []string
+	for _, s := range mcp {
+		if !hasString(t.Connectors, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
