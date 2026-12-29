@@ -14,6 +14,9 @@ const timeFormat = time.RFC3339
 type Store struct {
 	db       *sql.DB
 	identify func(remoteAddr, token string) (SandboxRef, bool)
+	// secretKey (the credential master key) seals secrets stored in rows,
+	// such as webhook automation signing secrets. nil: stored as plain text.
+	secretKey []byte
 }
 
 func NewStore(path string) (*Store, error) {

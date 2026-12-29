@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -231,7 +232,90 @@ func (s *Store) releaseAutomationDelivery(id, digest string) {
 	}
 }
 
-func scanAutomation(sc interface{ Scan(...any) error }) (*Automation, error) {
+// sealedSecretPrefix marks a secret stored encrypted (EncryptToken, base64).
+// A value without it is plain text: a row from before secrets were sealed,
+// or one written without a master key.
+const sealedSecretPrefix = "v1:"
+
+// SetSecretKey sets the credential master key that seals automation webhook
+// secrets at rest, and seals any stored as plain text.
+func (s *Store) SetSecretKey(key []byte) error {
+	s.secretKey = key
+	if len(key) == 0 {
+		return nil
+	}
+	rows, err := s.db.Query(`SELECT id, webhook_secret FROM automations WHERE webhook_secret != '' AND webhook_secret NOT LIKE ?`, sealedSecretPrefix+"%")
+	if err != nil {
+		return err
+	}
+	plain := map[string]string{}
+	for rows.Next() {
+		var id, secret string
+		if err := rows.Scan(&id, &secret); err != nil {
+			rows.Close()
+			return err
+		}
+		plain[id] = secret
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for id, secret := range plain {
+		sealed, err := s.sealSecret(secret)
+		if err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(`UPDATE automations SET webhook_secret = ? WHERE id = ?`, sealed, id); err != nil {
+			return err
+		}
+	}
+	if len(plain) > 0 {
+		log.Printf("automations: sealed %d webhook secrets stored as plain text", len(plain))
+	}
+	return nil
+}
+
+// sealSecret encrypts secret for storage, or returns it as is without a key.
+func (s *Store) sealSecret(secret string) (string, error) {
+	if secret == "" || len(s.secretKey) == 0 {
+		return secret, nil
+	}
+	ct, err := EncryptToken([]byte(secret), s.secretKey)
+	if err != nil {
+		return "", err
+	}
+	return sealedSecretPrefix + base64.StdEncoding.EncodeToString(ct), nil
+}
+
+// openSecret reverses sealSecret. A sealed value that cannot be opened (no
+// key, or another key) yields "", so its automation never verifies.
+func (s *Store) openSecret(stored string) string {
+	if !strings.HasPrefix(stored, sealedSecretPrefix) {
+		return stored
+	}
+	ct, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, sealedSecretPrefix))
+	if err != nil || len(s.secretKey) == 0 {
+		return ""
+	}
+	plain, err := DecryptToken(ct, s.secretKey)
+	if err != nil {
+		return ""
+	}
+	return string(plain)
+}
+
+// scanAutomation reads a row; the store opens its sealed secret.
+func (s *Store) scanAutomation(sc interface{ Scan(...any) error }) (*Automation, error) {
+	a, err := scanAutomationRow(sc)
+	if err != nil {
+		return nil, err
+	}
+	a.WebhookSecret = s.openSecret(a.WebhookSecret)
+	return a, nil
+}
+
+func scanAutomationRow(sc interface{ Scan(...any) error }) (*Automation, error) {
 	a := &Automation{}
 	var filter, fired, created, updated string
 	var enabled, approved int
@@ -255,22 +339,30 @@ func scanAutomation(sc interface{ Scan(...any) error }) (*Automation, error) {
 
 func (s *Store) InsertAutomation(a *Automation) error {
 	filter, _ := json.Marshal(a.Filter)
-	_, err := s.db.Exec(`INSERT INTO automations (`+automationCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	secret, err := s.sealSecret(a.WebhookSecret)
+	if err != nil {
+		return fmt.Errorf("seal webhook secret: %w", err)
+	}
+	_, err = s.db.Exec(`INSERT INTO automations (`+automationCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		a.ID, a.WorkstreamID, a.Name, a.TriggerType, a.CronExpr, a.TZ, string(filter), a.Target, a.TargetExecutionID,
 		a.MessageTemplate, boolToInt(a.Enabled), boolToInt(a.Approved), "",
-		a.CreatedAt.Format(timeFormat), a.UpdatedAt.Format(timeFormat), a.WebhookSecret)
+		a.CreatedAt.Format(timeFormat), a.UpdatedAt.Format(timeFormat), secret)
 	return err
 }
 
 // SetAutomationSecret replaces a webhook automation's signing secret.
 func (s *Store) SetAutomationSecret(wsID, id, secret string) error {
-	_, err := s.db.Exec(`UPDATE automations SET webhook_secret=? WHERE workstream_id=? AND id=?`, secret, wsID, id)
+	sealed, err := s.sealSecret(secret)
+	if err != nil {
+		return fmt.Errorf("seal webhook secret: %w", err)
+	}
+	_, err = s.db.Exec(`UPDATE automations SET webhook_secret=? WHERE workstream_id=? AND id=?`, sealed, wsID, id)
 	return err
 }
 
 // GetAutomation returns nil when absent in that workstream.
 func (s *Store) GetAutomation(wsID, id string) (*Automation, error) {
-	a, err := scanAutomation(s.db.QueryRow(`SELECT `+automationCols+` FROM automations WHERE workstream_id = ? AND id = ?`, wsID, id))
+	a, err := s.scanAutomation(s.db.QueryRow(`SELECT `+automationCols+` FROM automations WHERE workstream_id = ? AND id = ?`, wsID, id))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -285,7 +377,7 @@ func (s *Store) queryAutomations(where string, args ...any) ([]*Automation, erro
 	defer rows.Close()
 	var out []*Automation
 	for rows.Next() {
-		a, err := scanAutomation(rows)
+		a, err := s.scanAutomation(rows)
 		if err != nil {
 			return nil, err
 		}

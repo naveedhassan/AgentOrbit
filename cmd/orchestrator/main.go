@@ -175,6 +175,9 @@ func main() {
 	webhookHandler := internal.NewWebhookHandler(store, orch, templates)
 	if credKey != nil {
 		webhookHandler.SetSecretKey(credKey)
+		if err := store.SetSecretKey(credKey); err != nil {
+			log.Printf("automations: seal webhook secrets: %v", err)
+		}
 	}
 	if err := webhookHandler.LoadSecrets(); err != nil {
 		log.Printf("webhook: load secrets: %v", err)

@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -421,5 +422,65 @@ func TestAutomationFiresDespiteTemplateTriggerSecret(t *testing.T) {
 	}
 	if code := post(signedHook("wrong", `{}`)); code != http.StatusUnauthorized || len(w.autoEvents(t)) != 1 {
 		t.Fatalf("badly signed delivery: code %d, events %d", code, len(w.autoEvents(t)))
+	}
+}
+
+// Webhook automation secrets are sealed with the credential master key at
+// rest, like template trigger secrets, and still verify deliveries.
+func TestAutomationWebhookSecretIsSealedAtRest(t *testing.T) {
+	w := newWakeEnv(t)
+	// A row stored before sealing existed (plain text).
+	old, err := w.ws.CreateAutomation(w.wsID, AutomationInput{Name: "old", TriggerType: TriggerWebhook,
+		Filter: map[string]string{"source": "deploys"}, MessageTemplate: "m"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := func(id string) string {
+		var v string
+		if err := w.store.db.QueryRow(`SELECT webhook_secret FROM automations WHERE id = ?`, id).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if raw(old.ID) != old.NewSecret {
+		t.Fatalf("without a key the secret is stored as is")
+	}
+
+	key := bytes.Repeat([]byte{7}, 32)
+	if err := w.store.SetSecretKey(key); err != nil {
+		t.Fatal(err)
+	}
+	if v := raw(old.ID); !strings.HasPrefix(v, sealedSecretPrefix) || strings.Contains(v, old.NewSecret) {
+		t.Fatalf("plain-text secret not sealed on start: %q", v)
+	}
+	fresh, err := w.ws.CreateAutomation(w.wsID, AutomationInput{Name: "new", TriggerType: TriggerWebhook,
+		Filter: map[string]string{"source": "builds"}, MessageTemplate: "m"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := raw(fresh.ID); !strings.HasPrefix(v, sealedSecretPrefix) || strings.Contains(v, fresh.NewSecret) {
+		t.Fatalf("new secret stored unsealed: %q", v)
+	}
+	for _, a := range []*Automation{old, fresh} {
+		got, err := w.store.GetAutomation(w.wsID, a.ID)
+		if err != nil || got.WebhookSecret != a.NewSecret || !got.WebhookSecretSet {
+			t.Errorf("%s read back = %+v, %v", a.Name, got, err)
+		}
+	}
+	rot, err := w.ws.RotateAutomationSecret(w.wsID, fresh.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := raw(fresh.ID); !strings.HasPrefix(v, sealedSecretPrefix) || strings.Contains(v, rot.NewSecret) {
+		t.Fatalf("rotated secret stored unsealed: %q", v)
+	}
+	// Signed deliveries still fire.
+	if n, _, _ := w.ws.FireWebhookAutomations("deploys", "x", []byte(`{}`), http.Header{"X-Signature-256": {signedHook(old.NewSecret, `{}`)}}); n != 1 {
+		t.Errorf("sealed secret did not verify: fired %d", n)
+	}
+	// Under another key the secret can't be opened, and nothing verifies.
+	w.store.secretKey = bytes.Repeat([]byte{9}, 32)
+	if got, _ := w.store.GetAutomation(w.wsID, old.ID); got.WebhookSecret != "" || !got.WebhookSecretSet {
+		t.Errorf("wrong key read back %+v", got)
 	}
 }
