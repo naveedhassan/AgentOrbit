@@ -26,8 +26,11 @@ type executionController interface {
 	// interruptExecution aborts the execution's running turn.
 	interruptExecution(ctx context.Context, execID string) error
 	// endExecution settles a worker that reported done but whose turn did not
-	// end: it aborts the turn and, if that does not end it, completes the execution.
-	endExecution(ctx context.Context, execID string) error
+	// end: it aborts the turn and, if that does not end it, completes the
+	// execution. turnStart is the StartedAt of the turn that reported done;
+	// when the execution has started another turn since (it was resumed),
+	// nothing happens. nil skips that check.
+	endExecution(ctx context.Context, execID string, turnStart *time.Time) error
 	// recentMessages returns the text of the last n messages of a live session.
 	recentMessages(ctx context.Context, execID string, n int) ([]string, error)
 }
@@ -72,16 +75,26 @@ func (o *Orchestrator) interruptExecution(ctx context.Context, execID string) er
 	return o.store.InsertStateLog(execID, StateExecuting, StateExecuting, "interrupted")
 }
 
+// laterTurn reports whether ex started a turn after turnStart: it was resumed
+// (message_agent, a PR route, an automation) after the turn that reported done.
+func laterTurn(ex *Execution, turnStart *time.Time) bool {
+	if turnStart == nil {
+		return false
+	}
+	return ex.StartedAt == nil || !ex.StartedAt.Equal(*turnStart)
+}
+
 // endStuckWait is how long an aborted turn gets to end by itself before the
 // execution is completed anyway.
 const endStuckWait = 20 * time.Second
 
 // endExecution ends an execution whose agent already said it was done but
 // whose turn is still running (the report is the agent's last word). It does
-// nothing if the execution is no longer executing.
-func (o *Orchestrator) endExecution(ctx context.Context, execID string) error {
+// nothing if the execution is no longer executing, or is running a later turn
+// than turnStart (see executionController).
+func (o *Orchestrator) endExecution(ctx context.Context, execID string, turnStart *time.Time) error {
 	ex, err := o.store.GetExecution(execID)
-	if err != nil || ex == nil || ex.State != StateExecuting {
+	if err != nil || ex == nil || ex.State != StateExecuting || laterTurn(ex, turnStart) {
 		return err
 	}
 	if _, sb, lerr := o.liveAgent(execID); lerr == nil {
@@ -98,7 +111,7 @@ func (o *Orchestrator) endExecution(ctx context.Context, execID string) error {
 			return ctx.Err()
 		}
 		ex, err = o.store.GetExecution(execID)
-		if err != nil || ex == nil || ex.State != StateExecuting {
+		if err != nil || ex == nil || ex.State != StateExecuting || laterTurn(ex, turnStart) {
 			return err
 		}
 	}

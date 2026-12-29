@@ -188,18 +188,20 @@ func TestMessageLeadFromWorkerReachesInbox(t *testing.T) {
 // ---- a worker that reported done ----
 
 type endRecorder struct {
-	mu  sync.Mutex
-	ids []string
+	mu     sync.Mutex
+	ids    []string
+	starts []*time.Time
 }
 
 func (r *endRecorder) interruptExecution(context.Context, string) error { return nil }
 func (r *endRecorder) recentMessages(context.Context, string, int) ([]string, error) {
 	return nil, nil
 }
-func (r *endRecorder) endExecution(_ context.Context, id string) error {
+func (r *endRecorder) endExecution(_ context.Context, id string, turnStart *time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.ids = append(r.ids, id)
+	r.starts = append(r.starts, turnStart)
 	return nil
 }
 func (r *endRecorder) ended() []string {
@@ -212,6 +214,7 @@ func TestDoneReportSchedulesEndingTheWorkerButProgressDoesNot(t *testing.T) {
 	w := newWSEnv(t)
 	ws, lead := w.newWorkstream(t, "10.0.0.2")
 	ex, _ := w.runningWorker(t, ws, lead)
+	w.setState(t, ex, StateExecuting, map[string]any{"started_at": time.Now().UTC().Format(timeFormat)})
 	task := w.store.ExecutionTaskID(ex.ID)
 	rec := &endRecorder{}
 	w.ws.ctl = rec
@@ -231,6 +234,12 @@ func TestDoneReportSchedulesEndingTheWorkerButProgressDoesNot(t *testing.T) {
 	if rec.ended()[0] != ex.ID {
 		t.Errorf("ended %v, want %s", rec.ended(), ex.ID)
 	}
+	rec.mu.Lock()
+	start := rec.starts[0]
+	rec.mu.Unlock()
+	if cur := w.get(t, ex.ID).StartedAt; start == nil || cur == nil || !start.Equal(*cur) {
+		t.Errorf("turn start passed = %v, want the reporting turn's %v", start, cur)
+	}
 	var graced bool
 	for _, d := range w.clock.Waits() {
 		graced = graced || d == workerDoneGrace
@@ -246,7 +255,7 @@ func TestEndExecutionAbortsThenCompletesAWorkerWhoseTurnWontEnd(t *testing.T) {
 	ex, _ := w.runningWorker(t, ws, lead)
 	_ = ws
 
-	if err := w.o.endExecution(context.Background(), ex.ID); err != nil {
+	if err := w.o.endExecution(context.Background(), ex.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	if ab := w.agent.abortList(); len(ab) != 1 || ab[0].SessionID != "ses-w" {
@@ -268,11 +277,42 @@ func TestEndExecutionLeavesAFinishedWorkerAlone(t *testing.T) {
 	ws, lead := w.newWorkstream(t, "10.0.0.2")
 	ex, _ := w.runningWorker(t, ws, lead)
 	w.setState(t, ex, StateCompleted, nil)
-	if err := w.o.endExecution(context.Background(), ex.ID); err != nil {
+	if err := w.o.endExecution(context.Background(), ex.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(w.agent.abortList()) != 0 {
 		t.Error("a worker whose turn already ended must not be aborted")
+	}
+}
+
+// A worker resumed after its done report (a PR fix, a message) runs a new
+// turn; the end scheduled for the old turn must leave it alone.
+func TestEndExecutionLeavesAResumedWorkerAlone(t *testing.T) {
+	w := newWSEnv(t)
+	ws, lead := w.newWorkstream(t, "10.0.0.2")
+	ex, _ := w.runningWorker(t, ws, lead)
+	_ = ws
+	reported := time.Now().Add(-time.Minute).UTC()
+	resumed := time.Now().UTC()
+	w.setState(t, ex, StateExecuting, map[string]any{"started_at": resumed.Format(timeFormat)})
+
+	if err := w.o.endExecution(context.Background(), ex.ID, &reported); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.agent.abortList()) != 0 {
+		t.Error("the resumed turn was aborted")
+	}
+	if got := w.get(t, ex.ID); got.State != StateExecuting {
+		t.Errorf("state = %s, want executing", got.State)
+	}
+
+	// The same turn is still ended.
+	cur := w.get(t, ex.ID).StartedAt
+	if err := w.o.endExecution(context.Background(), ex.ID, cur); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.get(t, ex.ID); got.State != StateCompleted {
+		t.Errorf("state = %s, want completed", got.State)
 	}
 }
 

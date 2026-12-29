@@ -180,9 +180,16 @@ func (w *WorkstreamManager) endWorkerAfterDone(execID string) {
 	if w.ctl == nil || w.store.ExecutionRole(execID) != RoleWorker {
 		return
 	}
+	// The turn that reported done. If the worker is resumed within the grace
+	// (a message, a PR fix, an automation), the new turn must not be ended.
+	var turnStart *time.Time
+	if ex, err := w.store.GetExecution(execID); err == nil && ex != nil && ex.StartedAt != nil {
+		t := *ex.StartedAt
+		turnStart = &t
+	}
 	go func() {
 		<-w.clock.After(workerDoneGrace)
-		if err := w.ctl.endExecution(context.Background(), execID); err != nil {
+		if err := w.ctl.endExecution(context.Background(), execID, turnStart); err != nil {
 			log.Printf("exec %s: end after done report: %v", execID[:8], err)
 		}
 	}()
