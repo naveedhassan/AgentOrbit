@@ -34,7 +34,7 @@ type MCPProxy struct {
 	redact        *RedactionEngine
 	cfg           *Config
 	sseSessionsMu sync.RWMutex
-	sseSessions   map[string]*sseSession // keyed by sandbox ID
+	sseSessions   map[string]*sseSession // keyed by streamKey(sandbox ID, service)
 	mcpSessionsMu sync.RWMutex
 	mcpSessions   map[string]string // sandbox ID + "/" + service → MCP-Session-Id from upstream
 	builtins      map[string]BuiltinMCP
@@ -190,13 +190,14 @@ func (p *MCPProxy) handleSSEOpen(w http.ResponseWriter, r *http.Request, service
 		ch:   make(chan string, 32),
 		done: make(chan struct{}),
 	}
+	key := streamKey(sandboxID, service)
 	p.sseSessionsMu.Lock()
-	p.sseSessions[sandboxID] = sess
+	p.sseSessions[key] = sess
 	p.sseSessionsMu.Unlock()
 	defer func() {
 		p.sseSessionsMu.Lock()
-		if p.sseSessions[sandboxID] == sess {
-			delete(p.sseSessions, sandboxID)
+		if p.sseSessions[key] == sess {
+			delete(p.sseSessions, key)
 		}
 		p.sseSessionsMu.Unlock()
 		close(sess.done)
@@ -252,7 +253,7 @@ func (p *MCPProxy) handleSSEMessage(w http.ResponseWriter, r *http.Request, sb *
 	applyServer(req, res)
 	// Forward the MCP session ID if one was established by a prior initialize
 	// call. Sessions are per sandbox and server: each upstream has its own.
-	sessionKey := sandboxID + "/" + service
+	sessionKey := streamKey(sandboxID, service)
 	p.mcpSessionsMu.RLock()
 	if sid := p.mcpSessions[sessionKey]; sid != "" {
 		req.Header.Set("MCP-Session-Id", sid)
@@ -261,6 +262,7 @@ func (p *MCPProxy) handleSSEMessage(w http.ResponseWriter, r *http.Request, sb *
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
+		log.Printf("mcp proxy: %s for sandbox %s: %v", service, sandboxID, err)
 		writeJSONError(w, "upstream: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -285,7 +287,7 @@ func (p *MCPProxy) handleSSEMessage(w http.ResponseWriter, r *http.Request, sb *
 				Code: -32001, Message: p.refusedMessage(r.Context(), sb.UserID, res, resp.StatusCode)}})
 			msg = []string{string(reply)}
 		}
-		p.replyMessages(w, sandboxID, msg)
+		p.replyMessages(w, sandboxID, service, msg)
 		return
 	}
 
@@ -318,7 +320,7 @@ func (p *MCPProxy) handleSSEMessage(w http.ResponseWriter, r *http.Request, sb *
 		}
 	}
 
-	p.replyMessages(w, sandboxID, messages)
+	p.replyMessages(w, sandboxID, service, messages)
 }
 
 // maxSSEEventSize bounds one upstream SSE event. A tools/list reply is one
@@ -348,9 +350,15 @@ func readFirstSSEData(r io.Reader) (string, error) {
 	return strings.Join(data, "\n"), nil
 }
 
-// replyMessages hands JSON-RPC replies back to the caller: through the open
-// legacy SSE stream when there is one, else inline in the HTTP response.
-func (p *MCPProxy) replyMessages(w http.ResponseWriter, sandboxID string, messages []string) {
+// streamKey names one sandbox's state for one MCP server: its open legacy SSE
+// stream and its upstream session ID. A sandbox talks to several servers (its
+// connectors plus the built-in orchestrator), and each has its own of both.
+func streamKey(sandboxID, service string) string { return sandboxID + "/" + service }
+
+// replyMessages hands JSON-RPC replies back to the caller: through the
+// sandbox's open legacy SSE stream for this service when there is one, else
+// inline in the HTTP response.
+func (p *MCPProxy) replyMessages(w http.ResponseWriter, sandboxID, service string, messages []string) {
 	// Check if an SSE GET stream is already registered for legacy SSE transport.
 	// Wait up to 200ms for it — opencode (legacy SSE) sends GET and POST nearly
 	// simultaneously, but opencode (Streamable HTTP / type:"remote") sends POST only.
@@ -358,7 +366,7 @@ func (p *MCPProxy) replyMessages(w http.ResponseWriter, sandboxID string, messag
 	deadline := time.Now().Add(200 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		p.sseSessionsMu.RLock()
-		sess = p.sseSessions[sandboxID]
+		sess = p.sseSessions[streamKey(sandboxID, service)]
 		p.sseSessionsMu.RUnlock()
 		if sess != nil {
 			break
@@ -533,7 +541,7 @@ func (p *MCPProxy) serveBuiltin(w http.ResponseWriter, r *http.Request, b Builti
 		reply["result"] = result
 	}
 	out, _ := json.Marshal(reply)
-	p.replyMessages(w, sb.ID, []string{string(out)})
+	p.replyMessages(w, sb.ID, service, []string{string(out)})
 }
 
 type rpcError struct {

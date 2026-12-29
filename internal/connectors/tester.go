@@ -26,6 +26,12 @@ func ApplyAuth(h http.Header, srv Server, token string) {
 	for _, k := range names {
 		h.Set(k, srv.Headers[k])
 	}
+	if token == "" {
+		// No token (a probe before one is known): send no auth header at all.
+		// An empty "Bearer " is a malformed header, and servers such as GitHub's
+		// answer it with 400 instead of the 401 that says "needs a token".
+		return
+	}
 	switch srv.AuthType {
 	case AuthNone:
 	case AuthBasic:

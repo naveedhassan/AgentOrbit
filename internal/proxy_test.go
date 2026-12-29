@@ -526,6 +526,62 @@ func TestMCPProxySSELegacyBridgeRoutesReplyThroughOpenStream(t *testing.T) {
 	}
 }
 
+// An open legacy SSE stream belongs to one server. A sandbox has several
+// remote servers (a factory's connectors plus the built-in orchestrator), so a
+// reply from server b must never be routed into server a's stream: b's client
+// would wait forever for its answer (e.g. initialize) and the agent would see
+// none of b's tools.
+func TestMCPProxySSEStreamsArePerServer(t *testing.T) {
+	p := newProxyEnv(t)
+	p.addServer(t, "a", p.upstream.URL+"/a")
+	p.addServer(t, "b", p.upstream.URL+"/b")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", p.srv.URL+"/mcp-proxy/a/sse", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	br := bufio.NewReader(resp.Body)
+	// Wait for a's endpoint event: its stream is registered.
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read a's stream: %v", err)
+		}
+		if strings.HasPrefix(line, "data: /mcp-proxy/a/sse") {
+			break
+		}
+	}
+
+	code, body, _ := p.do(t, "POST", "/mcp-proxy/b/sse", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
+	if code != http.StatusOK || !strings.Contains(body, `"ok":true`) {
+		t.Fatalf("POST to b = %d %q, want b's reply inline (it has no stream of its own)", code, body)
+	}
+
+	// Nothing for b may arrive on a's stream.
+	got := make(chan string, 1)
+	go func() {
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if strings.HasPrefix(line, "data: ") {
+				got <- line
+				return
+			}
+		}
+	}()
+	select {
+	case line := <-got:
+		t.Errorf("b's reply went to a's stream: %q", line)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
 // Each upstream server keeps its own MCP session ID within one sandbox.
 func TestMCPProxySessionIDsPerServer(t *testing.T) {
 	p := newProxyEnv(t)

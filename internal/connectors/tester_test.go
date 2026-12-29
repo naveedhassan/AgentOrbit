@@ -232,3 +232,21 @@ func TestStoreRecordTestAndListConnectionsFor(t *testing.T) {
 		t.Errorf("empty account replaced the stored one: %+v", c)
 	}
 }
+
+// Without a token (an admin probing a new server), no auth header is sent:
+// an empty "Bearer " is malformed, and GitHub answers it with 400 rather than
+// the 401 the probe reads as "the server wants a token".
+func TestApplyAuthWithoutTokenSendsNoAuthHeader(t *testing.T) {
+	for _, auth := range []string{AuthBearer, AuthBasic, AuthAPIKey} {
+		h := http.Header{}
+		ApplyAuth(h, Server{AuthType: auth, Headers: map[string]string{"X-Toolsets": "repos"}}, "")
+		if h.Get("Authorization") != "" || h.Get("X-API-Key") != "" || h.Get("X-Toolsets") != "repos" {
+			t.Errorf("%s: headers = %v", auth, h)
+		}
+	}
+	h := http.Header{}
+	ApplyAuth(h, Server{AuthType: AuthBearer}, "tok")
+	if h.Get("Authorization") != "Bearer tok" {
+		t.Errorf("with a token: %v", h)
+	}
+}
