@@ -1,12 +1,15 @@
 package internal
 
 import (
+	"context"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"agentorbit/factories"
+	"agentorbit/internal/connectors"
 	"agentorbit/internal/factory"
 )
 
@@ -236,5 +239,146 @@ func TestPublishWithSchedulerHookDoesNotDeadlock(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("publish + list hung (template reload hook deadlock)")
+	}
+}
+
+// publishFactory stores files as a new user factory's published version.
+func publishFactory(t *testing.T, reg *factory.Registry, name string, files map[string][]byte) {
+	t.Helper()
+	rec, err := reg.Store().Create(name, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Store().SaveDraft(rec.ID, files); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Store().Publish(rec.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// connectorsFactoryFiles lists github (in the catalog), datadog (not) and a
+// legacy remote mcpServers entry, wiki (not in the catalog either).
+func connectorsFactoryFiles() map[string][]byte {
+	return map[string][]byte{
+		"factory.yaml": []byte(`schemaVersion: "0.2.0"
+name: Mine
+repositories: []
+workerDefaults:
+  model: m1
+  mcpServers:
+    wiki: {url: "https://wiki.example/mcp", headers: {X-Token: nope}}
+x-agentorbit:
+  connectors:
+    github: required
+    datadog: required
+    sentry: optional
+`),
+		"workers/lead/worker.md":   []byte("---\nworkerRole: foreman\n---\nLead.\n"),
+		"workers/worker/worker.md": []byte("---\nx-agentorbit:\n  connectors: [github]\n---\nWorker.\n"),
+	}
+}
+
+func TestFactoriesRouteShowsConnectorsAndWarnings(t *testing.T) {
+	c := newConnectorsAPI(t)
+	reg := seedFactories(t, c.e, c.s.workstreams)
+	publishFactory(t, reg, "mine", connectorsFactoryFiles())
+
+	var list []FactorySummary
+	decodeData(t, do(c.s, "GET", "/api/factories", "tok-a", "").Body.Bytes(), &list)
+	have := map[string]FactorySummary{}
+	for _, f := range list {
+		have[f.Name] = f
+	}
+	// Built-ins: the four that push and open PRs need GitHub; the others nothing.
+	for _, id := range []string{"feature-work", "maintenance-triage", "personal-review", "self-improving"} {
+		f := have[id]
+		if len(f.Connectors) != 1 || f.Connectors[0] != (factory.Need{Name: "github", Required: true}) ||
+			len(f.UnknownConnectors) != 0 || len(f.LegacyMCPWarnings) != 0 {
+			t.Errorf("%s connectors = %+v", id, f.FactoryConnectors)
+		}
+	}
+	for _, id := range []string{"research", "non-repo"} {
+		if f := have[id]; f.Connectors == nil || len(f.Connectors) != 0 || f.UnknownConnectors == nil {
+			t.Errorf("%s connectors = %+v, want empty lists", id, f.FactoryConnectors)
+		}
+	}
+	mine := have["mine"]
+	want := []factory.Need{{Name: "datadog", Required: true}, {Name: "github", Required: true}, {Name: "sentry"}, {Name: "wiki"}}
+	if !reflect.DeepEqual(mine.Connectors, want) {
+		t.Errorf("mine connectors = %+v", mine.Connectors)
+	}
+	if !reflect.DeepEqual(mine.UnknownConnectors, []string{"datadog", "wiki"}) {
+		t.Errorf("mine unknown = %v", mine.UnknownConnectors)
+	}
+	if len(mine.LegacyMCPWarnings) != 1 || !strings.Contains(mine.LegacyMCPWarnings[0], "mcpServers.wiki: its url and headers are ignored") {
+		t.Errorf("mine legacy warnings = %v", mine.LegacyMCPWarnings)
+	}
+
+	// The editor's version view says the same.
+	var vv factory.VersionView
+	decodeData(t, do(c.s, "GET", "/api/factories/mine/versions/current", "tok-a", "").Body.Bytes(), &vv)
+	if !reflect.DeepEqual(vv.Connectors, want) || !reflect.DeepEqual(vv.UnknownConnectors, []string{"datadog", "wiki"}) || len(vv.LegacyMCPWarnings) != 1 {
+		t.Errorf("version view = %+v %v %v", vv.Connectors, vv.UnknownConnectors, vv.LegacyMCPWarnings)
+	}
+
+	// Catalog membership is read when shown: adding datadog clears it.
+	ctx := context.Background()
+	if err := c.conns.PutServer(ctx, connectors.Server{Name: "datadog", URL: "https://dd.example/mcp", AuthType: connectors.AuthBearer}); err != nil {
+		t.Fatal(err)
+	}
+	decodeData(t, do(c.s, "GET", "/api/factories/mine/versions/current", "tok-a", "").Body.Bytes(), &vv)
+	if !reflect.DeepEqual(vv.UnknownConnectors, []string{"wiki"}) {
+		t.Errorf("unknown after adding datadog = %v", vv.UnknownConnectors)
+	}
+}
+
+func TestConnectorsRoutesNameFactories(t *testing.T) {
+	c := newConnectorsAPI(t)
+	reg := seedFactories(t, c.e, c.s.workstreams)
+	publishFactory(t, reg, "mine", connectorsFactoryFiles())
+
+	views, _, _ := c.list(t, "tok-a")
+	var gh []string
+	for _, n := range views["github"].NeededBy {
+		if !n.Required {
+			t.Errorf("github needed_by %+v: want required", n)
+		}
+		gh = append(gh, n.Factory)
+	}
+	if strings.Join(gh, ",") != "feature-work,maintenance-triage,mine,personal-review,self-improving" {
+		t.Errorf("github needed_by = %v", gh)
+	}
+	if nb := views["sentry"].NeededBy; len(nb) != 1 || nb[0] != (neededByView{Factory: "mine", Required: false}) {
+		t.Errorf("sentry needed_by = %+v", nb)
+	}
+	if nb := views["docs"].NeededBy; nb == nil || len(nb) != 0 {
+		t.Errorf("docs needed_by = %#v, want []", nb)
+	}
+
+	// Admins: factories naming servers missing from the catalog.
+	if w := do(c.s, "GET", "/api/connectors/unknown", "tok-a", ""); w.Code != http.StatusForbidden {
+		t.Errorf("non-admin unknown = %d", w.Code)
+	}
+	w := do(c.s, "GET", "/api/connectors/unknown", "tok-admin", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("unknown = %d %s", w.Code, w.Body)
+	}
+	var unknown []unknownConnectorView
+	decodeData(t, w.Body.Bytes(), &unknown)
+	if !reflect.DeepEqual(unknown, []unknownConnectorView{{Factory: "mine", Name: "datadog", Required: true}, {Factory: "mine", Name: "wiki"}}) {
+		t.Errorf("unknown = %+v", unknown)
+	}
+
+	// Removing a server names the factories that list it.
+	w = do(c.s, "DELETE", "/api/connectors/sentry", "tok-admin", "")
+	var res removeResult
+	decodeData(t, w.Body.Bytes(), &res)
+	if w.Code != http.StatusOK || !reflect.DeepEqual(res.Factories, []string{"mine"}) {
+		t.Errorf("remove sentry = %d %+v", w.Code, res)
+	}
+	decodeData(t, do(c.s, "GET", "/api/connectors/unknown", "tok-admin", "").Body.Bytes(), &unknown)
+	if len(unknown) != 3 || unknown[2] != (unknownConnectorView{Factory: "mine", Name: "wiki"}) || unknown[1].Name != "sentry" {
+		t.Errorf("unknown after removing sentry = %+v", unknown)
 	}
 }

@@ -272,3 +272,29 @@ func TestResumeIdleWorkerIsLongLivedAndCapChecked(t *testing.T) {
 		t.Errorf("resumed %s, want %s", r.ids[0], ex.ID)
 	}
 }
+
+// A lead naming a server its worker already gets from the factory (here
+// github) adds nothing, so the empty allow-list must not refuse the worker.
+// Seen live: the lead then did the task itself, skipping the git proxy.
+func TestStartWorkerMCPTheTemplateAlreadyHasNeedsNoAllowList(t *testing.T) {
+	w := newWSEnv(t)
+	_, lead := w.newWorkstream(t, "10.0.0.2")
+	tmpl := w.tmpls.Get(w.workerTmpl)
+	if tmpl == nil {
+		t.Fatalf("no worker template %s", w.workerTmpl)
+	}
+	tmpl.Connectors = append(tmpl.Connectors, "github")
+	task := newTask(t, w, lead, `{"title":"a"}`)
+
+	if _, err := w.call(t, lead, "start_worker", `{"task_id":"`+task.ID+`","brief":"b","mcp":["github","context7"]}`); err == nil || !strings.Contains(err.Error(), `"context7"`) {
+		t.Fatalf("a server the template lacks still needs the allow-list: err = %v", err)
+	}
+	out, err := w.call(t, lead, "start_worker", `{"task_id":"`+task.ID+`","brief":"b","mcp":["github"]}`)
+	if err != nil {
+		t.Fatalf("server the template has: %v", err)
+	}
+	id := out.(map[string]any)["execution_id"].(string)
+	if cfg := w.store.GetExecutionAgentConfig(id); len(cfg.MCP) != 0 {
+		t.Errorf("stored override = %+v, want none (the template already grants github)", cfg)
+	}
+}

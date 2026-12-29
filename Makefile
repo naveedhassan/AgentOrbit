@@ -61,7 +61,7 @@ logs:
 	docker compose logs -f orchestrator
 
 # Build seed binary, copy into the running orchestrator container, and run it.
-# Usage: make seed-credential ARGS="-service foo -auth-type Bearer -token xxx -base-url http://... -templates bar"
+# Usage: make seed-credential ARGS="-service foo -auth-type Bearer -token xxx -base-url https://..."
 seed-credential:
 	GOOS=linux GOARCH=amd64 go build -o /tmp/seed-credential ./cmd/seed-credential
 	docker cp /tmp/seed-credential agentorbit-orchestrator-1:/tmp/seed-credential

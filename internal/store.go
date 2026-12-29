@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"agentorbit/internal/connectors"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -302,6 +304,18 @@ func (s *Store) createTables() error {
 	}
 	if err := s.migrateHosts(); err != nil {
 		return err
+	}
+
+	// MCP connectors: the catalog, connections, and which connection each
+	// proxied call used.
+	if err := connectors.Migrate(s.db); err != nil {
+		return err
+	}
+	s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('proxy_audit_log') WHERE name='connection_id'").Scan(&count)
+	if count == 0 {
+		if _, err := s.db.Exec("ALTER TABLE proxy_audit_log ADD COLUMN connection_id TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("add proxy_audit_log.connection_id column: %w", err)
+		}
 	}
 
 	return nil

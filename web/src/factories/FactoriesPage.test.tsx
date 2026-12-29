@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, screen, waitFor } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { FactoriesPage } from './FactoriesPage'
 import { renderWithQuery, reply, stubApi } from '../workspace/testutil'
@@ -193,5 +193,43 @@ describe('FactoriesPage', () => {
     fireEvent.click(screen.getByText('Import imported.zip'))
     await waitFor(() => expect(calls.some((c) => c.url === '/api/factories/import')).toBe(true))
     expect(calls.find((c) => c.url === '/api/factories/import')!.body).toBeInstanceOf(FormData)
+  })
+
+  it("shows the factory's connectors, flags unknown ones and explains legacy mcpServers", async () => {
+    stubApi({
+      'GET /api/factories?all=1': [mine],
+      'GET /api/factories/mine/versions/current': version({
+        connectors: [
+          { name: 'datadog', required: true },
+          { name: 'github', required: true },
+          { name: 'wiki', required: false },
+        ],
+        unknown_connectors: ['datadog', 'wiki'],
+        legacy_mcp_warnings: ['mcpServers.wiki: its url and headers are ignored; agents reach the connectors catalog entry named "wiki".'],
+      }),
+    })
+    renderAt('/factories/mine')
+    const panel = await screen.findByLabelText('Connectors')
+    expect(within(panel).getByRole('heading', { name: 'Connectors' })).toBeTruthy()
+    const gh = screen.getByTestId('factory-connector-github')
+    expect(within(gh).getByText('required')).toHaveClass('chip', 'a')
+    expect(within(gh).queryByText('not in the catalog')).toBeNull()
+    expect(within(screen.getByTestId('factory-connector-wiki')).getByText('optional')).toBeTruthy()
+    expect(within(screen.getByTestId('factory-connector-datadog')).getByText('not in the catalog')).toHaveClass('chip', 'warn')
+    const notes = within(panel).getAllByRole('note').map((n) => n.textContent)
+    expect(notes).toEqual([
+      "datadog isn't in the connectors catalog. Workstreams from this factory can't start until an admin adds it.",
+      "wiki isn't in the connectors catalog. Agents run without it.",
+      'mcpServers.wiki: its url and headers are ignored; agents reach the connectors catalog entry named "wiki".',
+    ])
+    expect(within(panel).getAllByRole('link', { name: 'connectors catalog' })[0]).toHaveAttribute('href', '/connectors')
+  })
+
+  it('says when a factory uses no connectors', async () => {
+    stubApi({ 'GET /api/factories?all=1': [mine], 'GET /api/factories/mine/versions/current': version() })
+    renderAt('/factories/mine')
+    const panel = await screen.findByLabelText('Connectors')
+    expect(panel.textContent).toContain("None: agents get only AgentOrbit's own tools.")
+    expect(within(panel).queryAllByRole('note')).toHaveLength(0)
   })
 })

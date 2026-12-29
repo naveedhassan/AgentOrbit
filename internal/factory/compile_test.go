@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -111,5 +112,71 @@ func TestMaterializeRewritesTemplatesFromAnOlderFormat(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(oc); !strings.Contains(string(b), "kept") {
 		t.Errorf("current template rewritten: %s", b)
+	}
+}
+
+func TestCompileConnectors(t *testing.T) {
+	c, err := Compile(&Version{ID: "c0ffee12", Files: mustRead(t, "testdata/valid/connectors"), Status: StatusPublished}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for worker, want := range map[string][]string{
+		"lead":   {"github", "sentry"}, // absent: inherits all
+		"coder":  {"github"},           // narrowed
+		"helper": {},                   // []: none
+		"reader": {"docs", "sentry"},   // a legacy remote entry counts; github is not on its list
+	} {
+		if got := c.Workers[worker].Connectors; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s connectors = %#v, want %#v", worker, got, want)
+		}
+	}
+	if err := Materialize(c); err != nil {
+		t.Fatal(err)
+	}
+	mcp := func(worker string) map[string]map[string]any {
+		b, err := os.ReadFile(filepath.Join(c.Workers[worker].Dir, "opencode.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var oc struct {
+			MCP map[string]map[string]any `json:"mcp"`
+		}
+		if err := json.Unmarshal(b, &oc); err != nil {
+			t.Fatal(err)
+		}
+		return oc.MCP
+	}
+	if m := mcp("coder"); len(m) != 2 || m["github"]["url"] != "http://orchestrator:8080/mcp-proxy/github/sse" ||
+		m["github"]["type"] != "remote" || m[BuiltinMCPServer]["url"] != OrchestratorMCPURL {
+		t.Errorf("coder mcp = %v", m)
+	}
+	if m := mcp("helper"); len(m) != 1 || m[BuiltinMCPServer] == nil {
+		t.Errorf("helper mcp = %v, want only the orchestrator", m)
+	}
+	// The legacy entry's url and headers are dropped: the proxy decides.
+	if m := mcp("reader"); m["docs"]["url"] != ConnectorProxyURL("docs") || m["docs"]["headers"] != nil || m["github"] != nil {
+		t.Errorf("reader mcp = %v", m)
+	}
+}
+
+func TestMaterializeRewritesFormat2Templates(t *testing.T) {
+	c, err := Compile(&Version{ID: "c0ffee12", Files: mustRead(t, "testdata/valid/connectors"), Status: StatusPublished}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cw := c.Workers["reader"]
+	os.MkdirAll(cw.Dir, 0755)
+	// What format 2 wrote: the factory's own url and headers.
+	os.WriteFile(filepath.Join(cw.Dir, "opencode.json"), []byte(`{"mcp":{"docs":{"type":"remote","url":"https://docs.example.com/mcp"}}}`), 0644)
+	os.WriteFile(filepath.Join(cw.Dir, formatFile), []byte("2\n"), 0644)
+	if err := Materialize(c); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(cw.Dir, "opencode.json"))
+	if strings.Contains(string(b), "docs.example.com") || !strings.Contains(string(b), ConnectorProxyURL("docs")) {
+		t.Errorf("format 2 template not rewritten: %s", b)
+	}
+	if f, _ := os.ReadFile(filepath.Join(cw.Dir, formatFile)); strings.TrimSpace(string(f)) != "3" {
+		t.Errorf("format = %q", f)
 	}
 }

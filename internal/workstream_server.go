@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"agentorbit/internal/connectors"
 	"agentorbit/internal/factory"
 )
 
@@ -26,7 +28,10 @@ func (s *Server) registerWorkstreamRoutes() {
 
 // SetWorkstreams replaces the workstream manager (main wires the one it also
 // gives to the sandbox manager).
-func (s *Server) SetWorkstreams(w *WorkstreamManager) { s.workstreams = w }
+func (s *Server) SetWorkstreams(w *WorkstreamManager) {
+	s.workstreams = w
+	s.wireConnectorResolver()
+}
 
 type createWorkstreamRequest struct {
 	Title   string `json:"title"`
@@ -44,6 +49,8 @@ type createWorkstreamRequest struct {
 func (s *Server) handleWorkstreams(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/") // api workstreams [id [sub]]
 	switch {
+	case len(parts) == 3 && parts[2] == "preflight" && r.Method == http.MethodPost:
+		s.handleWorkstreamPreflight(w, r)
 	case len(parts) == 2:
 		switch r.Method {
 		case http.MethodPost:
@@ -310,42 +317,159 @@ func (s *Server) writeWorkstreamView(w http.ResponseWriter, ws *Workstream) {
 	writeJSON(w, http.StatusOK, workstreamView{ws, st, pinned, newer})
 }
 
+// createFactory returns the published factory version a create (or
+// preflight) request names: its factory, else its starter, else the default
+// factory. nil when factories are not enabled and none is named. msg is a
+// 400 answer.
+func (s *Server) createFactory(factoryName, starter string) (c *factory.Compiled, msg string) {
+	name := factoryName
+	if name == "" {
+		name = starter
+	}
+	reg := s.workstreams.Factories()
+	if reg == nil {
+		if name != "" {
+			return nil, "factories are not enabled"
+		}
+		return nil, ""
+	}
+	if name == "" {
+		name = DefaultFactory
+	}
+	c, err := reg.Published(name)
+	if err != nil {
+		return nil, "unknown factory"
+	}
+	return c, ""
+}
+
+// workstreamPreflight checks the factory's connectors and the repository for
+// the user (connectors.Preflighter). Without a catalog (no
+// CREDENTIAL_MASTER_KEY) there is nothing to check: it can start.
+func (s *Server) workstreamPreflight(ctx context.Context, userID string, c *factory.Compiled, repoURL string) (connectors.PreflightResult, error) {
+	if s.preflight == nil {
+		return connectors.PreflightResult{Connectors: []connectors.PreflightConnector{}, CanStart: true}, nil
+	}
+	var needs []connectors.Need
+	if c != nil {
+		for _, n := range c.Factory.ConnectorNeeds() {
+			needs = append(needs, connectors.Need{Name: n.Name, Required: n.Required})
+		}
+	}
+	res, err := s.preflight.Preflight(ctx, userID, needs, repoURL)
+	if err != nil {
+		return res, err
+	}
+	s.applySharedRepoPolicy(userID, &res)
+	return res, nil
+}
+
+// applySharedRepoPolicy fails the repository check when the repository is
+// reachable only with the shared GitHub connection and the user may not use
+// it there (SharedRepoPolicy: not an admin, not in GITHUB_REPO_ALLOWLIST).
+// Creating the workstream would be refused, so the wizard must not show the
+// repository as ready.
+func (s *Server) applySharedRepoPolicy(userID string, res *connectors.PreflightResult) {
+	rc := res.Repo
+	if rc == nil || !rc.OK || rc.CheckedWith != connectors.SourceShared {
+		return
+	}
+	owner, name, ok := strings.Cut(rc.Repo, "/")
+	if !ok {
+		return
+	}
+	repo := GitRepo{Owner: owner, Name: name}
+	if repoAllowed(s.cfg.GitHubRepoAllowlist, repo) || s.store.UserIsAdmin(userID) {
+		return
+	}
+	rc.OK = false
+	rc.Error = sharedRepoRefused(repo).Error()
+	res.CanStart = false
+}
+
+// handleWorkstreamPreflight serves POST /api/workstreams/preflight
+// {factory, repo_url}: what the wizard shows under the chosen factory, and
+// whether Start is allowed. People only: an agent has no use for it.
+func (s *Server) handleWorkstreamPreflight(w http.ResponseWriter, r *http.Request) {
+	if !s.humanOnly(w, r) {
+		return
+	}
+	var req struct {
+		Factory string `json:"factory"`
+		Starter string `json:"starter"`
+		RepoURL string `json:"repo_url"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSONError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	c, msg := s.createFactory(req.Factory, req.Starter)
+	if msg != "" {
+		writeJSONError(w, msg, http.StatusBadRequest)
+		return
+	}
+	res, err := s.workstreamPreflight(r.Context(), userFrom(r).ID, c, req.RepoURL)
+	if err != nil {
+		log.Printf("workstream preflight: %v", err)
+		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// writePreflightConflict answers a create that can't start: 409 with the
+// reason and the same body as the preflight route, so the wizard can show
+// the checklist.
+func writePreflightConflict(w http.ResponseWriter, res connectors.PreflightResult) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	json.NewEncoder(w).Encode(map[string]any{
+		"ok": false, "error": "This workstream can't start yet: " + res.Problem() + ".", "data": res,
+	})
+}
+
 func (s *Server) handleCreateWorkstream(w http.ResponseWriter, r *http.Request) {
 	var req createWorkstreamRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-	settings := map[string]any{}
-	name := req.Factory
-	if name == "" {
-		name = req.Starter
+	if strings.TrimSpace(req.Title) == "" {
+		writeJSONError(w, "title is required", http.StatusBadRequest)
+		return
 	}
+	c, msg := s.createFactory(req.Factory, req.Starter)
+	if msg != "" {
+		writeJSONError(w, msg, http.StatusBadRequest)
+		return
+	}
+	settings := map[string]any{}
 	versionID := ""
-	if reg := s.workstreams.Factories(); reg != nil {
-		if name == "" {
-			name = DefaultFactory
-		}
-		c, err := reg.Published(name)
-		if err != nil {
-			writeJSONError(w, "unknown factory", http.StatusBadRequest)
-			return
-		}
+	if c != nil {
 		versionID = c.Version.ID
 		settings = factorySettings(c.Factory.XAgentOrbit)
-	} else if name != "" {
-		writeJSONError(w, "factories are not enabled", http.StatusBadRequest)
-		return
 	}
 	if req.Autonomy != "" {
 		settings["autonomy"] = req.Autonomy
 	}
-	if err := s.checkWorkstreamRepo(userFrom(r), req.RepoURL); err != nil {
+	if err := s.checkWorkstreamRepo(r.Context(), userFrom(r), req.RepoURL); err != nil {
 		code := http.StatusForbidden
 		if errors.Is(err, ErrInvalidWorkstream) {
 			code = http.StatusBadRequest
 		}
 		writeJSONError(w, strings.TrimPrefix(err.Error(), ErrInvalidWorkstream.Error()+": "), code)
+		return
+	}
+	// The same check the wizard ran: a required connector or the repository
+	// may have changed since, or the caller skipped the wizard.
+	pre, err := s.workstreamPreflight(r.Context(), userFrom(r).ID, c, req.RepoURL)
+	if err != nil {
+		log.Printf("create workstream: preflight: %v", err)
+		writeJSONError(w, "Internal error", http.StatusInternalServerError)
+		return
+	}
+	if !pre.CanStart {
+		writePreflightConflict(w, pre)
 		return
 	}
 	ws, err := s.workstreams.CreateWorkstreamFrom(userFrom(r).ID, req.Title, req.RepoURL, req.Goal, versionID, settings)
@@ -498,7 +622,7 @@ func (s *Server) handleFactoriesList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, []FactorySummary{})
 		return
 	}
-	list, err := publishedFactories(reg)
+	list, err := publishedFactories(reg, s.knownConnectors(r.Context()))
 	if err != nil {
 		log.Printf("list factories: %v", err)
 		writeJSONError(w, "Internal error", http.StatusInternalServerError)
@@ -519,7 +643,7 @@ func (s *Server) handleFactoryEditor(w http.ResponseWriter, r *http.Request) {
 			return u.ID
 		}
 		return ""
-	}}
+	}, UnknownConnectors: s.unknownConnectors}
 	h.ServeHTTP(w, r)
 }
 
@@ -585,10 +709,12 @@ func (s *Server) handleWorkstreamFileComment(w http.ResponseWriter, r *http.Requ
 
 // checkWorkstreamRepo decides whether u may start a workstream on repoURL.
 // The workstream's agents clone and push it, and open PRs on it, with the
-// orchestrator's GitHub token, so a user who is not an admin may use only the
-// repositories an admin allowed (GITHUB_REPO_ALLOWLIST). A repoURL that is
-// not owner/repo is invalid for everyone (ErrInvalidWorkstream).
-func (s *Server) checkWorkstreamRepo(u *User, repoURL string) error {
+// owner's GitHub connection or else the shared one, an admin's token. A user
+// who is not an admin and has no GitHub connection of their own may use only
+// the repositories an admin allowed (GITHUB_REPO_ALLOWLIST); the git proxy and
+// the GitHub client apply the same rule on every call (SharedRepoPolicy). A
+// repoURL that is not owner/repo is invalid for everyone (ErrInvalidWorkstream).
+func (s *Server) checkWorkstreamRepo(ctx context.Context, u *User, repoURL string) error {
 	if strings.TrimSpace(repoURL) == "" {
 		return nil
 	}
@@ -602,7 +728,14 @@ func (s *Server) checkWorkstreamRepo(u *User, repoURL string) error {
 	if repoAllowed(s.cfg.GitHubRepoAllowlist, repo) {
 		return nil
 	}
-	return fmt.Errorf("%s/%s is not one of the repositories you may use: workstreams act on it with the orchestrator's GitHub token, so an admin must allow it (GITHUB_REPO_ALLOWLIST)", repo.Owner, repo.Name)
+	// The user's own GitHub connection acts as them; the preflight checks it
+	// can reach the repository. Only the shared connection is limited.
+	if u != nil && s.conns != nil {
+		if res, err := s.conns.Resolve(ctx, connectors.Caller{UserID: u.ID}, GitHubCredential); err == nil && res.Source == connectors.SourceYours {
+			return nil
+		}
+	}
+	return sharedRepoRefused(repo)
 }
 
 // repoAllowed reports whether repo matches an allowlist entry: "owner/repo"

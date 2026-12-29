@@ -169,7 +169,42 @@ func loadTemplate(dir string) (*AgentTemplate, error) {
 		return nil, fmt.Errorf("parse template.json: %w", err)
 	}
 	tmpl.Path = dir
+	for name := range RemoteMCPServers(dir) {
+		tmpl.Connectors = append(tmpl.Connectors, name)
+	}
+	sort.Strings(tmpl.Connectors)
 	return tmpl, nil
+}
+
+// builtinMCPService is the MCP service the orchestrator serves in-process;
+// it is not a catalog server.
+const builtinMCPService = "orchestrator"
+
+// RemoteMCPServers returns the remote entries (name → url) of the mcp map in
+// dir/opencode.json, without the built-in orchestrator service. These are
+// the servers an old-style template's agents call through /mcp-proxy.
+func RemoteMCPServers(dir string) map[string]string {
+	data, err := os.ReadFile(filepath.Join(dir, "opencode.json"))
+	if err != nil {
+		return nil
+	}
+	var oc struct {
+		MCP map[string]struct {
+			Type string `json:"type"`
+			URL  string `json:"url"`
+		} `json:"mcp"`
+	}
+	if json.Unmarshal(data, &oc) != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for name, e := range oc.MCP {
+		if name == builtinMCPService || e.Type == "local" || (e.Type != "remote" && e.URL == "") {
+			continue
+		}
+		out[name] = e.URL
+	}
+	return out
 }
 
 func ValidateTemplate(path string) []error {

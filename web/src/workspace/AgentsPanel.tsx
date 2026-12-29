@@ -2,6 +2,21 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api'
 import { useAgents } from '../hooks'
 import { RUNNING_STATES, statusText, stClass } from './status'
+import type { AgentMCP } from '../types'
+
+/** How the dock names a server's connection: "github (yours)", "docs (no sign-in)". */
+const SOURCE_LABEL: Record<string, string> = {
+  yours: 'yours',
+  shared: 'shared',
+  no_auth: 'no sign-in',
+  none: 'not connected',
+  not_in_catalog: 'not in catalog',
+}
+
+function mcpLabel(m: AgentMCP): string {
+  const src = SOURCE_LABEL[m.source]
+  return src ? `${m.name} (${src})` : m.name
+}
 
 /** Dock "Agents": "N running" with Stop all, then one row per agent with the model and skills it runs with. */
 export function AgentsPanel({ wsId }: { wsId: string }) {
@@ -45,7 +60,7 @@ export function AgentsPanel({ wsId }: { wsId: string }) {
               {a.model_source === 'override' && ' (override)'}
             </div>
             <div className="num">Skills: {a.skills.length ? a.skills.join(', ') : 'template default'}</div>
-            {a.mcp.length > 0 && <div className="num">MCP: {a.mcp.join(', ')}</div>}
+            {a.mcp.length > 0 && <div className="num">MCP: {a.mcp.map(mcpLabel).join(', ')}</div>}
             {a.error && (
               <div className="num error agent-error" data-testid="agent-error">
                 {a.error}

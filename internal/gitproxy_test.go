@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"agentorbit/internal/connectors"
 )
 
 const testGitToken = "ghp_real_secret_token"
@@ -96,29 +99,45 @@ func (f *fakeGitHub) branches(t *testing.T) string {
 	return mustGit(t, f.bare, "for-each-ref", "--format=%(refname)")
 }
 
+// newGitHubConns returns a connectors store over store's database with the
+// built-in github server and, when sharedToken is set, its shared connection.
+func newGitHubConns(t *testing.T, store *Store, sharedToken string) *connectors.Store {
+	t.Helper()
+	ctx := context.Background()
+	if err := connectors.SeedBuiltins(ctx, store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	conns := connectors.NewStore(store.DB(), testConnKey)
+	if sharedToken != "" {
+		if _, err := conns.PutConnection(ctx, GitHubCredential, "", sharedToken, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return conns
+}
+
 type gitEnv struct {
 	*wsEnv
-	gh    *fakeGitHub
-	proxy *httptest.Server
-	ws    *Workstream
-	creds *memCredStore
+	gh     *fakeGitHub
+	proxy  *httptest.Server
+	ws     *Workstream
+	worker *Sandbox
+	conns  *connectors.Store
 }
 
 // newGitEnv: a workstream for https://github.com/o/r whose worker sandbox sits
-// at 127.0.0.1, a git proxy in front of the fake upstream, and the token in
-// the credential store.
+// at 127.0.0.1, a git proxy in front of the fake upstream, and the token as
+// the shared github connection.
 func newGitEnv(t *testing.T) *gitEnv {
 	t.Helper()
 	gh := newFakeGitHub(t)
 	w := newWSEnv(t)
 	ws, lead := w.newWorkstream(t, "10.0.0.2")
-	_, _ = w.addWorkerSandbox(t, ws, lead, "127.0.0.1")
-	creds := &memCredStore{creds: map[string]*Credential{
-		GitHubCredential: {ServiceName: GitHubCredential, AuthType: "bearer", Token: []byte(testGitToken)},
-	}}
-	px := httptest.NewServer(NewGitProxy(w.store, creds, gh.srv.URL))
+	_, worker := w.addWorkerSandbox(t, ws, lead, "127.0.0.1")
+	conns := newGitHubConns(t, w.store, testGitToken)
+	px := httptest.NewServer(NewGitProxy(w.store, conns, gh.srv.URL))
 	t.Cleanup(px.Close)
-	return &gitEnv{wsEnv: w, gh: gh, proxy: px, ws: ws, creds: creds}
+	return &gitEnv{wsEnv: w, gh: gh, proxy: px, ws: ws, worker: worker, conns: conns}
 }
 
 func (g *gitEnv) remote() string { return g.proxy.URL + "/git-proxy/" + g.ws.ID + "/o/r" }
@@ -207,7 +226,7 @@ func TestGitProxyRefusesForeignSandboxAndRepo(t *testing.T) {
 		t.Errorf("bogus service = %d, want 403", c)
 	}
 	// A request from an IP with no sandbox.
-	p := NewGitProxy(g.store, g.creds, g.gh.srv.URL)
+	p := NewGitProxy(g.store, g.conns, g.gh.srv.URL)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/git-proxy/"+g.ws.ID+"/o/r"+svc, nil)
 	req.RemoteAddr = "203.0.113.9:1234"
@@ -215,16 +234,18 @@ func TestGitProxyRefusesForeignSandboxAndRepo(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Errorf("unknown sandbox = %d, want 401", rec.Code)
 	}
-	// No token stored.
-	delete(g.creds.creds, GitHubCredential)
+	// Neither the owner nor a shared github connection.
+	if err := g.conns.DeleteConnection(context.Background(), GitHubCredential, ""); err != nil {
+		t.Fatal(err)
+	}
 	resp, err := http.Get(g.proxy.URL + "/git-proxy/" + g.ws.ID + "/o/r" + svc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	msg, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(msg), "no github credential") {
-		t.Errorf("no token = %d %q, want 503 naming the missing credential", resp.StatusCode, msg)
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(msg), "not connected") || !strings.Contains(string(msg), "Connectors page") {
+		t.Errorf("no token = %d %q, want 503 naming the missing connection and the fix", resp.StatusCode, msg)
 	}
 }
 
@@ -243,7 +264,7 @@ func TestGitProxyGzipPushBody(t *testing.T) {
 		w.WriteHeader(200)
 	}))
 	defer capture.Close()
-	px := httptest.NewServer(NewGitProxy(g.store, g.creds, capture.URL))
+	px := httptest.NewServer(NewGitProxy(g.store, g.conns, capture.URL))
 	defer px.Close()
 
 	zero := strings.Repeat("0", 40)
@@ -450,10 +471,7 @@ func TestOpenPRStoresURLOnWorkersTask(t *testing.T) {
 	ws, lead := w.newWorkstream(t, "10.0.0.2")
 	_, worker := w.addWorkerSandbox(t, ws, lead, "10.0.0.3")
 	api := newFakeGitHubAPI(t)
-	creds := &memCredStore{creds: map[string]*Credential{
-		GitHubCredential: {ServiceName: GitHubCredential, Token: []byte(testGitToken)},
-	}}
-	w.mcp.SetPROpener(NewGitHubClient(creds, api.srv.URL))
+	w.mcp.SetPROpener(NewGitHubClient(newGitHubConns(t, w.store, testGitToken), api.srv.URL).PROpeners())
 
 	res, err := w.call(t, worker, "open_pr", `{"title":"Add feature","body":"details"}`)
 	if err != nil {
@@ -500,8 +518,7 @@ func TestOpenPRRefusals(t *testing.T) {
 		t.Errorf("unconfigured: %v", err)
 	}
 	api := newFakeGitHubAPI(t)
-	creds := &memCredStore{creds: map[string]*Credential{}}
-	w.mcp.SetPROpener(NewGitHubClient(creds, api.srv.URL))
+	w.mcp.SetPROpener(NewGitHubClient(newGitHubConns(t, w.store, ""), api.srv.URL).PROpeners())
 
 	if _, err := w.call(t, lead, "open_pr", `{"title":"x"}`); err == nil || !strings.Contains(err.Error(), "not available to a lead") {
 		t.Errorf("lead: %v", err)
@@ -512,11 +529,183 @@ func TestOpenPRRefusals(t *testing.T) {
 	if _, err := w.call(t, worker, "open_pr", `{"title":" "}`); err == nil {
 		t.Error("blank title accepted")
 	}
-	if _, err := w.call(t, worker, "open_pr", `{"title":"x"}`); err == nil || !strings.Contains(err.Error(), "credential") {
+	if _, err := w.call(t, worker, "open_pr", `{"title":"x"}`); err == nil || !strings.Contains(err.Error(), "not connected") {
 		t.Errorf("no token: %v", err)
 	}
 	if len(api.prs) != 0 {
 		t.Errorf("PRs opened = %d, want 0", len(api.prs))
+	}
+}
+
+// GitHub calls for a workstream use its owner's github connection, else the
+// shared one, and fail with a message naming the fix when there is neither.
+func TestGitHubCallsUseOwnerConnectionThenShared(t *testing.T) {
+	w := newWSEnv(t)
+	ctx := context.Background()
+	alice := newTestAccount(t, w.store, "alice", "tok-a", false)
+	bob := newTestAccount(t, w.store, "bob", "tok-b", false)
+	conns := newGitHubConns(t, w.store, "shared-tok")
+	if _, err := conns.PutConnection(ctx, GitHubCredential, alice.ID, "alice-tok", "@alice"); err != nil {
+		t.Fatal(err)
+	}
+	newWS := func(owner string) *Workstream {
+		ws, err := w.ws.CreateWorkstream(owner, "w", "https://github.com/o/r", "g")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ws
+	}
+	wsAlice, wsBob, wsNobody := newWS(alice.ID), newWS(bob.ID), newWS("")
+	api := newFakeGitHubAPI(t)
+	api.pulls = map[int]map[string]any{7: {"number": 7, "state": "open", "head": map[string]string{"sha": "s"}}}
+	sources := NewGitHubClient(conns, api.srv.URL).PRSources()
+	authAs := func(ws *Workstream) (string, error) {
+		_, err := sources(ws).GetPR(ctx, GitRepo{"o", "r"}, 7)
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		got := api.auth
+		api.auth = ""
+		return got, err
+	}
+
+	for name, c := range map[string]struct {
+		ws   *Workstream
+		want string
+	}{
+		"owner connection wins over shared": {wsAlice, "Bearer alice-tok"},
+		"shared when the owner has none":    {wsBob, "Bearer shared-tok"},
+		"shared for an ownerless run":       {wsNobody, "Bearer shared-tok"},
+	} {
+		if got, err := authAs(c.ws); err != nil || got != c.want {
+			t.Errorf("%s: auth = %q, %v; want %q", name, got, err, c.want)
+		}
+		if !sources(c.ws).HasToken() {
+			t.Errorf("%s: HasToken false", name)
+		}
+	}
+
+	// Neither: a clear error, and GitHub is never called.
+	if err := conns.DeleteConnection(ctx, GitHubCredential, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, ws := range []*Workstream{wsBob, wsNobody} {
+		got, err := authAs(ws)
+		if !errors.Is(err, connectors.ErrNotConnected) || !strings.Contains(err.Error(), "Connectors page") || got != "" {
+			t.Errorf("no connection: auth = %q, err = %v; want ErrNotConnected naming the Connectors page", got, err)
+		}
+		if sources(ws).HasToken() {
+			t.Error("HasToken true with no connection")
+		}
+	}
+	if got, err := authAs(wsAlice); err != nil || got != "Bearer alice-tok" {
+		t.Errorf("owner after shared removed: auth = %q, %v", got, err)
+	}
+
+	// open_pr opens the PR as the workstream's owner.
+	w.mcp.SetPROpener(NewGitHubClient(conns, api.srv.URL).PROpeners())
+	lead := w.get(t, wsAlice.LeadExecutionID)
+	leadSB := w.newSandbox(t, lead, "10.0.0.20")
+	w.setState(t, lead, StateExecuting, map[string]any{"sandbox_id": leadSB.ID})
+	_, worker := w.addWorkerSandbox(t, wsAlice, leadSB, "10.0.0.21")
+	if _, err := w.call(t, worker, "open_pr", `{"title":"t"}`); err != nil {
+		t.Fatal(err)
+	}
+	api.mu.Lock()
+	if api.auth != "Bearer alice-tok" {
+		t.Errorf("open_pr auth = %q, want alice's token", api.auth)
+	}
+	api.mu.Unlock()
+}
+
+// The git proxy pushes with the sandbox owner's connection, else the shared one.
+func TestGitProxyUsesSandboxOwnersConnection(t *testing.T) {
+	g := newGitEnv(t)
+	ctx := context.Background()
+	alice := newTestAccount(t, g.store, "alice", "tok-a", false)
+	bob := newTestAccount(t, g.store, "bob", "tok-b", false)
+	// The shared token is one the upstream refuses; alice's is the real one.
+	if _, err := g.conns.PutConnection(ctx, GitHubCredential, "", "shared-tok", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.conns.PutConnection(ctx, GitHubCredential, alice.ID, testGitToken, "@alice"); err != nil {
+		t.Fatal(err)
+	}
+	fetchAs := func(userID string) (int, string) {
+		if _, err := g.store.DB().Exec(`UPDATE sandboxes SET user_id = ? WHERE id = ?`, userID, g.worker.ID); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Get(g.remote() + "/info/refs?service=git-upload-pack")
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		g.gh.mu.Lock()
+		defer g.gh.mu.Unlock()
+		last := ""
+		if n := len(g.gh.auth); n > 0 {
+			last = g.gh.auth[n-1]
+		}
+		return resp.StatusCode, last
+	}
+	if code, auth := fetchAs(alice.ID); code != 200 || auth != "x-access-token:"+testGitToken {
+		t.Errorf("owner = %d %q, want 200 with alice's token", code, auth)
+	}
+	if code, auth := fetchAs(bob.ID); code != http.StatusUnauthorized || auth != "x-access-token:shared-tok" {
+		t.Errorf("owner without a connection = %d %q, want the shared token", code, auth)
+	}
+	// GitHub refused the shared token: the shared connection shows failing on
+	// the Connectors page; alice's working one is untouched.
+	if shared, _ := g.conns.GetConnection(ctx, GitHubCredential, ""); shared == nil || shared.Status != connectors.StatusFailing ||
+		!strings.Contains(shared.LastError, "401") || !strings.Contains(shared.LastError, "git git-upload-pack") {
+		t.Errorf("shared after a refused fetch = %+v", shared)
+	}
+	if mine, _ := g.conns.GetConnection(ctx, GitHubCredential, alice.ID); mine == nil || mine.Status != connectors.StatusConnected {
+		t.Errorf("alice's connection = %+v", mine)
+	}
+}
+
+// A GitHub REST call refused with 401 marks the connection it used failing,
+// so the Connectors page shows it even when only PR calls break.
+func TestGitHubClientMarksRefusedConnectionFailing(t *testing.T) {
+	w := newWSEnv(t)
+	ctx := context.Background()
+	alice := newTestAccount(t, w.store, "alice", "tok-a", false)
+	conns := newGitHubConns(t, w.store, "shared-tok")
+	if _, err := conns.PutConnection(ctx, GitHubCredential, alice.ID, "alice-revoked", "@alice"); err != nil {
+		t.Fatal(err)
+	}
+	api := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer alice-revoked":
+			rw.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(rw, `{"message":"Bad credentials"}`)
+		case "Bearer shared-tok":
+			rw.WriteHeader(http.StatusForbidden) // a permission problem, not a bad token
+			io.WriteString(rw, `{"message":"Resource not accessible"}`)
+		}
+	}))
+	t.Cleanup(api.Close)
+	gh := NewGitHubClient(conns, api.URL)
+
+	if _, err := gh.For(connectors.Caller{UserID: alice.ID}).GetPR(ctx, GitRepo{"o", "r"}, 7); err == nil {
+		t.Fatal("GetPR with a revoked token succeeded")
+	}
+	mine, _ := conns.GetConnection(ctx, GitHubCredential, alice.ID)
+	if mine == nil || mine.Status != connectors.StatusFailing || !strings.Contains(mine.LastError, "401") ||
+		!strings.Contains(mine.LastError, "GET /repos/o/r/pulls/7") || strings.Contains(mine.LastError, "alice-revoked") {
+		t.Errorf("alice's connection after a 401 = %+v", mine)
+	}
+	if shared, _ := conns.GetConnection(ctx, GitHubCredential, ""); shared.Status != connectors.StatusConnected {
+		t.Errorf("shared connection changed by alice's 401: %+v", shared)
+	}
+
+	// 403 is a permission answer, not a refused token: the connection stays.
+	if _, err := gh.For(connectors.Caller{}).ListChecks(ctx, GitRepo{"o", "r"}, "abc"); err == nil {
+		t.Fatal("ListChecks with a 403 succeeded")
+	}
+	if shared, _ := conns.GetConnection(ctx, GitHubCredential, ""); shared.Status != connectors.StatusConnected {
+		t.Errorf("shared connection after a 403 = %+v", shared)
 	}
 }
 

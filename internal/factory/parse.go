@@ -149,6 +149,7 @@ func Parse(files map[string][]byte) (*Factory, []Problem) {
 	}
 	p.checkRules()
 	p.resolveInheritance()
+	p.checkConnectors()
 	return f, p.sorted()
 }
 
@@ -353,6 +354,7 @@ func (p *parser) decodeX(d *doc) XAgentOrbit {
 	if x.CeilingTimeout != nil && x.CeilingTimeout.Duration <= 0 {
 		p.add(d.path, at("ceilingTimeout"), "%s.ceilingTimeout must be positive", ExtensionKey)
 	}
+	p.checkConnectorSpec(d, &x)
 	return x
 }
 

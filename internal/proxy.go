@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"agentorbit/internal/connectors"
 )
 
 type sseSession struct {
@@ -22,20 +25,35 @@ type sseSession struct {
 }
 
 type MCPProxy struct {
-	credStore     CredentialStore
+	credStore     CredentialStore   // non-MCP secrets, served by /api/credentials
+	conns         *connectors.Store // the connectors catalog (nil without a master key)
+	resolver      connectors.Resolver
+	usage         connectionUsage
+	tmpls         *TemplateRegistry
 	store         *Store
 	redact        *RedactionEngine
 	cfg           *Config
 	sseSessionsMu sync.RWMutex
-	sseSessions   map[string]*sseSession // keyed by sandbox ID
+	sseSessions   map[string]*sseSession // keyed by streamKey(sandbox ID, service)
 	mcpSessionsMu sync.RWMutex
-	mcpSessions   map[string]string // sandbox ID → MCP-Session-Id from upstream
+	mcpSessions   map[string]string // sandbox ID + "/" + service → MCP-Session-Id from upstream
 	builtins      map[string]BuiltinMCP
 }
 
-func NewMCPProxy(credStore CredentialStore, store *Store, redact *RedactionEngine, cfg *Config) *MCPProxy {
-	return &MCPProxy{
+// connectionUsage records how a connection's calls went (connectors.Store).
+type connectionUsage interface {
+	MarkUsed(ctx context.Context, id string) error
+	MarkFailing(ctx context.Context, id, reason string) error
+}
+
+// NewMCPProxy serves /mcp-proxy/<service>/... to sandboxes. Upstream servers
+// and tokens come from the connectors catalog (conns may be nil: then only
+// built-in services work); tmpls supplies each sandbox's allowed servers.
+func NewMCPProxy(credStore CredentialStore, conns *connectors.Store, tmpls *TemplateRegistry, store *Store, redact *RedactionEngine, cfg *Config) *MCPProxy {
+	p := &MCPProxy{
 		credStore:   credStore,
+		conns:       conns,
+		tmpls:       tmpls,
 		store:       store,
 		redact:      redact,
 		cfg:         cfg,
@@ -43,6 +61,10 @@ func NewMCPProxy(credStore CredentialStore, store *Store, redact *RedactionEngin
 		mcpSessions: make(map[string]string),
 		builtins:    make(map[string]BuiltinMCP),
 	}
+	if conns != nil {
+		p.resolver, p.usage = conns, conns
+	}
+	return p
 }
 
 // RegisterBuiltin serves service in-process: /mcp-proxy/<service>/... is
@@ -67,7 +89,7 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if b := p.builtins[service]; b != nil {
-		p.auditLogProxyCall(sb.ID, p.resolveExecutionID(sb.ID), service, tool)
+		p.auditLogProxyCall(sb.ID, p.resolveExecutionID(sb.ID), service, tool, "")
 		p.serveBuiltin(w, r, b, sb, service, tool)
 		return
 	}
@@ -77,38 +99,32 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, "no credential for service: "+service, http.StatusNotFound)
 		return
 	}
-	cred, err := p.credStore.GetCredential(service)
-	if err != nil {
-		log.Printf("mcp proxy: get credential %s: %v", service, err)
-		writeJSONError(w, "credential lookup failed", http.StatusBadGateway)
-		return
-	}
-	if cred == nil {
-		writeJSONError(w, "no credential for service: "+service, http.StatusNotFound)
+	if p.resolver == nil {
+		writeJSONError(w, service+" is not available: the connectors catalog is not configured on the orchestrator", http.StatusNotFound)
 		return
 	}
 
-	if err := p.checkTemplateAccess(sb.TemplateID, cred); err != nil {
+	execID := p.resolveExecutionID(sb.ID)
+	res, err := p.resolver.Resolve(r.Context(), callerForSandbox(p.tmpls, p.store, sb, execID), service)
+	switch {
+	case errors.Is(err, connectors.ErrNotAllowed):
 		writeJSONError(w, err.Error(), http.StatusForbidden)
 		return
+	case errors.Is(err, connectors.ErrNotConnected), errors.Is(err, connectors.ErrUnknownServer):
+		writeJSONError(w, err.Error(), http.StatusNotFound)
+		return
+	case err != nil:
+		log.Printf("mcp proxy: resolve %s: %v", service, err)
+		writeJSONError(w, "connector lookup failed", http.StatusBadGateway)
+		return
 	}
-
-	var upstreamBaseURL string
-	if len(cred.Scopes) > 0 {
-		var scopes struct {
-			BaseURL string `json:"base_url"`
-		}
-		if json.Unmarshal(cred.Scopes, &scopes) == nil && scopes.BaseURL != "" {
-			upstreamBaseURL = scopes.BaseURL
-		}
-	}
+	upstreamBaseURL := res.Server.URL
 	if upstreamBaseURL == "" {
 		writeJSONError(w, "no upstream URL configured for service: "+service, http.StatusBadGateway)
 		return
 	}
 
-	execID := p.resolveExecutionID(sb.ID)
-	p.auditLogProxyCall(sb.ID, execID, service, tool)
+	p.auditLogProxyCall(sb.ID, execID, service, tool, res.ConnectionID)
 
 	// SSE bridge: opencode uses the legacy SSE transport (GET to open stream,
 	// POST to send messages). Context7 and other modern MCP servers use
@@ -118,7 +134,7 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (tool == "sse" || tool == "message") && r.Method == "POST" {
-		p.handleSSEMessage(w, r, sb.ID, upstreamBaseURL, cred)
+		p.handleSSEMessage(w, r, sb, service, res)
 		return
 	}
 
@@ -133,9 +149,22 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pr.SetURL(targetURL)
 			pr.Out.URL.Path = targetURL.Path + "/" + tool
 			pr.Out.Host = targetURL.Host
-			p.injectCredentials(pr.Out, cred)
+			applyServer(pr.Out, res)
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			p.recordUpstream(resp.Request.Context(), res, resp.StatusCode)
+			if refusedToken(res, resp.StatusCode) {
+				// Say which connection was refused and how to fix it, instead
+				// of passing on the upstream's own body.
+				msg, _ := json.Marshal(map[string]any{"ok": false, "error": p.refusedMessage(resp.Request.Context(), sb.UserID, res, resp.StatusCode)})
+				resp.Body.Close()
+				resp.Body = io.NopCloser(bytes.NewReader(msg))
+				resp.ContentLength = int64(len(msg))
+				resp.Header.Set("Content-Length", fmt.Sprint(len(msg)))
+				resp.Header.Set("Content-Type", "application/json")
+				resp.Header.Del("Content-Encoding")
+				return nil
+			}
 			if p.redact != nil {
 				if config := p.redact.Layer1Config(service); config != nil {
 					return p.redact.ModifyResponse(resp, config)
@@ -161,13 +190,14 @@ func (p *MCPProxy) handleSSEOpen(w http.ResponseWriter, r *http.Request, service
 		ch:   make(chan string, 32),
 		done: make(chan struct{}),
 	}
+	key := streamKey(sandboxID, service)
 	p.sseSessionsMu.Lock()
-	p.sseSessions[sandboxID] = sess
+	p.sseSessions[key] = sess
 	p.sseSessionsMu.Unlock()
 	defer func() {
 		p.sseSessionsMu.Lock()
-		if p.sseSessions[sandboxID] == sess {
-			delete(p.sseSessions, sandboxID)
+		if p.sseSessions[key] == sess {
+			delete(p.sseSessions, key)
 		}
 		p.sseSessionsMu.Unlock()
 		close(sess.done)
@@ -200,7 +230,8 @@ func (p *MCPProxy) handleSSEOpen(w http.ResponseWriter, r *http.Request, service
 // handleSSEMessage handles POST /mcp-proxy/{service}/sse — receives a JSON-RPC
 // message from opencode, forwards it to the upstream MCP server, and pipes the
 // response back to the waiting SSE GET stream.
-func (p *MCPProxy) handleSSEMessage(w http.ResponseWriter, r *http.Request, sandboxID, upstreamBaseURL string, cred *Credential) {
+func (p *MCPProxy) handleSSEMessage(w http.ResponseWriter, r *http.Request, sb *Sandbox, service string, res *connectors.Resolved) {
+	sandboxID := sb.ID
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeJSONError(w, "read body: "+err.Error(), http.StatusBadRequest)
@@ -212,34 +243,52 @@ func (p *MCPProxy) handleSSEMessage(w http.ResponseWriter, r *http.Request, sand
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, "POST", upstreamBaseURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", res.Server.URL, bytes.NewReader(body))
 	if err != nil {
 		writeJSONError(w, "build request: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	p.injectCredentials(req, cred)
-	// Forward the MCP session ID if one was established by a prior initialize call.
+	applyServer(req, res)
+	// Forward the MCP session ID if one was established by a prior initialize
+	// call. Sessions are per sandbox and server: each upstream has its own.
+	sessionKey := streamKey(sandboxID, service)
 	p.mcpSessionsMu.RLock()
-	if sid := p.mcpSessions[sandboxID]; sid != "" {
+	if sid := p.mcpSessions[sessionKey]; sid != "" {
 		req.Header.Set("MCP-Session-Id", sid)
 	}
 	p.mcpSessionsMu.RUnlock()
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
+		log.Printf("mcp proxy: %s for sandbox %s: %v", service, sandboxID, err)
 		writeJSONError(w, "upstream: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
+	p.recordUpstream(context.WithoutCancel(r.Context()), res, resp.StatusCode)
 
 	// Capture the MCP session ID from initialize responses and store it for
-	// subsequent requests from this sandbox.
+	// subsequent requests from this sandbox to this server.
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
 		p.mcpSessionsMu.Lock()
-		p.mcpSessions[sandboxID] = sid
+		p.mcpSessions[sessionKey] = sid
 		p.mcpSessionsMu.Unlock()
+	}
+
+	// The upstream refused the token: answer with a JSON-RPC error that names
+	// the connection and the fix, so the agent sees it like any tool error.
+	// (A 401 status could make an MCP client start its own OAuth flow.)
+	if refusedToken(res, resp.StatusCode) {
+		var msg []string
+		if id := rpcRequestID(body); id != nil {
+			reply, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": rpcError{
+				Code: -32001, Message: p.refusedMessage(r.Context(), sb.UserID, res, resp.StatusCode)}})
+			msg = []string{string(reply)}
+		}
+		p.replyMessages(w, sandboxID, service, msg)
+		return
 	}
 
 	// Parse the upstream response — it may be plain JSON or SSE-formatted JSON.
@@ -254,10 +303,10 @@ func (p *MCPProxy) handleSSEMessage(w http.ResponseWriter, r *http.Request, sand
 		if err != nil {
 			// Never drop a reply silently: the client would wait for it
 			// forever (opencode marks the server failed: "Failed to get tools").
-			log.Printf("mcp proxy: sandbox %s: read reply from %s: %v", sandboxID, upstreamBaseURL, err)
+			log.Printf("mcp proxy: %s for sandbox %s: read upstream reply: %v", service, sandboxID, err)
 			if id := rpcRequestID(body); id != nil {
 				reply, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": rpcError{
-					Code: -32603, Message: "MCP proxy could not read the MCP server's reply: " + err.Error()}})
+					Code: -32603, Message: "MCP proxy could not read " + service + "'s reply: " + err.Error()}})
 				msg = string(reply)
 			}
 		}
@@ -271,7 +320,7 @@ func (p *MCPProxy) handleSSEMessage(w http.ResponseWriter, r *http.Request, sand
 		}
 	}
 
-	p.replyMessages(w, sandboxID, messages)
+	p.replyMessages(w, sandboxID, service, messages)
 }
 
 // maxSSEEventSize bounds one upstream SSE event. A tools/list reply is one
@@ -301,9 +350,15 @@ func readFirstSSEData(r io.Reader) (string, error) {
 	return strings.Join(data, "\n"), nil
 }
 
-// replyMessages hands JSON-RPC replies back to the caller: through the open
-// legacy SSE stream when there is one, else inline in the HTTP response.
-func (p *MCPProxy) replyMessages(w http.ResponseWriter, sandboxID string, messages []string) {
+// streamKey names one sandbox's state for one MCP server: its open legacy SSE
+// stream and its upstream session ID. A sandbox talks to several servers (its
+// connectors plus the built-in orchestrator), and each has its own of both.
+func streamKey(sandboxID, service string) string { return sandboxID + "/" + service }
+
+// replyMessages hands JSON-RPC replies back to the caller: through the
+// sandbox's open legacy SSE stream for this service when there is one, else
+// inline in the HTTP response.
+func (p *MCPProxy) replyMessages(w http.ResponseWriter, sandboxID, service string, messages []string) {
 	// Check if an SSE GET stream is already registered for legacy SSE transport.
 	// Wait up to 200ms for it — opencode (legacy SSE) sends GET and POST nearly
 	// simultaneously, but opencode (Streamable HTTP / type:"remote") sends POST only.
@@ -311,7 +366,7 @@ func (p *MCPProxy) replyMessages(w http.ResponseWriter, sandboxID string, messag
 	deadline := time.Now().Add(200 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		p.sseSessionsMu.RLock()
-		sess = p.sseSessions[sandboxID]
+		sess = p.sseSessions[streamKey(sandboxID, service)]
 		p.sseSessionsMu.RUnlock()
 		if sess != nil {
 			break
@@ -344,27 +399,55 @@ func (p *MCPProxy) replyMessages(w http.ResponseWriter, sandboxID string, messag
 
 func (p *MCPProxy) CredStore() CredentialStore { return p.credStore }
 
-func (p *MCPProxy) checkTemplateAccess(templateID string, cred *Credential) error {
-	for _, t := range cred.AllowedTemplates {
-		if t == templateID || t == "*" {
-			return nil
-		}
-	}
-	return fmt.Errorf("template %s not allowed for service %s", templateID, cred.ServiceName)
+// Connectors returns the connectors catalog (nil when not configured).
+func (p *MCPProxy) Connectors() *connectors.Store { return p.conns }
+
+// applyServer adds the catalog server's fixed headers, then the token header
+// for its auth type (connectors.ApplyAuth).
+func applyServer(req *http.Request, res *connectors.Resolved) {
+	connectors.ApplyAuth(req.Header, res.Server, res.Token)
 }
 
-func (p *MCPProxy) injectCredentials(req *http.Request, cred *Credential) {
-	switch cred.AuthType {
-	case "None":
-	case "Bearer":
-		req.Header.Set("Authorization", "Bearer "+string(cred.Token))
-	case "Basic":
-		req.Header.Set("Authorization", "Basic "+string(cred.Token))
-	case "APIKey":
-		req.Header.Set("X-API-Key", string(cred.Token))
-	default:
-		req.Header.Set("Authorization", "Bearer "+string(cred.Token))
+// recordUpstream marks the connection failing when the upstream refused its
+// token, and used otherwise.
+func (p *MCPProxy) recordUpstream(ctx context.Context, res *connectors.Resolved, status int) {
+	if p.usage == nil || res.ConnectionID == "" {
+		return
 	}
+	var err error
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		err = p.usage.MarkFailing(ctx, res.ConnectionID, fmt.Sprintf("%s answered %d %s", res.Server.Name, status, http.StatusText(status)))
+	} else {
+		err = p.usage.MarkUsed(ctx, res.ConnectionID)
+	}
+	if err != nil {
+		log.Printf("mcp proxy: record %s connection use: %v", res.Server.Name, err)
+	}
+}
+
+// refusedToken reports whether the upstream refused the connection's token.
+func refusedToken(res *connectors.Resolved, status int) bool {
+	return res.ConnectionID != "" && (status == http.StatusUnauthorized || status == http.StatusForbidden)
+}
+
+// refusedMessage tells the agent (and through it the user) which connection
+// the upstream refused and where to fix it.
+func (p *MCPProxy) refusedMessage(ctx context.Context, userID string, res *connectors.Resolved, status int) string {
+	name := res.Server.DisplayName
+	if name == "" {
+		name = res.Server.Name
+	}
+	answer := fmt.Sprintf("%d %s", status, http.StatusText(status))
+	if res.Source == connectors.SourceShared {
+		return fmt.Sprintf("%s refused the shared connection's token (%s): an admin can replace it on the Connectors page, or connect your own there", name, answer)
+	}
+	whose := "the workstream owner's"
+	if p.conns != nil {
+		if u := p.conns.Username(ctx, userID); u != "" {
+			whose = "@" + u + "'s"
+		}
+	}
+	return fmt.Sprintf("%s refused %s token (%s): replace it on the Connectors page", name, whose, answer)
 }
 
 // rpcRequestID returns the id of a JSON-RPC request, or nil for a
@@ -379,11 +462,11 @@ func rpcRequestID(body []byte) json.RawMessage {
 	return m.ID
 }
 
-func (p *MCPProxy) auditLogProxyCall(sandboxID, execID, service, tool string) {
+func (p *MCPProxy) auditLogProxyCall(sandboxID, execID, service, tool, connectionID string) {
 	_, err := p.store.db.Exec(
-		`INSERT INTO proxy_audit_log (execution_id, sandbox_id, service, tool, timestamp)
-		 VALUES (?, ?, ?, ?, ?)`,
-		execID, sandboxID, service, tool, now().Format(timeFormat),
+		`INSERT INTO proxy_audit_log (execution_id, sandbox_id, service, tool, timestamp, connection_id)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		execID, sandboxID, service, tool, now().Format(timeFormat), connectionID,
 	)
 	if err != nil {
 		log.Printf("audit log: %v", err)
@@ -458,7 +541,7 @@ func (p *MCPProxy) serveBuiltin(w http.ResponseWriter, r *http.Request, b Builti
 		reply["result"] = result
 	}
 	out, _ := json.Marshal(reply)
-	p.replyMessages(w, sb.ID, []string{string(out)})
+	p.replyMessages(w, sb.ID, service, []string{string(out)})
 }
 
 type rpcError struct {

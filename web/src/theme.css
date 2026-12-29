@@ -338,5 +338,48 @@ ul.plain > li.card + li.card { margin-top: var(--space-3); }
 .agent-error { white-space: pre-wrap; word-break: break-word; margin-top: var(--space-1); }
 .contents { display: contents; }
 
+/* Connectors page (mockup-connectors-page.html): page title, underline tabs, server rows. */
+.connectors { max-width: 880px; }
+.page-head h1 { font: 600 var(--fs-lg)/var(--lh-tight) var(--font-display); margin-bottom: var(--space-1); }
+.tabs { display: flex; gap: var(--space-1); border-bottom: 1px solid var(--line); }
+.tabs [role="tab"] { display: inline-flex; align-items: center; min-height: var(--control-h); padding: 0 var(--space-5); margin-bottom: -1px; font: 500 var(--fs-sm)/var(--lh-tight) var(--font-body); color: var(--mute); text-decoration: none; background: none; border: 0; border-bottom: 2px solid transparent; cursor: pointer; }
+.tabs [role="tab"][aria-selected="true"] { color: var(--teal); border-bottom-color: var(--teal); }
+.conn-list > li.row { padding: var(--space-5) 0; gap: var(--space-5); }
+.conn-row strong { font-size: var(--fs-md); }
+.conn-row .st { margin-left: var(--space-2); vertical-align: 2px; }
+.conn-row .meta { font-size: var(--fs-sm); color: var(--mute); margin-top: var(--space-0); }
+.conn-row .acts { display: flex; gap: var(--space-2); flex-wrap: wrap; justify-content: flex-end; align-items: center; }
+.conn-row .actions { align-items: center; }
+.conn-row .error, .conn-row .ok-line { font-size: var(--fs-sm); margin-top: var(--space-2); }
+.ok-line { color: var(--green-ink); font-size: var(--fs-sm); margin-top: var(--space-5); }
+.connect-modal .hint { font-size: var(--fs-sm); color: var(--mute); margin: var(--space-2) 0 var(--space-5); }
+.connect-modal .move-warn { font-size: var(--fs-sm); color: var(--amber-ink); background: var(--amber-soft); border-radius: var(--radius-xs); padding: var(--space-2) var(--space-3); margin: 0 0 var(--space-5); }
+.connect-modal label + .hint { margin-top: calc(-1 * var(--space-2)); }
+/* Admin "Catalog & shared" tab and the Add server form. */
+.tabs [role="tab"] .st { margin-left: var(--space-2); }
+.catalog-foot { display: flex; margin-top: var(--space-5); }
+.server-form textarea { font: 400 var(--fs-sm)/var(--lh-body) var(--font-mono); resize: vertical; }
+.server-form input[readonly] { background: var(--bg); color: var(--mute); cursor: default; }
+.server-form input[readonly]:focus { outline: none; border-color: var(--edge); }
+/* Factories that name servers missing from the catalog (admin tab), and a factory's connectors (Factories page). */
+.connectors .card > .note { margin: var(--space-3) 0 0; }
+.factory-connectors .chips { margin-top: var(--space-1); }
+.factory-connectors .note { margin: var(--space-3) 0 0; font-size: var(--fs-sm); }
+/* The wizard's connectors check, and the way back to it from the Connectors page. */
+.connector-check { margin-top: var(--space-5); }
+.checklist { font-size: var(--fs-sm); }
+.checklist .check { display: flex; gap: var(--space-3); align-items: baseline; padding: var(--space-1) 0; }
+.checklist .mark { flex: none; width: var(--space-6); text-align: center; font-weight: 600; }
+.checklist .ok .mark { color: var(--green-ink); }
+.checklist .bad .mark { color: var(--red); }
+.checklist .warn .mark { color: var(--amber-ink); }
+.connector-check .hint { font-size: var(--fs-sm); margin-top: var(--space-2); }
+.back-link { display: inline-flex; align-items: center; min-height: var(--target-min); margin-bottom: var(--space-3); font-size: var(--fs-sm); }
+@media (max-width: 600px) {
+  /* Narrow screens: the actions go under the server's details. */
+  .conn-list > li.row { flex-direction: column; gap: var(--space-3); }
+  .conn-row .acts { justify-content: flex-start; }
+}
+
 /* A heading that opens its container adds no space above it (kept last so it wins over context rules). */
 :is(h1, h2, h3, h4):first-child { margin-top: 0; }

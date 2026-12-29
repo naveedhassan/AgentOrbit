@@ -300,6 +300,12 @@ type XAgentOrbit struct {
 	CeilingTimeout     *Duration         `yaml:"ceilingTimeout" json:"ceilingTimeout,omitempty"`
 	GoalPrompt         string            `yaml:"goalPrompt" json:"goalPrompt,omitempty"`
 	GoalHints          []string          `yaml:"goalHints" json:"goalHints,omitempty"`
+	// Connectors names the catalog MCP servers (Connectors page) agents may
+	// call. factory.yaml: a map of name → required | optional. worker.md: a
+	// list of names that narrows the factory's ([] = none); absent = inherit
+	// all. Not overlaid: a worker's Effective.XAgentOrbit keeps the factory's
+	// map, and its own list stays on Worker.XAgentOrbit.
+	Connectors *ConnectorSpec `yaml:"connectors" json:"connectors,omitempty"`
 }
 
 // MaxIdleTimeoutMinutes is the upper bound of idleTimeoutMinutes.

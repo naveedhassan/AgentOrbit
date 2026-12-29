@@ -337,7 +337,7 @@ func hostAPI(t *testing.T) (*Server, *hostEnv, *memCredStore) {
 	newTestAccount(t, h.store, "alice", "tok-a", false)
 	newTestAccount(t, h.store, "root", "tok-admin", true)
 	creds := &memCredStore{creds: map[string]*Credential{}}
-	s := NewServer(h.cfg, h.store, h.o, h.tmpls, nil, h.broker, NewMCPProxy(creds, h.store, nil, h.cfg), nil, nil, nil, nil, nil)
+	s := NewServer(h.cfg, h.store, h.o, h.tmpls, nil, h.broker, NewMCPProxy(creds, nil, h.tmpls, h.store, nil, h.cfg), nil, nil, nil, nil, nil)
 	s.SetHosts(NewHostService(h.store, creds, h.reg, h.sched))
 	return s, h, creds
 }

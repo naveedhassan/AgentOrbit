@@ -8,7 +8,7 @@ import (
 )
 
 // PRActor is the write side of GitHub the tracker uses for promotion and
-// auto-merge. GitHubClient implements it; a source that does not disables both.
+// auto-merge. GitHubAs implements it; a source that does not disables both.
 type PRActor interface {
 	Merge(ctx context.Context, repo GitRepo, number int, method string) error
 	ReadyForReview(ctx context.Context, nodeID string) error
@@ -97,12 +97,16 @@ func (t *PRTracker) routePREvent(prev, snap PRState, summary string) (routed boo
 
 // afterSnapshot runs the GitHub-calling follow-ups of a stored snapshot.
 func (t *PRTracker) afterSnapshot(ctx context.Context, prev *PRState, snap PRState) {
-	actor, _ := t.src.(PRActor)
-	if actor == nil || prev == nil {
+	if t.src == nil || prev == nil {
 		return
 	}
 	ws, err := t.ws.store.GetWorkstream(snap.WorkstreamID)
 	if err != nil || ws == nil {
+		return
+	}
+	src := t.src(ws) // as the workstream's owner
+	actor, _ := src.(PRActor)
+	if actor == nil {
 		return
 	}
 	repo, err := ParseGitRepo(ws.RepoURL)
@@ -114,10 +118,10 @@ func (t *PRTracker) afterSnapshot(ctx context.Context, prev *PRState, snap PRSta
 		return
 	}
 	if snap.State == PRMerged && prev.State != PRMerged {
-		t.promoteQueued(ctx, actor, snap.WorkstreamID, repo, st)
+		t.promoteQueued(ctx, src, actor, snap.WorkstreamID, repo, st)
 	}
 	if snap.State == PROpen && !prev.sameAs(snap) {
-		t.maybeAutoMerge(ctx, actor, repo, st, snap)
+		t.maybeAutoMerge(ctx, src, actor, repo, st, snap)
 	}
 }
 
@@ -131,7 +135,7 @@ func (s *Store) OpenPRCount(wsID string) (int, error) {
 
 // promoteQueued takes queued drafts (lowest number first) out of draft while
 // there is room under max_open_prs.
-func (t *PRTracker) promoteQueued(ctx context.Context, actor PRActor, wsID string, repo GitRepo, st WorkstreamSettings) {
+func (t *PRTracker) promoteQueued(ctx context.Context, src PRSource, actor PRActor, wsID string, repo GitRepo, st WorkstreamSettings) {
 	if st.MaxOpenPRs <= 0 {
 		return
 	}
@@ -147,7 +151,7 @@ func (t *PRTracker) promoteQueued(ctx context.Context, actor PRActor, wsID strin
 		if !r.Queued || r.State != PRDraft {
 			continue
 		}
-		info, err := t.src.GetPR(ctx, repo, r.Number)
+		info, err := src.GetPR(ctx, repo, r.Number)
 		if err != nil {
 			log.Printf("pr promote %s #%d: %v", wsID, r.Number, err)
 			continue
@@ -167,13 +171,13 @@ func (t *PRTracker) promoteQueued(ctx context.Context, actor PRActor, wsID strin
 	}
 }
 
-func (t *PRTracker) maybeAutoMerge(ctx context.Context, actor PRActor, repo GitRepo, st WorkstreamSettings, snap PRState) {
+func (t *PRTracker) maybeAutoMerge(ctx context.Context, src PRSource, actor PRActor, repo GitRepo, st WorkstreamSettings, snap PRState) {
 	if !AutoMergeEligible(st) || !st.AutoMerge.Enabled || snap.ReviewState != "approved" || snap.Checks != "success" || snap.Mergeable == "conflicting" {
 		return
 	}
 	// Re-read the PR: the head must still be the one that was reviewed, and
 	// GitHub's own verdict (when it gives one) must be "clean".
-	info, err := t.src.GetPR(ctx, repo, snap.Number)
+	info, err := src.GetPR(ctx, repo, snap.Number)
 	if err != nil {
 		log.Printf("auto-merge %s #%d: re-read: %v", snap.WorkstreamID, snap.Number, err)
 		return

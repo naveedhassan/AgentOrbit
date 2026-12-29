@@ -66,9 +66,16 @@ export interface AgentInfo {
   model: string
   model_source: 'override' | 'template'
   skills: string[]
-  mcp: string[]
+  /** MCP servers it may call (its template's, then its override's) and the connection each resolves to. */
+  mcp: AgentMCP[]
   idle?: boolean
   config: AgentConfig
+}
+
+/** One MCP server an agent may call. source is '' when the orchestrator has no connectors catalog. */
+export interface AgentMCP {
+  name: string
+  source: ConnectorSource | ''
 }
 
 export interface WaitingItem {
@@ -304,6 +311,16 @@ export interface FactorySummary {
   goal_hints: string[]
   settings: Partial<WorkstreamSettings>
   workers: string[]
+  connectors: FactoryConnector[]
+  /** Connector names that are not in the catalog. */
+  unknown_connectors: string[]
+  legacy_mcp_warnings: string[]
+}
+
+/** A catalog MCP server a factory lists (x-agentorbit.connectors, or a remote mcpServers name). */
+export interface FactoryConnector {
+  name: string
+  required: boolean
 }
 
 export type HostKind = 'local' | 'docker-ssh' | 'docker-tls'
@@ -424,4 +441,134 @@ export interface FactoryVersion {
   graph: BlueprintGraph | null
   /** The factory is built-in: read-only, duplicate to edit. */
   built_in?: boolean
+  /** Catalog MCP servers the factory uses, sorted by name (empty when factory.yaml can't be read). */
+  connectors?: FactoryConnector[]
+  /** Those of them that are not in the connectors catalog. */
+  unknown_connectors?: string[]
+  /** Remote mcpServers entries whose url and headers are not used. */
+  legacy_mcp_warnings?: string[]
+}
+
+/** The signed-in user (GET /api/me). Admin-only views show only when is_admin. */
+export interface Me {
+  id: string
+  username: string
+  is_admin: boolean
+}
+
+export type ConnectorAuthType = 'none' | 'bearer' | 'basic' | 'api_key'
+export type ConnectionStatus = 'connected' | 'failing'
+
+/** The signed-in user's own connection to a server. The token is never returned. */
+export interface MyConnection {
+  account: string // "@login", or "" when the server can't say
+  status: ConnectionStatus
+  last_error: string
+  last_used_at: string // "" when never used
+  created_at: string
+}
+
+/** One catalog server as the signed-in user sees it (GET /api/connectors). */
+export interface Connector {
+  name: string
+  display_name: string
+  auth_type: ConnectorAuthType
+  token_help: { url?: string; scopes: string[] }
+  built_in: boolean
+  mine: MyConnection | null
+  /** last_error is sent to admins only. */
+  shared: { account: string; status: ConnectionStatus; last_error?: string } | null
+  needed_by: { factory: string; required: boolean }[]
+  // Admins only: absent for everyone else.
+  url?: string
+  headers?: Record<string, string>
+  user_count?: number
+  /** Usernames with their own connection. */
+  users?: string[]
+}
+
+/** A catalog entry as an admin adds or edits it (POST /api/connectors, PUT /api/connectors/{name}). */
+export interface ServerInput {
+  name: string
+  display_name: string
+  url: string
+  auth_type: ConnectorAuthType
+  headers: Record<string, string>
+  token_help: { url?: string; scopes: string[] }
+}
+
+/** A catalog entry as the admin routes return it after a save. */
+export interface CatalogServer extends ServerInput {
+  built_in: boolean
+  user_count: number
+  users: string[]
+}
+
+/** PUT /api/connectors/{name}: the saved entry, and the connections deleted because its URL moved to another host. */
+export interface UpdateServerResult extends CatalogServer {
+  disconnected: { users: string[]; shared: boolean }
+}
+
+/** A probe that reached the server: its tools, or that it asks for a token. */
+export interface ProbeResult {
+  tools: string[]
+  account: string
+  needs_token: boolean
+  message: string
+}
+
+/** Who lost a connection when a server was removed. */
+export interface RemoveServerResult {
+  removed: string
+  users: string[]
+  had_shared: boolean
+  factories: string[]
+}
+
+/** Outcome of connecting or re-testing a connection. */
+export interface ConnectionResult {
+  account: string
+  status: ConnectionStatus
+  error: string
+}
+
+/** A published factory that lists a server missing from the catalog (admins: GET /api/connectors/unknown). */
+export interface UnknownConnector {
+  factory: string
+  name: string
+  required: boolean
+}
+
+/**
+ * Which connection a server resolves to for a user: their own, the shared one, none needed
+ * (no_auth), or missing (none: not connected; not_in_catalog: no such catalog entry).
+ */
+export type ConnectorSource = 'yours' | 'shared' | 'no_auth' | 'none' | 'not_in_catalog'
+
+/** One server a factory lists, as the wizard's check sees it. */
+export interface PreflightConnector {
+  name: string
+  required: boolean
+  source: ConnectorSource
+  /** The connection's account ("@login"), "" when unknown or not connected. */
+  account: string
+}
+
+/** Whether the GitHub connection the workstream would use can see its repository. */
+export interface RepoCheck {
+  /** owner/name */
+  repo: string
+  checked_with: 'yours' | 'shared' | 'none'
+  account: string
+  ok: boolean
+  /** Why not, naming whose token was used. */
+  error: string
+}
+
+/** POST /api/workstreams/preflight, and the body of a 409 from POST /api/workstreams. */
+export interface Preflight {
+  connectors: PreflightConnector[]
+  /** null: no repository, or not a GitHub one. */
+  repo: RepoCheck | null
+  can_start: boolean
 }

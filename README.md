@@ -87,7 +87,7 @@ All configuration is via environment variables. The `docker-compose.yml` covers 
 | `DOCKER_NETWORK` | `af-network` | Docker bridge network for sandbox communication. |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | LLM provider base URL. |
 | `HOST_BIND_MOUNTS` | `false` | Host-run mode: when running the orchestrator outside compose, set `true` so sandboxes bind-mount `$DATA_ROOT/artifacts/<exec>` and `$DATA_ROOT/workstreams/<ws>` instead of named-volume subpaths (which only exist inside the compose stack). Leave unset under compose. |
-| `GITHUB_REPO_ALLOWLIST` | — | Comma-separated `owner/repo` or `owner/*` entries: the repositories users who are not admins may start workstreams on. Workstream git pushes and PR calls use the orchestrator's GitHub token, so with no entry only admins can use a repository. Admins may use any. |
+| `GITHUB_REPO_ALLOWLIST` | — | Comma-separated `owner/repo` or `owner/*` entries: the repositories a user who is not an admin may use the shared GitHub connection on (to start a workstream, push and open PRs). A user's own GitHub connection is not limited, and admins may use any repository. |
 | `NOTIFY_ALLOW_PRIVATE_WEBHOOKS` | `false` | Workstream notification webhooks refuse loopback, private (RFC1918, fc00::/7), link-local (169.254.0.0/16 incl. the cloud metadata address, fe80::/10) and unspecified targets, checked at validation and again when connecting. Set `true` only if your receiver is on an internal address. Does not affect template delivery webhooks. |
 | `SHARED_TEMPLATES_VOLUME` | — | Docker volume name for shared template files. |
 | `SHARED_TEMPLATES_DIR` | — | Mount path for shared templates inside the container. |
@@ -233,8 +233,12 @@ make restart-recover
 # Tail logs
 make logs
 
-# Seed a credential into the running orchestrator
-make seed-credential ARGS="-service foo -auth-type Bearer -token xxx -base-url https://mcp.example.com/mcp -templates explorer"
+# Add an MCP server to the connectors catalog with a shared connection
+make seed-credential ARGS="-service foo -auth-type Bearer -token xxx -base-url https://mcp.example.com/mcp"
+# Set the shared GitHub token (git pushes, PRs and the built-in github MCP server)
+make seed-credential ARGS="-service github -token xxx"
+# Users connect their own tokens in the web app under Connectors (/app/connectors);
+# their workstreams then act as them, and fall back to the shared connection.
 ```
 
 ### Project structure

@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"agentorbit/internal/connectors"
 	"agentorbit/internal/factory"
 )
 
@@ -49,6 +50,9 @@ type WorkstreamManager struct {
 	launcher  ExecutionLauncher // nil until SetLauncher: no lead or worker is started
 	templates *TemplateRegistry
 	factories *factory.Registry // nil: workstreams run the legacy lead/worker templates
+	// connResolver says which connection an agent's MCP servers resolve to
+	// (the Agents dock); nil without a connectors catalog.
+	connResolver connectors.Resolver
 
 	mu     sync.Mutex // serializes task writes with their mirror
 	fileMu sync.Mutex // serializes shared-folder writes
@@ -1039,6 +1043,10 @@ func (w *WorkstreamManager) startWorker(wsID, taskID, brief, worker string, cfg 
 
 	cfg.Model = strings.TrimSpace(cfg.Model)
 	cfg.Skills, cfg.MCP = dedupe(cfg.Skills), dedupe(cfg.MCP)
+	// Naming a server the worker's template already has (its factory's
+	// connectors) adds nothing, so it needs no allow-list entry. Leads do
+	// this: "start a worker with github" when the factory declares github.
+	cfg.MCP = w.withoutTemplateMCP(templateID, cfg.MCP)
 	if !cfg.IsZero() {
 		st, err := w.store.GetSettings(wsID)
 		if err != nil {

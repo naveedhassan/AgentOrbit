@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"agentorbit/internal/connectors"
 )
 
 // routeEnv is a PR env whose TASK has a real owner worker (completed with a
@@ -36,12 +38,10 @@ func newRouteEnv(t *testing.T) *routeEnv {
 		"head": map[string]string{"sha": "sha1"},
 	}}
 	api.checks = map[string][]CheckRun{"sha1": {{Name: "ci", Status: "completed", Conclusion: "success"}}}
-	creds := &memCredStore{creds: map[string]*Credential{
-		GitHubCredential: {ServiceName: GitHubCredential, Token: []byte(testGitToken)},
-	}}
+	conns := newGitHubConns(t, w.store, testGitToken)
 	clock := newFakeClock()
-	tr := NewPRTracker(w.ws, NewGitHubClient(creds, api.srv.URL), clock, 0)
-	pe := &prEnv{wsEnv: w, wsID: ws.ID, api: api, tracker: tr, clock: clock}
+	tr := NewPRTracker(w.ws, NewGitHubClient(conns, api.srv.URL).PRSources(), clock, 0)
+	pe := &prEnv{wsEnv: w, wsID: ws.ID, api: api, tracker: tr, clock: clock, conns: conns}
 	re := &routeEnv{prEnv: pe, resumer: r, ex: ex, lead: lead}
 	pe.poll(t) // first sighting records the row
 	return re
@@ -150,12 +150,9 @@ func TestPRQueueThirdPROpensAsDraftAndPromotesOnMerge(t *testing.T) {
 	w.ws.resumer = &fakeResumer{}
 	w.ws.clock = newHoldClock()
 	api := newFakeGitHubAPI(t)
-	creds := &memCredStore{creds: map[string]*Credential{
-		GitHubCredential: {ServiceName: GitHubCredential, Token: []byte(testGitToken)},
-	}}
-	gh := NewGitHubClient(creds, api.srv.URL)
-	w.mcp.SetPROpener(gh)
-	tr := NewPRTracker(w.ws, gh, newFakeClock(), 0)
+	gh := NewGitHubClient(newGitHubConns(t, w.store, testGitToken), api.srv.URL)
+	w.mcp.SetPROpener(gh.PROpeners())
+	tr := NewPRTracker(w.ws, gh.PRSources(), newFakeClock(), 0)
 	if err := w.store.PatchSettings(ws.ID, map[string]any{"max_open_prs": 2}); err != nil {
 		t.Fatal(err)
 	}
@@ -286,9 +283,7 @@ func TestSummarizeReviewsHeadAndAssociation(t *testing.T) {
 
 func TestListChecksPaginatesAndReadsStatuses(t *testing.T) {
 	p := newPREnv(t)
-	c := NewGitHubClient(&memCredStore{creds: map[string]*Credential{
-		GitHubCredential: {ServiceName: GitHubCredential, Token: []byte(testGitToken)},
-	}}, p.api.srv.URL)
+	c := NewGitHubClient(p.conns, p.api.srv.URL).For(connectors.Caller{})
 	var many []CheckRun
 	for i := 0; i < 230; i++ {
 		many = append(many, CheckRun{Name: fmt.Sprint("c", i), Status: "completed", Conclusion: "success"})

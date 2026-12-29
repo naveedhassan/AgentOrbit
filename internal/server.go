@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"agentorbit/internal/connectors"
+
 	"github.com/google/uuid"
 )
 
@@ -86,9 +88,12 @@ type Server struct {
 	webhookHandler *WebhookHandler
 	chatRelay      *ChatRelay
 	workstreams    *WorkstreamManager
-	prPage         PRPageSource
+	prPage         func(ws *Workstream) PRPageSource
 	prTracker      *PRTracker
 	hosts          *HostService
+	conns          *connectors.Store // MCP connectors catalog; nil without a master key
+	connTester     connectionTester
+	preflight      *connectors.Preflighter // nil without a catalog: every workstream may start
 	mux            *http.ServeMux
 }
 
@@ -174,6 +179,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/static/", s.handleStaticFiles)
 
 	s.registerWorkstreamRoutes()
+	s.registerConnectorRoutes()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {

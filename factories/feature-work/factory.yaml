@@ -6,6 +6,9 @@ repositories: []
 workerDefaults:
   model: openrouter/deepseek/deepseek-v4-flash
 x-agentorbit:
+  # Catalog MCP servers (Connectors page) the agents need: pushes, PRs and GitHub tools.
+  connectors:
+    github: required
   autonomy: medium
   workerCap: 4
   goalPrompt: "Describe the feature or fix you want built."

@@ -14,12 +14,15 @@ import (
 // comes from the execution running in the calling sandbox, never from the
 // request.
 type WorkstreamMCP struct {
-	ws  *WorkstreamManager
-	prs PROpener // nil: open_pr reports that GitHub is not configured
+	ws *WorkstreamManager
+	// prs opens PRs for one workstream, as its owner
+	// (GitHubClient.PROpeners). nil: open_pr reports that GitHub is not
+	// configured.
+	prs func(ws *Workstream) PROpener
 }
 
 // SetPROpener enables the open_pr tool.
-func (m *WorkstreamMCP) SetPROpener(p PROpener) { m.prs = p }
+func (m *WorkstreamMCP) SetPROpener(p func(ws *Workstream) PROpener) { m.prs = p }
 
 func NewWorkstreamMCP(ws *WorkstreamManager) *WorkstreamMCP { return &WorkstreamMCP{ws: ws} }
 
@@ -364,12 +367,13 @@ func (m *WorkstreamMCP) openPR(ctx context.Context, wsID, execID, ownTask string
 			draft = true
 		}
 	}
+	opener := m.prs(ws) // the PR is opened as the workstream's owner
 	var prURL string
-	if dp, ok := m.prs.(DraftPROpener); ok && draft {
+	if dp, ok := opener.(DraftPROpener); ok && draft {
 		prURL, err = dp.OpenPRDraft(ctx, repo, head, a.Title, a.Body, true)
 	} else {
 		draft = false
-		prURL, err = m.prs.OpenPR(ctx, repo, head, a.Title, a.Body)
+		prURL, err = opener.OpenPR(ctx, repo, head, a.Title, a.Body)
 	}
 	if err != nil {
 		return nil, err

@@ -222,7 +222,8 @@ func SummarizeReviews(reviews []PRReview, headSHA string) string {
 	return "none"
 }
 
-// PRSource is the GitHub calls the tracker needs (GitHubClient implements it).
+// PRSource is the GitHub calls the tracker needs, made as one caller
+// (GitHubAs implements it).
 type PRSource interface {
 	HasToken() bool
 	GetPR(ctx context.Context, repo GitRepo, number int) (*PRInfo, error)
@@ -233,8 +234,10 @@ type PRSource interface {
 // PRTracker keeps the pr table current. The poller and the webhook both end
 // in applyPRSnapshot, so they cannot disagree about what changed.
 type PRTracker struct {
-	ws       *WorkstreamManager
-	src      PRSource
+	ws *WorkstreamManager
+	// src gives the GitHub calls for one workstream, made as its owner
+	// (GitHubClient.PRSources). nil disables the tracker.
+	src      func(ws *Workstream) PRSource
 	clock    Clock
 	interval time.Duration
 	mu       sync.Mutex // guards the stored-row read-modify-write in applyLocked and refreshLocks
@@ -259,7 +262,7 @@ func (t *PRTracker) refreshLock(wsID string, number int) *sync.Mutex {
 	return l
 }
 
-func NewPRTracker(ws *WorkstreamManager, src PRSource, clock Clock, interval time.Duration) *PRTracker {
+func NewPRTracker(ws *WorkstreamManager, src func(ws *Workstream) PRSource, clock Clock, interval time.Duration) *PRTracker {
 	if clock == nil {
 		clock = realClock{}
 	}
@@ -269,7 +272,8 @@ func NewPRTracker(ws *WorkstreamManager, src PRSource, clock Clock, interval tim
 	return &PRTracker{ws: ws, src: src, clock: clock, interval: interval}
 }
 
-// Run polls until ctx ends. Without a token each tick is a no-op.
+// Run polls until ctx ends. A workstream whose owner has no GitHub token
+// (and with no shared one) is skipped.
 func (t *PRTracker) Run(ctx context.Context) {
 	for ctx.Err() == nil {
 		select {
@@ -284,10 +288,11 @@ func (t *PRTracker) Run(ctx context.Context) {
 	}
 }
 
-// PollOnce refreshes every tracked PR that is still open (or has no row yet).
+// PollOnce refreshes every tracked PR that is still open (or has no row yet)
+// of workstreams whose owner has a GitHub token (theirs or the shared one).
 // It returns the number refreshed.
 func (t *PRTracker) PollOnce(ctx context.Context) int {
-	if t.src == nil || !t.src.HasToken() {
+	if t.src == nil {
 		return 0
 	}
 	wss, err := t.ws.store.ListWorkstreams(nil)
@@ -304,6 +309,10 @@ func (t *PRTracker) PollOnce(ctx context.Context) int {
 		if err != nil {
 			continue
 		}
+		src := t.src(ws)
+		if !src.HasToken() {
+			continue
+		}
 		tasks, _ := t.ws.store.ListTasks(ws.ID)
 		for _, task := range tasks {
 			num := PRNumberFromURL(task.PRURL)
@@ -313,7 +322,7 @@ func (t *PRTracker) PollOnce(ctx context.Context) int {
 			if cur, _ := t.ws.store.GetPRState(ws.ID, num); cur != nil && cur.State != PROpen && cur.State != PRDraft {
 				continue
 			}
-			if _, err := t.Refresh(ctx, ws.ID, repo, num); err != nil {
+			if _, err := t.refresh(ctx, src, ws.ID, repo, num); err != nil {
 				log.Printf("pr poll: %s #%d: %v", ws.ID, num, err)
 				continue
 			}
@@ -323,9 +332,23 @@ func (t *PRTracker) PollOnce(ctx context.Context) int {
 	return n
 }
 
-// Refresh reads one PR from GitHub and applies the snapshot. A PR that no
-// task of the workstream owns is ignored.
+// Refresh reads one PR from GitHub, as the workstream's owner, and applies
+// the snapshot. A PR that no task of the workstream owns is ignored.
 func (t *PRTracker) Refresh(ctx context.Context, wsID string, repo GitRepo, number int) (bool, error) {
+	if t.src == nil {
+		return false, nil
+	}
+	ws, err := t.ws.store.GetWorkstream(wsID)
+	if err != nil {
+		return false, err
+	}
+	if ws == nil {
+		return false, nil
+	}
+	return t.refresh(ctx, t.src(ws), wsID, repo, number)
+}
+
+func (t *PRTracker) refresh(ctx context.Context, src PRSource, wsID string, repo GitRepo, number int) (bool, error) {
 	taskID := ""
 	tasks, _ := t.ws.store.ListTasks(wsID)
 	for _, task := range tasks {
@@ -339,7 +362,7 @@ func (t *PRTracker) Refresh(ctx context.Context, wsID string, repo GitRepo, numb
 	l := t.refreshLock(wsID, number)
 	l.Lock()
 	defer l.Unlock()
-	info, err := t.src.GetPR(ctx, repo, number)
+	info, err := src.GetPR(ctx, repo, number)
 	if err != nil {
 		return false, err
 	}
@@ -358,7 +381,7 @@ func (t *PRTracker) Refresh(ctx context.Context, wsID string, repo GitRepo, numb
 		snap.Mergeable = map[bool]string{true: "mergeable", false: "conflicting"}[*info.Mergeable]
 	}
 	if info.HeadSHA != "" {
-		runs, err := t.src.ListChecks(ctx, repo, info.HeadSHA)
+		runs, err := src.ListChecks(ctx, repo, info.HeadSHA)
 		if err != nil {
 			return false, err
 		}
@@ -366,7 +389,7 @@ func (t *PRTracker) Refresh(ctx context.Context, wsID string, repo GitRepo, numb
 	} else {
 		snap.Checks = "none"
 	}
-	reviews, err := t.src.ListReviews(ctx, repo, number)
+	reviews, err := src.ListReviews(ctx, repo, number)
 	if err != nil {
 		return false, err
 	}
@@ -465,8 +488,9 @@ func (t *PRTracker) HandleWebhook(ctx context.Context, fullName string, numbers 
 				}
 			}
 		}
+		src := t.src(ws)
 		for _, n := range nums {
-			ok, err := t.Refresh(ctx, ws.ID, repo, n)
+			ok, err := t.refresh(ctx, src, ws.ID, repo, n)
 			if err != nil {
 				return refreshed, err
 			}

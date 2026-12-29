@@ -39,6 +39,7 @@ func (r *TemplateRegistry) InstallCompiled(cw *factory.CompiledWorker) error {
 		Description:            cw.Description,
 		Model:                  cw.Model,
 		CredentialRequirements: []string{"orchestrator"},
+		Connectors:             cw.Connectors,
 		Strategy:               "per-execution",
 		Retention:              "session",
 		ConfidenceThresholds:   &ConfidenceConfig{BypassReview: true},
@@ -141,16 +142,54 @@ type FactorySummary struct {
 	GoalHints   []string       `json:"goal_hints"`
 	Settings    map[string]any `json:"settings"`
 	Workers     []string       `json:"workers"`
+	FactoryConnectors
 }
 
-// publishedFactories lists every factory with a published version, sorted by
-// title. Versions that fail to compile are skipped (and logged).
-func publishedFactories(reg *factory.Registry) ([]FactorySummary, error) {
+// FactoryConnectors is what the factory API says about a factory's catalog
+// MCP servers. The factory package lists them; whether each is in the
+// catalog is known only here.
+type FactoryConnectors struct {
+	// Connectors: x-agentorbit.connectors plus remote mcpServers names
+	// (optional), sorted by name.
+	Connectors []factory.Need `json:"connectors"`
+	// UnknownConnectors are the names that are not in the catalog.
+	UnknownConnectors []string `json:"unknown_connectors"`
+	// LegacyMCPWarnings explain remote mcpServers entries whose url and
+	// headers are not used.
+	LegacyMCPWarnings []string `json:"legacy_mcp_warnings"`
+}
+
+// knownFunc reports whether a name is in the connectors catalog (nil: the
+// catalog is not available, so nothing is reported unknown).
+type knownFunc func(name string) bool
+
+func factoryConnectors(f *factory.Factory, known knownFunc) FactoryConnectors {
+	fc := FactoryConnectors{Connectors: f.ConnectorNeeds(), UnknownConnectors: []string{}, LegacyMCPWarnings: f.LegacyMCPWarnings()}
+	if known != nil {
+		for _, n := range fc.Connectors {
+			if !known(n.Name) {
+				fc.UnknownConnectors = append(fc.UnknownConnectors, n.Name)
+			}
+		}
+	}
+	return fc
+}
+
+// publishedFactory is one factory record with its compiled published version.
+type publishedFactory struct {
+	Record   *factory.Record
+	Compiled *factory.Compiled
+}
+
+// eachPublished returns every factory with a published version that
+// compiles, in store order. Versions that fail to compile are skipped (and
+// logged).
+func eachPublished(reg *factory.Registry) ([]publishedFactory, error) {
 	list, err := reg.Store().List()
 	if err != nil {
 		return nil, err
 	}
-	out := []FactorySummary{}
+	var out []publishedFactory
 	for _, rec := range list {
 		if rec.PublishedVersionID == "" {
 			continue
@@ -160,6 +199,21 @@ func publishedFactories(reg *factory.Registry) ([]FactorySummary, error) {
 			log.Printf("factories: %s: %v", rec.Name, err)
 			continue
 		}
+		out = append(out, publishedFactory{Record: rec, Compiled: c})
+	}
+	return out, nil
+}
+
+// publishedFactories lists every factory with a published version, sorted by
+// title. Versions that fail to compile are skipped (and logged).
+func publishedFactories(reg *factory.Registry, known knownFunc) ([]FactorySummary, error) {
+	list, err := eachPublished(reg)
+	if err != nil {
+		return nil, err
+	}
+	out := []FactorySummary{}
+	for _, pf := range list {
+		rec, c := pf.Record, pf.Compiled
 		f := c.Factory
 		hints := f.XAgentOrbit.GoalHints
 		if hints == nil {
@@ -173,10 +227,42 @@ func publishedFactories(reg *factory.Registry) ([]FactorySummary, error) {
 		out = append(out, FactorySummary{
 			ID: rec.ID, Name: rec.Name, Title: f.Name, Description: f.Description, BuiltIn: rec.BuiltIn,
 			Version: c.Version.N, VersionID: c.Version.ID, GoalPrompt: f.XAgentOrbit.GoalPrompt, GoalHints: hints,
-			Settings: factorySettings(f.XAgentOrbit), Workers: workers,
+			Settings: factorySettings(f.XAgentOrbit), Workers: workers, FactoryConnectors: factoryConnectors(f, known),
 		})
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Title < out[j].Title })
+	return out, nil
+}
+
+// factoryNeed is one connector a published factory lists.
+type factoryNeed struct {
+	Factory  string // factory name (its id in URLs)
+	Name     string // catalog server name
+	Required bool
+}
+
+// publishedConnectorNeeds lists the connectors of every published factory,
+// sorted by factory then server name. Drafts don't count: they don't run.
+func publishedConnectorNeeds(reg *factory.Registry) ([]factoryNeed, error) {
+	if reg == nil {
+		return nil, nil
+	}
+	list, err := eachPublished(reg)
+	if err != nil {
+		return nil, err
+	}
+	var out []factoryNeed
+	for _, pf := range list {
+		for _, n := range pf.Compiled.Factory.ConnectorNeeds() {
+			out = append(out, factoryNeed{Factory: pf.Record.Name, Name: n.Name, Required: n.Required})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Factory != out[j].Factory {
+			return out[i].Factory < out[j].Factory
+		}
+		return out[i].Name < out[j].Name
+	})
 	return out, nil
 }
 

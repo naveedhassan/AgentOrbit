@@ -1,11 +1,16 @@
 package internal
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"strings"
+
+	"agentorbit/internal/connectors"
 )
 
 // AgentConfig is a per-agent override of what a template configures: the model
@@ -131,13 +136,63 @@ type AgentInfo struct {
 	Model       string      `json:"model"`           // effective model: override, else the template's
 	ModelSource string      `json:"model_source"`    // "override" or "template"
 	Skills      []string    `json:"skills"`          // extra skills from the override
-	MCP         []string    `json:"mcp"`             // extra MCP servers from the override
+	MCP         []AgentMCP  `json:"mcp"`             // MCP servers it may call: its template's, then the override's
 	Idle        bool        `json:"idle,omitempty"`  // completed worker that message_agent can resume
 	Config      AgentConfig `json:"config"`
 }
 
-// ListAgents lists the workstream's executions (newest first) with their model
-// and skills.
+// AgentMCP is one MCP server an agent may call, and which connection it
+// resolves to for the workstream's owner right now.
+type AgentMCP struct {
+	Name string `json:"name"`
+	// Source is yours | shared | no_auth, or none (not connected) or
+	// not_in_catalog; "" when connectors are not enabled.
+	Source connectors.Source `json:"source"`
+}
+
+// SetConnectorResolver lets ListAgents say which connection each agent's MCP
+// servers resolve to (nil: names only).
+func (w *WorkstreamManager) SetConnectorResolver(r connectors.Resolver) { w.connResolver = r }
+
+// agentMCPNames are the catalog servers an agent may call: its template's
+// connectors, then its approved override's, without repeats.
+func (w *WorkstreamManager) agentMCPNames(templateID string, cfg AgentConfig) []string {
+	var names []string
+	if w.templates != nil {
+		if t := w.templates.Get(templateID); t != nil {
+			names = append(names, t.Connectors...)
+		}
+	}
+	return dedupe(append(names, cfg.MCP...))
+}
+
+// mcpSources resolves names for the workstream owner (no allowed list: the
+// names are already the agent's own), caching across calls in cache.
+func (w *WorkstreamManager) mcpSources(ctx context.Context, ownerID string, names []string, cache map[string]connectors.Source) []AgentMCP {
+	out := []AgentMCP{}
+	for _, n := range names {
+		src, ok := cache[n]
+		if !ok && w.connResolver != nil {
+			res, err := w.connResolver.Resolve(ctx, connectors.Caller{UserID: ownerID}, n)
+			switch {
+			case err == nil:
+				src = res.Source
+			case errors.Is(err, connectors.ErrNotConnected):
+				src = connectors.SourceNone
+			case errors.Is(err, connectors.ErrUnknownServer):
+				src = connectors.SourceNotInCatalog
+			default:
+				log.Printf("agents: resolve %s: %v", n, err)
+			}
+			cache[n] = src
+		}
+		out = append(out, AgentMCP{Name: n, Source: src})
+	}
+	return out
+}
+
+// ListAgents lists the workstream's executions (newest first) with their model,
+// skills and MCP servers.
 func (w *WorkstreamManager) ListAgents(wsID string) ([]AgentInfo, error) {
 	rows, err := w.store.db.Query(`SELECT id, COALESCE(role,''), COALESCE(task_id,''), template_id, state,
 		COALESCE(session_path,''), COALESCE(error,'') FROM executions WHERE workstream_id = ? ORDER BY created_at DESC, rowid DESC`, wsID)
@@ -155,12 +210,25 @@ func (w *WorkstreamManager) ListAgents(wsID string) ([]AgentInfo, error) {
 		rs = append(rs, r)
 	}
 	rows.Close()
+	ownerID := ""
+	if len(rs) > 0 && w.connResolver != nil {
+		ws, err := w.store.GetWorkstream(wsID)
+		if err != nil {
+			return nil, err
+		}
+		if ws != nil {
+			ownerID = ws.UserID
+		}
+	}
+	sources := map[string]connectors.Source{} // one owner: resolve each server once
+	ctx := context.Background()
 	out := []AgentInfo{}
 	for _, r := range rs {
 		cfg := w.store.GetExecutionAgentConfig(r.id)
 		a := AgentInfo{ExecutionID: r.id, Role: r.role, TaskID: r.task, Template: r.tmpl, State: r.state,
 			Error:  agentError(r.state, r.errText),
-			Skills: append([]string{}, cfg.Skills...), MCP: append([]string{}, cfg.MCP...), Config: cfg}
+			Skills: append([]string{}, cfg.Skills...), Config: cfg,
+			MCP: w.mcpSources(ctx, ownerID, w.agentMCPNames(r.tmpl, cfg), sources)}
 		if t, _ := w.store.GetTask(wsID, r.task); t != nil && r.task != "" {
 			a.TaskTitle = t.Title
 		}
@@ -206,4 +274,22 @@ func agentError(state, errText string) string {
 		return errText
 	}
 	return ""
+}
+
+// withoutTemplateMCP drops from mcp the servers templateID already grants.
+func (w *WorkstreamManager) withoutTemplateMCP(templateID string, mcp []string) []string {
+	if len(mcp) == 0 || w.templates == nil {
+		return mcp
+	}
+	t := w.templates.Get(templateID)
+	if t == nil {
+		return mcp
+	}
+	var out []string
+	for _, s := range mcp {
+		if !hasString(t.Connectors, s) {
+			out = append(out, s)
+		}
+	}
+	return out
 }

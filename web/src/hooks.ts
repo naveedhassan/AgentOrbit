@@ -1,8 +1,17 @@
 import { useEffect } from 'react'
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
-import { api } from './api'
+import { api, ApiError } from './api'
 import type { WorkstreamChange } from './types'
 
+/** Who is signed in. Admin-only links and tabs show only when is_admin; an error counts as not admin. */
+export const useMe = () =>
+  useQuery({
+    queryKey: ['me'],
+    queryFn: api.me,
+    staleTime: 5 * 60_000,
+    // A 4xx (signed out) won't change by retrying.
+    retry: (n, e) => !(e instanceof ApiError && e.status < 500) && n < 2,
+  })
 export const useWorkstreams = () => useQuery({ queryKey: ['workstreams'], queryFn: api.workstreams })
 export const useWorkstream = (id: string) =>
   useQuery({ queryKey: ['workstream', id, 'workstream'], queryFn: () => api.workstream(id) })
