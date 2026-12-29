@@ -194,6 +194,11 @@ func TestIsPrivateIP(t *testing.T) {
 	for ip, want := range map[string]bool{
 		"127.0.0.1": true, "10.1.2.3": true, "172.20.0.5": true, "192.168.1.1": true,
 		"169.254.169.254": true, "::1": true, "8.8.8.8": false, "140.82.112.3": false,
+		// Shared address space (Tailscale, CGNAT), "this network", IPv4-mapped
+		// and unique-local IPv6.
+		"100.64.0.1": true, "100.100.100.100": true, "100.127.255.254": true, "100.128.0.1": false,
+		"0.0.0.0": true, "0.1.2.3": true, "::ffff:127.0.0.1": true, "::ffff:100.100.100.100": true,
+		"fd7a:115c:a1e0::1": true, "2606:4700::1111": false,
 	} {
 		if got := isPrivateIP(net.ParseIP(ip)); got != want {
 			t.Errorf("isPrivateIP(%s) = %v, want %v", ip, got, want)

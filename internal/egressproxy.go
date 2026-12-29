@@ -67,9 +67,11 @@ func egressHostAllowed(host string, allow []string) bool {
 	return false
 }
 
+// isPrivateIP reports an address a sandbox must not reach: the same set
+// notification webhooks may not (blockedNotifyIP), including 0.0.0.0/8 and
+// the 100.64.0.0/10 shared range that Tailscale and other tunnels use.
 func isPrivateIP(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	return ip == nil || blockedNotifyIP(ip)
 }
 
 // denyEgress refuses a CONNECT and says why. The sandbox's tools show this
