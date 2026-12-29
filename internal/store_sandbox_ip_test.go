@@ -49,3 +49,42 @@ func TestCreateSandboxRetiresEarlierRowOfSameContinuation(t *testing.T) {
 		t.Errorf("retired row still resolves by IP: %+v", old)
 	}
 }
+
+// A row that is not running never resolves, even when no running sandbox holds
+// its old address: Docker may have given that address to another container
+// on the network, which must not act as the stopped sandbox.
+func TestGetSandboxByContainerIPIgnoresRowsNotRunning(t *testing.T) {
+	s := newTestStore(t)
+	now := time.Now().UTC()
+	for i, status := range []string{"stopped", "paused", "pooled"} {
+		ip := "172.25.0." + string(rune('1'+i))
+		sb := &Sandbox{ID: "sb-" + status, Subdomain: status, ContainerIP: ip, TemplateID: "lead", Password: "p", Status: status, LastActive: now, CreatedAt: now}
+		if err := s.CreateSandbox(sb); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.GetSandboxByContainerIP(ip); err != nil || got != nil {
+			t.Errorf("%s row resolved: %+v %v", status, got, err)
+		}
+	}
+	if got, _ := s.GetSandboxByContainerIP(""); got != nil {
+		t.Errorf("empty address resolved: %+v", got)
+	}
+
+	// Stopping a running sandbox clears its address.
+	run := &Sandbox{ID: "sb-run", Subdomain: "run", ContainerIP: "172.25.0.9", TemplateID: "lead", Password: "p", Status: "running", LastActive: now, CreatedAt: now}
+	if err := s.CreateSandbox(run); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetSandboxByContainerIP("172.25.0.9"); got == nil {
+		t.Fatal("running sandbox did not resolve")
+	}
+	if err := s.UpdateSandboxStatus("sb-run", "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetSandbox("sb-run"); got == nil || got.ContainerIP != "" {
+		t.Errorf("stopped sandbox kept its address: %+v", got)
+	}
+	if got, _ := s.GetSandboxByContainerIP("172.25.0.9"); got != nil {
+		t.Errorf("stopped sandbox still resolves: %+v", got)
+	}
+}

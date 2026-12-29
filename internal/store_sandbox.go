@@ -96,7 +96,13 @@ func (s *Store) listSandboxRows(rows *sql.Rows, err error) ([]*Sandbox, error) {
 	return result, rows.Err()
 }
 
+// UpdateSandboxStatus sets a sandbox's status. Stopping it also clears its
+// address, which Docker may give to another container.
 func (s *Store) UpdateSandboxStatus(id, status string) error {
+	if status == "stopped" {
+		_, err := s.db.Exec(`UPDATE sandboxes SET status = ?, container_ip = '' WHERE id = ?`, status, id)
+		return err
+	}
 	_, err := s.db.Exec(`UPDATE sandboxes SET status = ? WHERE id = ?`, status, id)
 	return err
 }
@@ -142,11 +148,18 @@ func (s *Store) ListSandboxes(u *User) ([]*Sandbox, error) {
 	return s.listSandboxRows(rows, err)
 }
 
+// GetSandboxByContainerIP returns the running sandbox with this address, or
+// nil. A stopped, paused or pooled row never matches: Docker reuses addresses,
+// and a request from another container that now holds a stale row's address
+// must not act as that sandbox (its workstream, git proxy and tokens).
 func (s *Store) GetSandboxByContainerIP(ip string) (*Sandbox, error) {
+	if ip == "" {
+		return nil, nil
+	}
 	return scanSandbox(s.db.QueryRow(
 		`SELECT id, user_id, subdomain, container_id, container_ip, template_id, password, status, last_active, created_at
-		 FROM sandboxes WHERE container_ip = ?
-		 ORDER BY (status = 'running') DESC, created_at DESC LIMIT 1`, ip,
+		 FROM sandboxes WHERE container_ip = ? AND status = 'running'
+		 ORDER BY created_at DESC LIMIT 1`, ip,
 	))
 }
 
