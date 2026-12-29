@@ -401,30 +401,46 @@ func (s *Store) DeleteWorkstream(id string) error {
 // (non-terminal) execution running in the sandbox. Empty when the sandbox runs
 // no workstream execution.
 func (s *Store) ExecutionWorkstreamRole(sandboxID string) (execID, wsID, role, taskID string) {
-	var ws, r, t sql.NullString
-	err := s.db.QueryRow(
-		`SELECT id, workstream_id, role, task_id FROM executions
-		 WHERE sandbox_id = ? AND workstream_id IS NOT NULL AND workstream_id != ''
-		   AND state NOT IN ('completed', 'failed', 'rejected', 'dead_letter')
-		 ORDER BY created_at DESC LIMIT 1`, sandboxID).Scan(&execID, &ws, &r, &t)
-	if err == nil {
-		return execID, ws.String, r.String, t.String
-	}
-	// A resumed execution (its turn after a wake-up) runs in a continuation
-	// container named sc-<execution id>, while the execution row is already
-	// completed. Match it through the sandbox's container name.
-	var container sql.NullString
-	s.db.QueryRow(`SELECT container_id FROM sandboxes WHERE id = ? AND status = 'running'`, sandboxID).Scan(&container)
-	id := strings.TrimPrefix(container.String, "sc-")
-	if id == container.String || id == "" {
+	id := s.ExecutionForSandbox(sandboxID)
+	if id == "" {
 		return "", "", "", ""
 	}
+	var ws, r, t sql.NullString
 	if err := s.db.QueryRow(
 		`SELECT id, workstream_id, role, task_id FROM executions
 		 WHERE id = ? AND workstream_id IS NOT NULL AND workstream_id != ''`, id).Scan(&execID, &ws, &r, &t); err != nil {
 		return "", "", "", ""
 	}
 	return execID, ws.String, r.String, t.String
+}
+
+// ExecutionForSandbox returns the execution a sandbox's requests run for, ""
+// when none: the active execution whose sandbox it is, else, for a running
+// continuation container (sc-<execution id>, a resumed turn), that
+// execution whatever its state. Proxies use it to attribute calls, audit rows
+// and token spend, so resumed turns count like first turns.
+func (s *Store) ExecutionForSandbox(sandboxID string) string {
+	if sandboxID == "" {
+		return ""
+	}
+	var execID string
+	err := s.db.QueryRow(
+		`SELECT id FROM executions
+		 WHERE sandbox_id = ? AND state NOT IN ('completed', 'failed', 'rejected', 'dead_letter')
+		 ORDER BY created_at DESC LIMIT 1`, sandboxID).Scan(&execID)
+	if err == nil {
+		return execID
+	}
+	var container sql.NullString
+	s.db.QueryRow(`SELECT container_id FROM sandboxes WHERE id = ? AND status = 'running'`, sandboxID).Scan(&container)
+	id := strings.TrimPrefix(container.String, "sc-")
+	if id == container.String || id == "" {
+		return ""
+	}
+	if err := s.db.QueryRow(`SELECT id FROM executions WHERE id = ?`, id).Scan(&execID); err != nil {
+		return ""
+	}
+	return execID
 }
 
 // WorkerSlots reports, for a queued execution, whether it is a workstream

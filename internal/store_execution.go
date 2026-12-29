@@ -323,3 +323,11 @@ func (s *Store) SetContinuationCap(id string, cap int) error {
 	_, err := s.db.Exec(`UPDATE executions SET continuation_cap = ? WHERE id = ?`, cap, id)
 	return err
 }
+
+// SetExecutionSandboxSession records the sandbox and agent session an
+// execution's current turn runs in (a resumed turn gets new ones).
+func (s *Store) SetExecutionSandboxSession(execID, sandboxID, sessionID string) error {
+	_, err := s.db.Exec(`UPDATE executions SET sandbox_id = ?, session_id = ?, updated_at = ? WHERE id = ?`,
+		sandboxID, sessionID, now().Format(timeFormat), execID)
+	return err
+}

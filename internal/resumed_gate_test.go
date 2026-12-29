@@ -238,3 +238,71 @@ func TestResumedWorkstreamLeadStartsTheRunPageRelay(t *testing.T) {
 		t.Error("no relay for the resumed lead: the run page would show nothing until the turn ends")
 	}
 }
+
+// A resumed turn runs in a new sc-<execution> container with a new session.
+// While it runs, the execution must point at them, so interrupting it and
+// agent_status reach this turn rather than the first turn's stopped sandbox,
+// and the proxies must attribute the container's calls (token spend, audit)
+// to the execution.
+func TestResumedTurnIsLiveForInterruptAndAttributedToItsExecution(t *testing.T) {
+	w := newWSEnv(t)
+	user := newTestAccount(t, w.store, "alice", "tok-a", false)
+	ws, err := w.ws.CreateWorkstream(user.ID, "Ship it", "", "goal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.ws.CreateTask(ws.ID, "one", "")
+	ex, err := w.ws.StartWorker(ws.ID, "TASK-1", "brief", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.setState(t, ex, StateExecuting, map[string]any{
+		"session_id": "ses-old", "session_path": "/backup/TASK-1",
+		"chat_log": string(chatLogJSON(t, ChatMessage{Role: "user", Content: "t"}, ChatMessage{Role: "assistant", Content: "asking"})),
+	})
+	if err := w.o.askUser(ex.ID, "which word?"); err != nil {
+		t.Fatal(err)
+	}
+	parked := w.get(t, ex.ID)
+
+	// The resumed turn is accepted and keeps running (no idle event).
+	w.agent.asyncFn = func(ctx context.Context) error { return nil }
+	if err := w.o.AnswerExecution(context.Background(), parked, "pear", true); err != nil {
+		t.Fatal(err)
+	}
+	var live *Execution
+	waitFor(t, "the resumed turn to be recorded on the execution", func() bool {
+		live = w.get(t, ex.ID)
+		return live.State == StateExecuting && live.SessionID != "ses-old" && live.SessionID != ""
+	})
+	sb, err := w.store.GetSandbox(live.SandboxID)
+	if err != nil || sb == nil || sb.ContainerID != "sc-"+ex.ID {
+		t.Fatalf("execution points at sandbox %+v (err %v), want sc-%s", sb, err, ex.ID)
+	}
+
+	if err := w.o.interruptExecution(context.Background(), ex.ID); err != nil {
+		t.Fatalf("interrupt the resumed turn: %v", err)
+	}
+	if ab := w.agent.abortList(); len(ab) != 1 || ab[0].SessionID != live.SessionID {
+		t.Errorf("aborts = %+v, want the resumed session %s", ab, live.SessionID)
+	}
+
+	// Calls from the continuation container count for the execution, even
+	// once the row has settled (the container still runs).
+	llm := &LLMProxy{store: w.store}
+	mcp := &MCPProxy{store: w.store}
+	if got := llm.resolveExecutionID(sb.ID); got != ex.ID {
+		t.Errorf("LLM proxy attributes %s's calls to %q, want %s", sb.ID, got, ex.ID)
+	}
+	w.setState(t, live, StateCompleted, nil)
+	if got := mcp.resolveExecutionID(sb.ID); got != ex.ID {
+		t.Errorf("MCP proxy attributes a settled execution's continuation to %q, want %s", got, ex.ID)
+	}
+	// A stopped continuation is attributed to nobody.
+	if err := w.store.UpdateSandboxStatus(sb.ID, "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.store.ExecutionForSandbox(sb.ID); got != "" {
+		t.Errorf("stopped continuation attributed to %q", got)
+	}
+}

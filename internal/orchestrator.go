@@ -1378,6 +1378,14 @@ func (o *Orchestrator) continueWithRestore(ctx context.Context, ex *Execution, m
 		o.manager.StopContainer(containerName)
 		return "", "", "", fmt.Errorf("save continuation sandbox: %w", err)
 	}
+	// The turn now lives in this container and session. Record them on the
+	// execution so interrupting it, agent_status and the end-after-done path
+	// reach this turn, not the first turn's stopped sandbox.
+	if err := o.store.SetExecutionSandboxSession(ex.ID, sandboxID, sessionID); err != nil {
+		log.Printf("continue %s: record sandbox and session: %v", ex.ID[:8], err)
+	} else {
+		ex.SandboxID, ex.SessionID = sandboxID, sessionID
+	}
 
 	fullPrompt := o.continuationPrompt(ex, message)
 

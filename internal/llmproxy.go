@@ -337,14 +337,8 @@ func (p *LLMProxy) trackRequest(sandboxID, templateID string) {
 	)
 }
 
+// resolveExecutionID attributes a sandbox's call to its execution, resumed
+// turns included (Store.ExecutionForSandbox).
 func (p *LLMProxy) resolveExecutionID(sandboxID string) string {
-	var execID string
-	err := p.store.db.QueryRow(
-		`SELECT id FROM executions WHERE sandbox_id = ? AND state NOT IN ('completed', 'failed', 'rejected', 'dead_letter') LIMIT 1`,
-		sandboxID,
-	).Scan(&execID)
-	if err != nil {
-		return ""
-	}
-	return execID
+	return p.store.ExecutionForSandbox(sandboxID)
 }
