@@ -14,7 +14,7 @@ beforeEach(() => vi.stubGlobal('EventSource', FakeES))
 afterEach(() => vi.unstubAllGlobals())
 
 const w = (id: string, title: string, state = 'active') => ({ id, title, worker_cap: 3, state, created_at: 'x', updated_at: 'x', settings: { autonomy: 'low', worker_cap: 3 } })
-const starters = [{ id: 'core', title: 'Core Engineering', description: 'd', goal_prompt: 'g', goal_hints: [], templates: [], role_group: 'e', settings: {} }]
+const factories = [{ id: 'core', name: 'core', title: 'Core Engineering', description: 'd', built_in: true, version: 1, version_id: 'v1', goal_prompt: 'g', goal_hints: [], settings: {}, workers: [] }]
 
 function mount(path: string, routes: Record<string, unknown> = {}) {
   stubApi({
@@ -22,7 +22,7 @@ function mount(path: string, routes: Record<string, unknown> = {}) {
     'GET /api/workstreams/ws-1/waiting': { approvals: [], in_review: [] },
     'GET /api/workstreams/ws-2/waiting': { approvals: [], in_review: [] },
     'GET /api/workstreams/ws-3/waiting': { approvals: [{ execution_id: 'e', role: 'worker', kind: 'question', question: 'q', gated_at: 'x' }], in_review: [] },
-    'GET /api/starters': starters,
+    'GET /api/factories': factories,
     ...routes,
   })
   return render(

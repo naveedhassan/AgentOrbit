@@ -24,7 +24,7 @@ export function FileList({ wsId, selected, onOpen }: { wsId: string; selected: s
         const depth = f.path.split('/').length - 1
         const name = f.path.split('/').pop()
         return (
-          <div className="kv" key={f.path} style={{ paddingLeft: depth * 14 }}>
+          <div className="kv" key={f.path} style={{ paddingLeft: depth * 16 }}>
             {f.dir ? (
               <span>▸ {name}/</span>
             ) : (

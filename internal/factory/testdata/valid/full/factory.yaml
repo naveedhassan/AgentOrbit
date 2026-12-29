@@ -1,0 +1,58 @@
+schemaVersion: "0.2.0"
+name: full
+description: Exercises most of the format.
+codeForges: [github]
+repositories:
+  - {owner: acme, name: app}
+secrets: [GH_TOKEN, NPM_TOKEN]
+hooks:
+  - {format: cursor, path: /etc/hooks}
+workerDefaults:
+  harness: {type: opencode, model: m-default, reasoningLevel: high, auth: {source: environment}}
+  runner: standard
+  secrets: [GH_TOKEN]
+  mcpServers:
+    docs: {url: "https://docs.example.com/mcp"}
+  hooks:
+    - {format: cursor, path: /opt/hooks}
+x-other: {kept: true}
+x-agentorbit:
+  autonomy: medium
+  workerCap: 4
+  maxOpenPRs: 2
+  hostLabels: {gpu: ""}
+  egressAllow: [registry.npmjs.org]
+  idleTimeoutMinutes: 10
+  activityTimeout: 20m
+  ceilingTimeout: 2h
+  goalPrompt: What should be built?
+  goalHints: [Name the repo area.]
+blueprint:
+  worker: lead
+  start:
+    to: triage
+  stages:
+    triage:
+      worker: lead
+      prompt: Decide what to do.
+      to:
+        - {stage: work, when: the request is actionable}
+        - {stage: end, when: nothing to do}
+    work:
+      worker: coder
+      start:
+        to: implement
+      stages:
+        implement:
+          worker: coder
+          prompt: {file: stages/implement.md}
+          to: review
+        review:
+          worker: reviewer
+          prompt: Review the change.
+          gates:
+            approve: {prompt: "Approve the PR?", outputs: approved or rejected}
+          to:
+            - {stage: end, when: approved}
+            - {stage: implement, when: rejected}
+      to: end

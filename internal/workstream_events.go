@@ -3,6 +3,7 @@ package internal
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -190,8 +191,39 @@ func (s *Store) ExecutionTimeoutInfo(execID string) (role string, lastActivity t
 // UnmarkEventsDelivered puts events back in the inbox (a resume that failed to start).
 func (s *Store) UnmarkEventsDelivered(ids []int64) {
 	for _, id := range ids {
-		s.db.Exec(`UPDATE events SET delivered_at = NULL WHERE id = ?`, id)
+		s.db.Exec(`UPDATE events SET delivered_at = NULL, delivered_turn = '' WHERE id = ?`, id)
 	}
+}
+
+// LeadTurnKey names one lead turn: the lead and its continuation count at
+// the wake that started it (a restart's redo of the turn keeps it).
+func LeadTurnKey(leadExecID string, continuation int) string {
+	return fmt.Sprintf("%s#%d", leadExecID, continuation)
+}
+
+// MarkEventsDeliveredTo stamps events as delivered to a lead turn.
+func (s *Store) MarkEventsDeliveredTo(ids []int64, at time.Time, turn string) error {
+	for _, id := range ids {
+		if _, err := s.db.Exec(`UPDATE events SET delivered_at = ?, delivered_turn = ? WHERE id = ?`, at.Format(timeFormat), turn, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UnmarkTurnEvents puts back in the inbox the events delivered to a lead
+// turn that failed after it started; it returns how many.
+func (s *Store) UnmarkTurnEvents(wsID, turn string) int {
+	if turn == "" {
+		return 0
+	}
+	res, err := s.db.Exec(`UPDATE events SET delivered_at = NULL, delivered_turn = ''
+		WHERE workstream_id = ? AND delivered_turn = ? AND delivered_at IS NOT NULL`, wsID, turn)
+	if err != nil {
+		return 0
+	}
+	n, _ := res.RowsAffected()
+	return int(n)
 }
 
 // ExecutionRole returns an execution's workstream role ("" when none).

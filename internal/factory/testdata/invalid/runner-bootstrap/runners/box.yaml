@@ -1,0 +1,7 @@
+description: x
+platform:
+  os: linux
+  linux: {dockerImage: "ubuntu:24.04"}
+x-agentorbit:
+  bootstrapCommands: ["", "true"]
+  setup: yes

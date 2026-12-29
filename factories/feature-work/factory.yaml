@@ -1,0 +1,15 @@
+schemaVersion: "0.2.0"
+name: "Feature work"
+description: "Build a feature or fix across a repository, one pull request per task."
+# Repositories are chosen per workstream in the creation wizard.
+repositories: []
+workerDefaults:
+  model: openrouter/deepseek/deepseek-v4-flash
+x-agentorbit:
+  autonomy: medium
+  workerCap: 4
+  goalPrompt: "Describe the feature or fix you want built."
+  goalHints:
+    - "Name the repo area or files involved."
+    - "State what done looks like (tests, behavior)."
+    - "Note anything that must not change."

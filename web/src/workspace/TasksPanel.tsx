@@ -63,6 +63,14 @@ export function TasksPanel({ wsId }: { wsId: string }) {
               <div key={t.id} className="row" data-testid="task-row">
                 <span>
                   <span className="num">{t.id}</span> {t.title}
+                  {t.stage && (
+                    <>
+                      {' '}
+                      <span className="chip" title="Blueprint stage">
+                        {t.stage}
+                      </span>
+                    </>
+                  )}
                   {blocked.length > 0 && (
                     <>
                       <br />
@@ -85,7 +93,7 @@ export function TasksPanel({ wsId }: { wsId: string }) {
         </>
       )}
       {hasWaiting && (
-        <div style={{ marginTop: 14 }}>
+        <div className="section-gap" id="waiting-on-you">
           <h2>Waiting on you</h2>
           <WaitingList wsId={wsId} />
         </div>

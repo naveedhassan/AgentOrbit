@@ -33,6 +33,10 @@ func buildChatResponse(ex *Execution, mode string) map[string]interface{} {
 		"template_id": ex.TemplateID,
 	}
 
+	if (ex.State == StateFailed || ex.State == StateDeadLetter) && ex.Error != "" {
+		resp["error"] = ex.Error
+	}
+
 	if ex.PendingAction != nil && ex.State == StateAwaitingApproval {
 		gate := map[string]interface{}{
 			"permission_id": ex.PendingAction.PermissionID,

@@ -38,6 +38,16 @@ type answerWait struct {
 // turn; the answer later resumes it (AnswerExecution). The execution may be
 // executing (first turn) or completed (a lead resumed by a wake-up).
 func (o *Orchestrator) askUser(execID, question string) error {
+	return o.ask(execID, question, "", "")
+}
+
+// askGate parks the foreman on a blueprint gate: an ask_user question whose
+// answer is also stored on the task (onGateAnswer).
+func (o *Orchestrator) askGate(execID, question, taskID, gate string) error {
+	return o.ask(execID, question, taskID, gate)
+}
+
+func (o *Orchestrator) ask(execID, question, taskID, gate string) error {
 	question = strings.TrimSpace(question)
 	if question == "" {
 		return errors.New("question is required")
@@ -60,6 +70,8 @@ func (o *Orchestrator) askUser(execID, question string) error {
 	pa := &PendingAction{
 		Kind:      PendingKindQuestion,
 		Tool:      "ask_user",
+		Gate:      gate,
+		TaskID:    taskID,
 		Question:  question,
 		Title:     question,
 		GatedAt:   now,
@@ -165,6 +177,9 @@ func (o *Orchestrator) AnswerExecution(ctx context.Context, ex *Execution, answe
 	}
 
 	msg := answerMessage(pa.Question, answer)
+	if pa.Gate != "" && o.onGateAnswer != nil {
+		msg += o.onGateAnswer(ex.ID, pa.TaskID, pa.Gate, answer)
+	}
 	if o.resumeNote != nil {
 		msg += o.resumeNote(ex.ID)
 	}
@@ -173,6 +188,7 @@ func (o *Orchestrator) AnswerExecution(ctx context.Context, ex *Execution, answe
 	o.answerWaits.Store(ex.ID, wait)
 	if _, err := o.resumeExecution(ctx, ex, msg); err != nil {
 		o.answerWaits.Delete(ex.ID)
+		o.store.RefundContinuation(ex.ID)
 		revert("answer failed: " + err.Error())
 		return fmt.Errorf("resume: %w", err)
 	}
@@ -274,6 +290,9 @@ func (o *Orchestrator) finishAnswered(execID string, w *answerWait) {
 		if w.settleOnError {
 			log.Printf("exec %s: resumed turn failed, settling completed: %v", ex.ID[:8], turnErr)
 			o.transition(ex, StateCompleted, "resumed turn failed: "+turnErr.Error(), nil)
+			if o.onResumeFailed != nil {
+				o.onResumeFailed(ex.ID, turnErr)
+			}
 			return
 		}
 		o.handleExecutionError(ex, fmt.Errorf("resume send: %w", turnErr))

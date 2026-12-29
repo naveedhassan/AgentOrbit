@@ -73,4 +73,15 @@ describe('AgentsPanel', () => {
     renderWithQuery(<AgentsPanel wsId="ws-1" />)
     expect(await screen.findByText('No agents yet.')).toBeTruthy()
   })
+
+  it('shows why a failed agent stopped', async () => {
+    stubApi({
+      'GET /api/workstreams/ws-1/agents': [
+        { execution_id: 'l1', role: 'lead', template: 't', state: 'failed', error: 'image lacks: git', model: 'm', model_source: 'template', skills: [], mcp: [], config: {} },
+      ],
+    })
+    renderWithQuery(<AgentsPanel wsId="ws-1" />)
+    expect((await screen.findByTestId('agent-error')).textContent).toBe('image lacks: git')
+  })
 })
+
